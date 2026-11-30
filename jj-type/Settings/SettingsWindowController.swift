@@ -74,7 +74,14 @@ final class SettingsWindowController: NSWindowController {
     private let sidebarRowsContainer = FlippedContainerView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(wrappingLabelWithString: "")
-    private let pageContainer = NSView()
+    /// Flipped: content starts at the TOP and a short page leaves its blank
+    /// space at the BOTTOM (an unflipped document view anchors to the bottom
+    /// edge, which is what made short pages look centred).
+    private let pageContainer = FlippedContainerView()
+    /// The page content lives in a scroll view. The window has ONE fixed height
+    /// for every page and every section; a page taller than the available area
+    /// scrolls, a shorter one simply ends and leaves the rest blank.
+    private let pageScroll = NSScrollView()
     /// Version footer: shared by every page so the running build is always one
     /// glance away (three-part version, straight from the bundle).
     private let versionLabel = NSTextField(labelWithString: "")
@@ -93,10 +100,6 @@ final class SettingsWindowController: NSWindowController {
     private static var minWindowWidth: CGFloat { sidebarWidth + contentWidth + contentMargin * 2 }
     /// Width available to a card's content (cards span the full page width).
     private static var cardContentWidth: CGFloat { contentWidth - Theme.cardPadding * 2 }
-    /// Vertical space the sidebar uses ABOVE and BELOW its scrolling row list
-    /// (identity block + separator + margins). Used to size the window so the
-    /// page list is never clipped.
-    private static let sidebarChromeHeight: CGFloat = 40 + 34 + 14 + 1 + 8 + 8
 
     // MARK: - Provider page
 
@@ -239,7 +242,7 @@ final class SettingsWindowController: NSWindowController {
         // Constraints were added AFTER the contentViewController assignment, so
         // the window kept the content view's initial frame — snap it to the real
         // fitting size of the visible page now that layout is fully defined.
-        resizeWindowToFit()
+        applyFixedWindowSize()
     }
 
     // MARK: - Chrome (sidebar + page frame)
@@ -329,6 +332,23 @@ final class SettingsWindowController: NSWindowController {
         subtitleLabel.textColor = .secondaryLabelColor
         subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
         pageContainer.translatesAutoresizingMaskIntoConstraints = false
+        pageScroll.translatesAutoresizingMaskIntoConstraints = false
+        pageScroll.hasVerticalScroller = true
+        pageScroll.autohidesScrollers = true
+        pageScroll.drawsBackground = false
+        pageScroll.borderType = .noBorder
+        // Overlay keeps the clip width EXACTLY `contentWidth`: a legacy scroller
+        // would shrink it by the scroller width and fight the cards' fixed 540
+        // width constraint (the user's "always show scroll bars" setting).
+        pageScroll.scrollerStyle = .overlay
+        pageScroll.verticalScrollElasticity = .allowed
+        pageScroll.horizontalScrollElasticity = .none
+        pageScroll.documentView = pageContainer
+        // The page is exactly as wide as the clip area; height comes from the
+        // page itself (see `show(page:)`), so a short page leaves blank space
+        // below instead of stretching.
+        pageContainer.widthAnchor.constraint(
+            equalTo: pageScroll.contentView.widthAnchor).isActive = true
 
         versionLabel.stringValue = Self.versionText
         versionLabel.font = Theme.caption()
@@ -338,7 +358,7 @@ final class SettingsWindowController: NSWindowController {
 
         view.addSubview(titleLabel)
         view.addSubview(subtitleLabel)
-        view.addSubview(pageContainer)
+        view.addSubview(pageScroll)
         view.addSubview(versionLabel)
 
         NSLayoutConstraint.activate([
@@ -366,14 +386,14 @@ final class SettingsWindowController: NSWindowController {
             subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
             subtitleLabel.widthAnchor.constraint(lessThanOrEqualToConstant: Self.contentWidth),
 
-            pageContainer.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor,
-                                                   constant: Self.contentMargin),
-            pageContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor,
-                                                    constant: -Self.contentMargin),
-            // Footer sits below the page and is part of the fitting size, so the
-            // height recalculation on tab switch keeps it pinned to the bottom.
-            pageContainer.topAnchor.constraint(equalTo: subtitleLabel.bottomAnchor, constant: 18),
-            pageContainer.bottomAnchor.constraint(equalTo: versionLabel.topAnchor, constant: -8),
+            pageScroll.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor,
+                                                constant: Self.contentMargin),
+            pageScroll.trailingAnchor.constraint(equalTo: view.trailingAnchor,
+                                                 constant: -Self.contentMargin),
+            // Footer sits below the scroll area and is pinned to the bottom, so
+            // it stays visible however tall the page is.
+            pageScroll.topAnchor.constraint(equalTo: subtitleLabel.bottomAnchor, constant: 18),
+            pageScroll.bottomAnchor.constraint(equalTo: versionLabel.topAnchor, constant: -8),
             versionLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor,
                                                    constant: -Self.contentMargin),
             versionLabel.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
@@ -577,7 +597,7 @@ final class SettingsWindowController: NSWindowController {
         // failed registration), so it appears exactly in those two cases.
         launchAtLoginSettingsButton?.isHidden =
             !(state == .requiresApproval || launchAtLoginError != nil)
-        if refit { resizeWindowToFit() }
+        if refit { applyFixedWindowSize() }
     }
 
     // MARK: - Page 1: AI providers (OpenAI-compatible provider CRUD)
@@ -658,14 +678,19 @@ final class SettingsWindowController: NSWindowController {
             ("取色", store.colorPickerHotkey, .colorPicker),
             ("二维码", store.qrCodeHotkey, .qrCode),
             ("开发工具", store.devToolHotkey, .devTool),
+            ("窗口左半屏", store.windowLeftHotkey, .windowLeft),
+            ("窗口右半屏", store.windowRightHotkey, .windowRight),
+            ("窗口最大化", store.windowMaximizeHotkey, .windowMaximize),
+            ("窗口居中", store.windowCenterHotkey, .windowCenter),
+            ("窗口移到下一屏", store.windowNextDisplayHotkey, .windowNextDisplay),
         ]
         let card = Theme.card()
         card.content.addArrangedSubview(makeSectionHeader("功能快捷键"))
         for (index, binding) in bindings.enumerated() {
             let recorder = HotkeyRecorderView(label: binding.label, hotkey: binding.hotkey,
                                               width: Self.cardContentWidth)
-            recorder.onHotkeyChanged = { [weak self] hotkey in
-                self?.applyHotkey(binding.id, hotkey)
+            recorder.onHotkeyChanged = { [weak self, weak recorder] hotkey in
+                self?.applyHotkey(binding.id, hotkey, from: recorder)
             }
             switch binding.id {
             case .translate: translateRecorder = recorder
@@ -677,12 +702,16 @@ final class SettingsWindowController: NSWindowController {
             case .qrCode: qrCodeRecorder = recorder
             case .devTool: devToolRecorder = recorder
             case .selectionBar: selectionBarRecorder = recorder
+            case .windowLeft, .windowRight, .windowMaximize, .windowCenter, .windowNextDisplay:
+                // Window tiling rows need no stored reference — nothing refreshes them.
+                break
             }
             if index > 0 { card.addSeparator() }
             card.content.addArrangedSubview(recorder)
         }
         card.content.addArrangedSubview(
-            makeHint("点击输入框后直接按下新组合键；需包含 ⌘/⌥/⌃ 至少一个修饰键。"))
+            makeHint("点击输入框后直接按下新组合键；需包含 ⌘/⌥/⌃ 至少一个修饰键。"
+                     + "窗口布局作用于当前最前窗口，需要辅助功能权限。"))
         return makePage([card])
     }
 
@@ -1286,7 +1315,7 @@ final class SettingsWindowController: NSWindowController {
         if let netWatchPage, pages[index] === netWatchPage.view {
             netWatchPage.refresh()
         }
-        resizeWindowToFit()
+        applyFixedWindowSize()
     }
 
     /// Persist any half-finished edit before the window goes away, so a value
@@ -1312,6 +1341,7 @@ final class SettingsWindowController: NSWindowController {
         selectPage(index)
     }
 
+
     private func show(page: NSView) {
         guard page !== currentPage else { return }
         // Explicit deactivate: AppKit's cleanup of constraints that reference a
@@ -1321,13 +1351,17 @@ final class SettingsWindowController: NSWindowController {
             page.leadingAnchor.constraint(equalTo: pageContainer.leadingAnchor),
             page.trailingAnchor.constraint(equalTo: pageContainer.trailingAnchor),
             page.topAnchor.constraint(equalTo: pageContainer.topAnchor),
-            // EQUAL (not lessThanOrEqual): the window must grow to fit every row.
+            // The page DEFINES the scroll document height (bottom equality, not
+            // ≤): a long page is reachable by scrolling, never clipped.
             page.bottomAnchor.constraint(equalTo: pageContainer.bottomAnchor),
         ]
         currentPage?.removeFromSuperview()
         pageContainer.addSubview(page)
         NSLayoutConstraint.activate(pageConstraints)
         currentPage = page
+        // Switching pages must not inherit the previous page's scroll offset.
+        pageScroll.contentView.scroll(to: .zero)
+        pageScroll.reflectScrolledClipView(pageScroll.contentView)
     }
 
     /// Toggles an edit-form card AND re-fits the window — the page height
@@ -1336,30 +1370,42 @@ final class SettingsWindowController: NSWindowController {
     private func setForm(_ container: NSView, hidden: Bool) {
         guard container.isHidden != hidden else { return }
         container.isHidden = hidden
-        resizeWindowToFit()
+        applyFixedWindowSize()
     }
 
-    /// Each page has its own height: resize the window and keep its top edge in
-    /// place so the title bar does not jump when switching.
-    private func resizeWindowToFit() {
-        guard let window, let content = window.contentView else { return }
-        content.layoutSubtreeIfNeeded()
-        let fitting = content.fittingSize
-        // The sidebar must never be the reason the window is too short: grow to
-        // fit its rows (the list still scrolls when the screen cannot hold it).
-        var height = max(420, fitting.height)
-        let sidebarNeeded = Self.sidebarChromeHeight + sidebarRowsContainer.frame.height
-        let screenMax = (window.screen ?? NSScreen.main)?.visibleFrame.height ?? 900
-        height = max(height, min(sidebarNeeded, screenMax - 40))
-        let size = NSSize(width: max(Self.minWindowWidth, fitting.width), height: height)
+    /// THE window height. One value for every page and every section: switching
+    /// tabs never resizes the window, so nothing jumps and no page can be
+    /// clipped. Taller content scrolls inside; shorter content simply ends and
+    /// leaves the remaining space blank at the bottom.
+    private static let fixedContentHeight: CGFloat = 660
+
+    /// Applies the fixed size. The height may shrink on a small screen (never
+    /// below `minimumContentHeight`), otherwise it is identical on every page.
+    private func applyFixedWindowSize() {
+        guard let window else { return }
+        let screenLimit = ((window.screen ?? NSScreen.main)?.visibleFrame.height ?? 900) - 60
+        let contentHeight = max(Self.minimumContentHeight,
+                                min(Self.fixedContentHeight, screenLimit))
+        let width = Self.minWindowWidth
+        let frameHeight = window.frameRect(forContentRect:
+                                            NSRect(x: 0, y: 0, width: width,
+                                                   height: contentHeight)).height
+        // `setFrame`, not `setContentSize`: the scroll view's document view has
+        // no Auto Layout height contract, so the window used to keep the
+        // previous page's minimum height.
+        window.contentMinSize = NSSize(width: width, height: contentHeight)
+        window.minSize = NSSize(width: width, height: frameHeight)
         let top = window.frame.maxY
-        window.setContentSize(size)
         var frame = window.frame
-        frame.origin.y = top - frame.height
+        frame.size = NSSize(width: width, height: frameHeight)
+        frame.origin.y = top - frameHeight
         window.setFrame(frame, display: true)
         // The sidebar scroller only gets its real height after the resize.
         syncSidebarRowWidths()
     }
+
+    /// Floor for very short screens; the fixed height is clamped to this.
+    private static let minimumContentHeight: CGFloat = 480
 
     /// Keeps the hand-laid-out sidebar rows as wide as the scroll view's clip
     /// view, and shows the scrollbar only while the list actually overflows.
@@ -1666,8 +1712,11 @@ final class SettingsWindowController: NSWindowController {
     /// C1 fix: persist via the store setter so SettingsStore fires onHotkeyChanged
     /// → AppDelegate.reregisterHotkeys() performs REAL conflict detection and alerts.
     /// W2 fix: reject a binding already used by any other action.
-    private func applyHotkey(_ id: HotkeyManager.HotkeyID, _ hotkey: Hotkey) {
-        guard let recorder = recorder(for: id) else { return }
+    /// The recorder that reported the change — window-tiling rows have no
+    /// stored reference, so the caller passes its own recorder in.
+    private func applyHotkey(_ id: HotkeyManager.HotkeyID, _ hotkey: Hotkey,
+                             from origin: HotkeyRecorderView? = nil) {
+        guard let recorder = origin ?? recorder(for: id) else { return }
         // Every other built-in action counts as a conflict; launch items are
         // checked separately on their own page.
         let others = HotkeyManager.HotkeyID.allCases.filter { $0 != id }
@@ -1696,6 +1745,11 @@ final class SettingsWindowController: NSWindowController {
         case .qrCode: return store.qrCodeHotkey
         case .devTool: return store.devToolHotkey
         case .selectionBar: return store.selectionBarHotkey
+        case .windowLeft: return store.windowLeftHotkey
+        case .windowRight: return store.windowRightHotkey
+        case .windowMaximize: return store.windowMaximizeHotkey
+        case .windowCenter: return store.windowCenterHotkey
+        case .windowNextDisplay: return store.windowNextDisplayHotkey
         }
     }
 
@@ -1714,6 +1768,11 @@ final class SettingsWindowController: NSWindowController {
         case .selectionBar:
             store.selectionBarHotkey = hotkey
             selectionBarHintLabel?.stringValue = Self.selectionBarHintText(hotkey: hotkey)
+        case .windowLeft: store.windowLeftHotkey = hotkey
+        case .windowRight: store.windowRightHotkey = hotkey
+        case .windowMaximize: store.windowMaximizeHotkey = hotkey
+        case .windowCenter: store.windowCenterHotkey = hotkey
+        case .windowNextDisplay: store.windowNextDisplayHotkey = hotkey
         }
     }
 
@@ -1735,6 +1794,11 @@ final class SettingsWindowController: NSWindowController {
         case .qrCode: return qrCodeRecorder
         case .devTool: return devToolRecorder
         case .selectionBar: return selectionBarRecorder
+        // Window rows are created on the fly and never refreshed afterwards,
+        // so they carry no stored reference; applying a binding still works
+        // through the recorder passed to applyHotkey.
+        case .windowLeft, .windowRight, .windowMaximize, .windowCenter, .windowNextDisplay:
+            return nil
         }
     }
 
@@ -2191,3 +2255,4 @@ final class SettingsListCell: NSTableCellView {
         badgeLabel.isHidden = badge == nil
     }
 }
+

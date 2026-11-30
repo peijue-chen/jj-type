@@ -132,6 +132,13 @@ final class DevToolWindowController: NSWindowController {
     private let base64DecodeButton = Theme.button("解码", symbol: "arrow.down.backward")
     private let uriEncodeButton = Theme.button("编码", symbol: "link")
     private let uriDecodeButton = Theme.button("解码", symbol: "link.badge.plus")
+    private let hashMD5Button = Theme.button("MD5", symbol: "number")
+    private let hashSHA1Button = Theme.button("SHA1", symbol: "number")
+    private let hashSHA256Button = Theme.button("SHA256", symbol: "number.square")
+    private let timestampButton = Theme.button("时间戳", symbol: "clock.arrow.circlepath")
+    private let jwtButton = Theme.button("JWT 解码", symbol: "key.horizontal")
+    private let namingButton = Theme.button("命名转换", symbol: "textformat.abc")
+    private let urlButton = Theme.button("URL 解析", symbol: "globe")
 
     private let viewModeControl = NSSegmentedControl(
         labels: ["树形", "文本"], trackingMode: .selectOne, target: nil, action: nil)
@@ -141,26 +148,12 @@ final class DevToolWindowController: NSWindowController {
     private let swapButton = Theme.button("结果 → 输入", symbol: "arrow.uturn.down")
     private let statusLabel = NSTextField(labelWithString: "")
 
-    private enum Transform: CaseIterable {
-        case jsonPretty, jsonMinify, jsonToString, stringToJson,
-             base64Encode, base64Decode, uriEncode, uriDecode
-
-        var displayName: String {
-            switch self {
-            case .jsonPretty: return "JSON 格式化"
-            case .jsonMinify: return "JSON 压缩"
-            case .jsonToString: return "JSON 转字符串"
-            case .stringToJson: return "字符串转 JSON"
-            case .base64Encode: return "Base64 编码"
-            case .base64Decode: return "Base64 解码"
-            case .uriEncode: return "URI 编码"
-            case .uriDecode: return "URI 解码"
-            }
-        }
-    }
+    /// The window only owns rendering; every conversion lives in
+    /// `DevToolTransforms` so it stays testable without AppKit.
+    private typealias Transform = DevToolTransforms.Kind
 
     convenience init() {
-        let content = DevToolContentView(frame: NSRect(x: 0, y: 0, width: 560, height: 540))
+        let content = DevToolContentView(frame: NSRect(x: 0, y: 0, width: 600, height: 700))
         let window = NSWindow(contentRect: content.bounds,
                               styleMask: [.titled, .closable, .resizable],
                               backing: .buffered, defer: false)
@@ -172,7 +165,7 @@ final class DevToolWindowController: NSWindowController {
         // active space — otherwise it hides behind other apps' windows.
         window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        window.minSize = NSSize(width: 520, height: 440)
+        window.minSize = NSSize(width: 560, height: 620)
         self.init(window: window)
         window.contentViewController = NSViewController()
         window.contentViewController?.view = content
@@ -273,13 +266,19 @@ final class DevToolWindowController: NSWindowController {
                       (jsonToStringButton, .jsonToString), (stringToJsonButton, .stringToJson)]),
             ("Base64", [(base64EncodeButton, .base64Encode), (base64DecodeButton, .base64Decode)]),
             ("URI", [(uriEncodeButton, .uriEncode), (uriDecodeButton, .uriDecode)]),
+            ("哈希", [(hashMD5Button, .hashMD5), (hashSHA1Button, .hashSHA1),
+                    (hashSHA256Button, .hashSHA256)]),
+            ("解析", [(jwtButton, .jwt), (timestampButton, .timestamp),
+                    (namingButton, .naming), (urlButton, .url)]),
         ]
         var rows: [NSView] = []
         for (label, rowButtons) in bindings {
             let labelField = Theme.formLabel(label)
             labelField.alignment = .right
             labelField.translatesAutoresizingMaskIntoConstraints = false
-            labelField.widthAnchor.constraint(equalToConstant: 44).isActive = true
+            // Fixed 52 pt keeps every row's buttons on the same left edge; the
+            // four-character rows ("Base64") need a bit more than 44.
+            labelField.widthAnchor.constraint(equalToConstant: 52).isActive = true
             var views: [NSView] = [labelField]
             for (button, transform) in rowButtons {
                 button.target = self
@@ -538,7 +537,7 @@ final class DevToolWindowController: NSWindowController {
         setStatus("\(transform.displayName)处理中…", color: .secondaryLabelColor)
         setTransformButtonsEnabled(false)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Self.apply(transform, to: input)
+            let result = DevToolTransforms.apply(transform, to: input)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.setTransformButtonsEnabled(true)
@@ -549,8 +548,7 @@ final class DevToolWindowController: NSWindowController {
 
     /// Applies a finished transform to the UI. Split out of `transformClicked`
     /// so the heavy work can happen on a background queue.
-    private func present(result: (output: String?, error: String?, object: Any?),
-                         transform: Transform) {
+    private func present(result: DevToolTransforms.Result, transform: Transform) {
         guard let output = result.output else {
             setStatus("\(transform.displayName)失败：\(result.error ?? "未知错误")",
                       color: .systemRed)
@@ -564,7 +562,7 @@ final class DevToolWindowController: NSWindowController {
         // text render nobody is looking at. `prettyText` already holds the
         // full output, so 复制结果 / 结果 → 输入 never depend on the view.
         resultTextStale = true
-        if transform == .jsonPretty, let object = result.object {
+        if let object = result.object {
             // Tree mode: root node only — branches build lazily on expand.
             treeRoot = JSONNode(key: nil, value: object)
             prettyText = output
@@ -573,7 +571,8 @@ final class DevToolWindowController: NSWindowController {
             viewModeControl.setSelected(true, forSegment: 0)
             viewModeControl.setSelected(false, forSegment: 1)
             applyViewMode()
-            setStatus("JSON 格式化完成 · \(Self.sizeText(output))（树形可折叠）",
+            setStatus(statusText(for: transform, output: output, result: result,
+                                 suffix: "（树形可折叠）"),
                       color: .secondaryLabelColor)
         } else {
             treeRoot = nil
@@ -582,15 +581,26 @@ final class DevToolWindowController: NSWindowController {
             viewModeControl.setSelected(false, forSegment: 0)
             viewModeControl.setSelected(true, forSegment: 1)
             applyViewMode()
-            setStatus("\(transform.displayName)完成 · \(Self.sizeText(output))",
+            setStatus(statusText(for: transform, output: output, result: result, suffix: ""),
                       color: .secondaryLabelColor)
         }
+    }
+
+    /// "<transform>完成 · <size> · <note>" — the note carries things like the
+    /// JWT expiry or the hash algorithm, which the button title cannot.
+    private func statusText(for transform: Transform, output: String,
+                            result: DevToolTransforms.Result, suffix: String) -> String {
+        var text = "\(transform.displayName)完成 · \(Self.sizeText(output))"
+        if let note = result.note, !note.isEmpty { text += " · \(note)" }
+        return text + suffix
     }
 
     private func setTransformButtonsEnabled(_ enabled: Bool) {
         for button in [jsonPrettyButton, jsonMinifyButton, jsonToStringButton,
                        stringToJsonButton, base64EncodeButton, base64DecodeButton,
-                       uriEncodeButton, uriDecodeButton] {
+                       uriEncodeButton, uriDecodeButton,
+                       hashMD5Button, hashSHA1Button, hashSHA256Button,
+                       jwtButton, timestampButton, namingButton, urlButton] {
             button.isEnabled = enabled
         }
     }
@@ -608,92 +618,6 @@ final class DevToolWindowController: NSWindowController {
         return "\(bytes) 字节"
     }
 
-    /// Pure string transforms — no state, safe to call from anywhere.
-    /// Returns (output, error, object); object is the parsed JSON tree when
-    /// the transform was jsonPretty (nil otherwise).
-    private static func apply(_ transform: Transform,
-                              to input: String) -> (output: String?, error: String?,
-                                                    object: Any?) {
-        switch transform {
-        case .jsonPretty, .jsonMinify:
-            guard let data = input.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data,
-                                                                  options: [.fragmentsAllowed]) else {
-                return (nil, "不是有效的 JSON", nil)
-            }
-            let options: JSONSerialization.WritingOptions =
-                transform == .jsonPretty ? [.prettyPrinted, .fragmentsAllowed]
-                                         : [.fragmentsAllowed]
-            guard let output = try? JSONSerialization.data(withJSONObject: object,
-                                                           options: options),
-                  let text = String(data: output, encoding: .utf8) else {
-                return (nil, "序列化失败", nil)
-            }
-            return (text, nil, transform == .jsonPretty ? object : nil)
-        case .jsonToString:
-            // Minified JSON escaped into ONE JSON string literal (with the
-            // surrounding quotes) — ready to paste into a code constant.
-            guard let data = input.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data,
-                                                                  options: [.fragmentsAllowed]) else {
-                return (nil, "不是有效的 JSON", nil)
-            }
-            guard let compact = try? JSONSerialization.data(withJSONObject: object,
-                                                             options: [.fragmentsAllowed]),
-                  let compactText = String(data: compact, encoding: .utf8),
-                  let literal = try? JSONSerialization.data(withJSONObject: compactText,
-                                                             options: [.fragmentsAllowed]),
-                  let text = String(data: literal, encoding: .utf8) else {
-                return (nil, "转义失败", nil)
-            }
-            return (text, nil, nil)
-        case .stringToJson:
-            // Accepts a full JSON string literal ("{\"a\":1}") or the escaped
-            // body without the surrounding quotes; both unescape to the raw
-            // JSON text. Backslashes/quotes are NOT re-escaped (that would
-            // keep the escapes and no-op the conversion) — only raw line
-            // breaks / tabs, which are illegal inside a JSON string, are
-            // normalized so text copied straight out of a code editor parses.
-            let body = input.count >= 2 && input.hasPrefix("\"") && input.hasSuffix("\"")
-                ? String(input.dropFirst().dropLast())
-                : input
-            let normalized = body
-                .replacingOccurrences(of: "\r\n", with: "\\n")
-                .replacingOccurrences(of: "\r", with: "\\r")
-                .replacingOccurrences(of: "\n", with: "\\n")
-                .replacingOccurrences(of: "\t", with: "\\t")
-            guard let data = ("\"\(normalized)\"").data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data,
-                                                                  options: [.fragmentsAllowed]),
-                  let text = object as? String else {
-                return (nil, "不是有效的 JSON 字符串文本", nil)
-            }
-            return (text, nil, nil)
-        case .base64Encode:
-            guard let data = input.data(using: .utf8) else { return (nil, "编码失败", nil) }
-            return (data.base64EncodedString(), nil, nil)
-        case .base64Decode:
-            guard let data = Data(base64Encoded: input),
-                  let text = String(data: data, encoding: .utf8) else {
-                return (nil, "不是有效的 Base64 文本", nil)
-            }
-            return (text, nil, nil)
-        case .uriEncode:
-            // JS encodeURIComponent semantics: everything except unreserved
-            // marks A-Za-z0-9 - _ . ! ~ * ' ( ) is percent-encoded.
-            let allowed = CharacterSet(charactersIn:
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
-            guard let encoded = input.addingPercentEncoding(withAllowedCharacters: allowed) else {
-                return (nil, "编码失败", nil)
-            }
-            return (encoded, nil, nil)
-        case .uriDecode:
-            guard let decoded = input.removingPercentEncoding else {
-                return (nil, "不是有效的百分号编码文本", nil)
-            }
-            return (decoded, nil, nil)
-        }
-    }
 
     // MARK: - Result actions
 

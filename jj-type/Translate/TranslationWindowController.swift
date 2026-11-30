@@ -40,6 +40,11 @@ final class TranslationWindowController: NSWindowController {
     var onTranslate: ((String) -> Void)?
     /// QR generation for the typed input (utils-5).
     var onGenerateQR: ((String) -> Void)?
+    /// Translation history popover (owned by AppDelegate).
+    var onShowHistory: (() -> Void)?
+    /// A successful translation, reported once per request for the history
+    /// store. Fired by `showResult`, which is the single success funnel.
+    var onTranslated: ((_ input: String, _ output: String) -> Void)?
 
     /// Explicit frame persistence (It13 fix-2): NSWindow autosave alone is
     /// clobbered on the recreate path (contentViewController assignment resizes
@@ -51,6 +56,7 @@ final class TranslationWindowController: NSWindowController {
     private let translateButton = Theme.primaryButton("翻译", symbol: "globe")
     private let clearButton = Theme.button("清空", symbol: "trash")
     private let qrButton = Theme.button("二维码", symbol: "qrcode")
+    private let historyButton = Theme.button("历史", symbol: "clock.arrow.circlepath")
     private let spinner = NSProgressIndicator()
     private let statusLabel = NSTextField(labelWithString: "")
     private let resultTextView = NSTextView()
@@ -207,6 +213,7 @@ final class TranslationWindowController: NSWindowController {
     /// source the model returned for an English input (empty when nothing was
     /// fixed) — surfaced as a non-destructive note under the input.
     func showResult(_ translation: String, corrected: String = "") {
+        cancelStreamPreview()
         resultTextView.string = translation
         refreshSpeakButtons()
         setSpinner(false)
@@ -222,12 +229,44 @@ final class TranslationWindowController: NSWindowController {
         // Persist the last translation (It11 #2) — survives closes and restarts.
         LastTranslation.save(input: inputTextView.string, result: translation)
         setCorrectedText(corrected)
+        // History entry (input / output / provider), searchable in the popover.
+        onTranslated?(lastTranslatedText.isEmpty ? inputTextView.string : lastTranslatedText,
+                      translation)
     }
 
     func showError(_ message: String) {
+        cancelStreamPreview()
         setSpinner(false)
         refreshSpeakButtons()
         setStatus(message, color: .systemRed, fades: true)
+    }
+
+    // MARK: - Streaming preview
+
+    private var streamRefitWorkItem: DispatchWorkItem?
+    private var lastStreamPreview = ""
+    /// 80 ms throttle: the result area must not re-layout on every token.
+    private static let streamRefitInterval: TimeInterval = 0.08
+
+    /// Live preview of the streaming answer. The spinner keeps running — the
+    /// request is not done — but the result area is no longer blank.
+    func showStreamPreview(_ text: String) {
+        lastStreamPreview = text
+        guard streamRefitWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.streamRefitWorkItem = nil
+            guard !self.lastStreamPreview.isEmpty else { return }
+            self.resultTextView.string = self.lastStreamPreview
+        }
+        streamRefitWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.streamRefitInterval, execute: work)
+    }
+
+    private func cancelStreamPreview() {
+        streamRefitWorkItem?.cancel()
+        streamRefitWorkItem = nil
+        lastStreamPreview = ""
     }
 
     // MARK: - Spelling correction row
@@ -327,6 +366,9 @@ final class TranslationWindowController: NSWindowController {
         qrButton.target = self
         qrButton.action = #selector(qrClicked)
 
+        historyButton.target = self
+        historyButton.action = #selector(historyClicked)
+
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.isHidden = true
@@ -351,7 +393,7 @@ final class TranslationWindowController: NSWindowController {
         resultScroll.translatesAutoresizingMaskIntoConstraints = false
 
         let buttonsRow = NSStackView(views: [translateButton, clearButton, qrButton,
-                                             spinner, statusLabel])
+                                             historyButton, spinner, statusLabel])
         buttonsRow.spacing = 12
         buttonsRow.alignment = .centerY
 
@@ -520,6 +562,7 @@ final class TranslationWindowController: NSWindowController {
         let text = inputTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         setLoading(true)
+        cancelStreamPreview()
         resultTextView.string = ""
         // A new request invalidates the previous correction note.
         lastTranslatedText = text
@@ -549,6 +592,29 @@ final class TranslationWindowController: NSWindowController {
             return
         }
         onGenerateQR?(text)
+    }
+
+    @objc private func historyClicked() {
+        onShowHistory?()
+    }
+
+    /// A record picked in the history popover: refill input + result without
+    /// re-running the request (the answer is already known).
+    func applyHistoryRecord(_ record: TranslationRecord) {
+        inputTextView.string = record.input
+        resultTextView.string = record.output
+        prefillCount = nil
+        lastTranslatedText = record.input
+        setCorrectedText("")
+        updateInputPhonetic(debounced: false)
+        refreshSpeakButtons()
+        setStatus("已从历史回填 · 已复制",
+                  color: .secondaryLabelColor, fades: true)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(record.output, forType: .string)
+        NSApp.activate(ignoringOtherApps: true)
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
     }
 
     // MARK: - Private

@@ -23,6 +23,9 @@ final class CaptureOverlayController {
     /// handler can report copy + save with a single message.
     var onFinish: ((CGImage, Bool) -> Void)?
     var onCancel: (() -> Void)?
+    /// "AI 解释" / "提取表格": the composited selection is handed to AppDelegate,
+    /// which owns the provider, the request and the result panel.
+    var onAIVision: ((CGImage, ScreenshotVisionTask) -> Void)?
 
     private var displays: [CapturedDisplay] = []
     private var windows: [WindowSnapshot] = []
@@ -168,6 +171,16 @@ final class CaptureOverlayController {
             // OCR reads the untouched pixels: annotations would only add noise.
             teardown()
             recognize(from: base)
+        case .aiExplain, .aiTable:
+            // The vision model sees what the user sees — a highlight or a box
+            // drawn over the region belongs in the question.
+            teardown()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let image = await Self.composite(base: base, selection: currentSelection,
+                                                 items: items)
+                self.onAIVision?(image, action == .aiTable ? .table : .explain)
+            }
         case .copy, .copyAndSave, .save, .pin:
             // Close first so the alert (on failure) and the user's next click
             // land on the original app, not on the overlay.

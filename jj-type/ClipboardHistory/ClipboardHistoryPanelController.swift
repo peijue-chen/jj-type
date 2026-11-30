@@ -83,7 +83,9 @@ final class ClipboardHistoryPanelController: NSWindowController {
     func present(entries: [ClipboardEntry]) {
         // Paste target = whoever is focused BEFORE our panel shows up.
         previousApp = NSWorkspace.shared.frontmostApplication
-        allEntries = entries
+        // Pinned rows first — same ordering as the service, applied once here
+        // so filtering never has to re-sort.
+        allEntries = entries.filter(\.isPinned) + entries.filter { !$0.isPinned }
         cancelPendingFilter()
         searchField.stringValue = ""
         rebuildRows(immediateResize: true)
@@ -156,7 +158,7 @@ final class ClipboardHistoryPanelController: NSWindowController {
         emptyLabel.alignment = .center
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let footer = NSTextField(labelWithString: "↑↓ 选择 · ⏎ 粘贴到原应用 · ⌘⏎ 仅复制 · ⌥⌫ 删除 · esc 关闭")
+        let footer = NSTextField(labelWithString: "⏎ 粘贴 · ⌘⏎ 仅复制 · ⌘P 固定 · ⌘T 图片识别文字 · ⌥⌫ 删除 · esc 关闭")
         footer.font = .systemFont(ofSize: 11)
         footer.textColor = .secondaryLabelColor
         footer.translatesAutoresizingMaskIntoConstraints = false
@@ -374,6 +376,79 @@ final class ClipboardHistoryPanelController: NSWindowController {
         }
     }
 
+    /// ⌘P: pin / unpin in place. Pinning re-sorts the list (pinned rows move
+    /// to the top), so the selection follows the ENTRY, not the row index.
+    private func togglePinSelectedEntry() {
+        flushPendingFilterIfNeeded()
+        guard selectedIndex >= 0, selectedIndex < filtered.count else { return }
+        let entry = filtered[selectedIndex]
+        ClipboardHistoryService.shared.togglePin(entry)
+        let updated = ClipboardHistoryService.shared.displayEntries
+        allEntries = updated
+        rebuildRows(immediateResize: false)
+        if let row = filtered.firstIndex(where: { $0.id == entry.id }) {
+            selectedIndex = row
+            applySelection()
+        }
+        // The key monitor swallowed ⌘P, so the field editor never shows the
+        // character — a toast is the only feedback a pin gets.
+        let pinned = entriesPinned(entry)
+        CaptureToast.shared.show(pinned ? "已固定" : "已取消固定",
+                                 symbol: pinned ? "pin.fill" : "pin.slash")
+    }
+
+    private func entriesPinned(_ entry: ClipboardEntry) -> Bool {
+        ClipboardHistoryService.shared.entries
+            .first(where: { $0.id == entry.id })?.isPinned ?? false
+    }
+
+    /// ⌘T: run Vision OCR on the selected image and copy the text. Vision is
+    /// CPU heavy and synchronous, so it runs detached; the panel closes first
+    /// because the result goes to the clipboard, not to a row.
+    private func recognizeSelectedImage() {
+        flushPendingFilterIfNeeded()
+        guard selectedIndex >= 0, selectedIndex < filtered.count else { return }
+        let entry = filtered[selectedIndex]
+        guard case .image = entry.kind else {
+            CaptureToast.shared.show("当前条目不是图片", symbol: "photo")
+            return
+        }
+        // Read the bytes on the main actor (the service is MainActor-isolated and
+        // a few MB off disk is milliseconds), but DECODE + Vision off it: the
+        // supplier previously read the file here, which froze the panel right
+        // after it closed on a 5K screenshot.
+        let payload = ClipboardHistoryService.shared.imageData(for: entry)
+        dismiss()
+        CaptureToast.shared.show("正在识别文字…", symbol: "text.viewfinder", duration: 20)
+        Task { @MainActor in
+            let recognized: Result<TextRecognizer.Result, Error> = await Task.detached(
+                priority: .userInitiated
+            ) {
+                guard let payload,
+                      let source = NSImage(data: payload),
+                      let cgImage = source.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                    return .failure(TextRecognitionError.noText)
+                }
+                do {
+                    return .success(try TextRecognizer.recognize(cgImage))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            switch recognized {
+            case .success(let result):
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                pasteboard.setString(result.text, forType: .string)
+                CaptureToast.shared.show("已识别 \(result.lineCount) 行文字，已复制",
+                                         symbol: "text.viewfinder")
+            case .failure(let error):
+                CaptureToast.shared.show((error as? LocalizedError)?.errorDescription
+                                         ?? "识别文字失败", symbol: "exclamationmark.triangle")
+            }
+        }
+    }
+
     // MARK: - ⌘⏎ interception
 
     private func installKeyMonitor() {
@@ -395,6 +470,18 @@ final class ClipboardHistoryPanelController: NSWindowController {
                 if event.keyCode == 51,
                    event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.option) {
                     self.removeSelectedEntry()
+                    return nil
+                }
+                // ⌘P (keyCode 35) = pin / unpin the selected entry.
+                if event.keyCode == 35,
+                   event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.command) {
+                    self.togglePinSelectedEntry()
+                    return nil
+                }
+                // ⌘T (keyCode 17) = OCR the selected image entry.
+                if event.keyCode == 17,
+                   event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.command) {
+                    self.recognizeSelectedImage()
                     return nil
                 }
                 return event
@@ -545,17 +632,22 @@ private final class ClipboardHistoryCell: NSTableCellView {
                    thumbnailProvider: (ClipboardEntry) -> NSImage?,
                    relativeFormatter: RelativeDateTimeFormatter) {
         let relative = relativeFormatter.localizedString(for: entry.date, relativeTo: Date())
+        // A pinned row says so in its subtitle — the pin glyph is the icon for
+        // text entries, which would otherwise look like any other document.
+        let pinPrefix = entry.isPinned ? "已固定 · " : ""
         switch entry.kind {
         case .text(let text):
-            iconView.image = NSImage(systemSymbolName: "doc.on.doc",
+            iconView.image = NSImage(systemSymbolName: entry.isPinned ? "pin.fill" : "doc.on.doc",
                                      accessibilityDescription: "文本")
+            iconView.contentTintColor = entry.isPinned ? Theme.accent : nil
             titleLabel.stringValue = text.replacingOccurrences(of: "\n", with: " ")
-            detailLabel.stringValue = "\(relative) · \(text.count) 字符"
+            detailLabel.stringValue = "\(pinPrefix)\(relative) · \(text.count) 字符"
         case .image(_, let width, let height):
             iconView.image = thumbnailProvider(entry)
                 ?? NSImage(systemSymbolName: "photo", accessibilityDescription: "图片")
-            titleLabel.stringValue = "图片 · \(width)×\(height)"
-            detailLabel.stringValue = relative
+            iconView.contentTintColor = nil
+            titleLabel.stringValue = "\(entry.isPinned ? "📌 " : "")图片 · \(width)×\(height)"
+            detailLabel.stringValue = "\(pinPrefix)\(relative)"
         }
     }
 }

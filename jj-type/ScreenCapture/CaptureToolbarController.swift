@@ -23,6 +23,10 @@ final class CaptureToolbarController {
         case recognize
         case pin
         case qr
+        /// Screenshot → vision model: explain what is on screen.
+        case aiExplain
+        /// Screenshot → vision model: turn a table into Markdown.
+        case aiTable
     }
 
     var onAction: ((Action) -> Void)?
@@ -220,6 +224,12 @@ final class CaptureToolbarController {
         toolRow.addArrangedSubview(makeIconButton(symbol: "qrcode",
                                                   tooltip: "识别二维码 — 解析图中二维码并复制",
                                                   action: #selector(qrClicked)))
+        toolRow.addArrangedSubview(makeIconButton(symbol: "sparkles",
+                                                  tooltip: "AI 解释 — 让 AI 说明截图内容",
+                                                  action: #selector(aiExplainClicked)))
+        toolRow.addArrangedSubview(makeIconButton(symbol: "tablecells",
+                                                  tooltip: "提取表格 — 把截图里的表格转成 Markdown",
+                                                  action: #selector(aiTableClicked)))
         toolRow.addArrangedSubview(makeIconButton(symbol: "pin",
                                                   tooltip: "钉住 — 贴到屏幕上常驻",
                                                   action: #selector(pinClicked)))
@@ -564,6 +574,14 @@ final class CaptureToolbarController {
 
     @objc private func pinClicked() {
         onAction?(.pin)
+    }
+
+    @objc private func aiExplainClicked() {
+        onAction?(.aiExplain)
+    }
+
+    @objc private func aiTableClicked() {
+        onAction?(.aiTable)
     }
 
     @objc private func closeClicked() {

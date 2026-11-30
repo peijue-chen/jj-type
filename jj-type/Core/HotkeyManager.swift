@@ -33,6 +33,21 @@ struct Hotkey: Codable, Equatable {
     /// exposes no selected text).
     static let defaultSelectionBar = Hotkey(keyCode: UInt32(kVK_ANSI_S), modifierFlags: NSEvent.ModifierFlags.option.rawValue)
 
+    // Window tiling: ⌃⌥ + arrow, the Rectangle/Magnet convention. macOS ships
+    // these combos free (Mission Control uses ⌃↑/↓ alone).
+    static let defaultWindowLeft = Hotkey(keyCode: UInt32(kVK_LeftArrow),
+                                          modifierFlags: NSEvent.ModifierFlags([.control, .option]).rawValue)
+    static let defaultWindowRight = Hotkey(keyCode: UInt32(kVK_RightArrow),
+                                           modifierFlags: NSEvent.ModifierFlags([.control, .option]).rawValue)
+    static let defaultWindowMaximize = Hotkey(keyCode: UInt32(kVK_UpArrow),
+                                              modifierFlags: NSEvent.ModifierFlags([.control, .option]).rawValue)
+    static let defaultWindowCenter = Hotkey(keyCode: UInt32(kVK_DownArrow),
+                                            modifierFlags: NSEvent.ModifierFlags([.control, .option]).rawValue)
+    /// Shift is part of the binding so a hand slipping on ⌃⌥→ never teleports
+    /// the window to another display.
+    static let defaultWindowNextDisplay = Hotkey(keyCode: UInt32(kVK_RightArrow),
+                                                 modifierFlags: NSEvent.ModifierFlags([.control, .option, .shift]).rawValue)
+
     var carbonModifiers: UInt32 {
         var carbon: UInt32 = 0
         let flags = NSEvent.ModifierFlags(rawValue: modifierFlags)
@@ -105,6 +120,12 @@ final class HotkeyManager {
         case qrCode = 7
         case devTool = 8
         case selectionBar = 9
+        // 10–14: window tiling (launch items start at 100, never collide).
+        case windowLeft = 10
+        case windowRight = 11
+        case windowMaximize = 12
+        case windowCenter = 13
+        case windowNextDisplay = 14
     }
 
     /// Dynamic ids (launch items) start here so they can never collide with the
@@ -123,6 +144,8 @@ final class HotkeyManager {
     var onQRCode: (() -> Void)?
     var onDevTool: (() -> Void)?
     var onSelectionBar: (() -> Void)?
+    /// Window tiling fires with the action itself — one callback, five ids.
+    var onWindowAction: ((WindowAction) -> Void)?
     /// Fires with the launch item's own hotkey slot (see `launchItemSlotRange`).
     var onLaunchItem: ((UInt32) -> Void)?
 
@@ -211,6 +234,16 @@ final class HotkeyManager {
                     onDevTool?()
                 case .selectionBar:
                     onSelectionBar?()
+                case .windowLeft:
+                    onWindowAction?(.leftHalf)
+                case .windowRight:
+                    onWindowAction?(.rightHalf)
+                case .windowMaximize:
+                    onWindowAction?(.maximize)
+                case .windowCenter:
+                    onWindowAction?(.center)
+                case .windowNextDisplay:
+                    onWindowAction?(.nextDisplay)
                 }
             } else {
                 onLaunchItem?(id)

@@ -19,6 +19,10 @@ import CoreGraphics
 
 /// One recorded clipboard payload. Text carries its string inline; images are
 /// stored as PNG files referenced by name, with pixel size for the row label.
+///
+/// `isPinned` entries sit at the top of the list and are exempt from the FIFO
+/// trim — the "keep my one SQL snippet forever" case. Decoding is hand-written
+/// so an `index.json` written before pinning existed still loads.
 struct ClipboardEntry: Codable, Identifiable, Equatable {
     enum Kind: Codable, Equatable {
         case text(String)
@@ -28,6 +32,27 @@ struct ClipboardEntry: Codable, Identifiable, Equatable {
     let id: UUID
     let date: Date
     let kind: Kind
+    var isPinned: Bool
+
+    init(id: UUID, date: Date, kind: Kind, isPinned: Bool = false) {
+        self.id = id
+        self.date = date
+        self.kind = kind
+        self.isPinned = isPinned
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, date, kind, isPinned
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        date = try container.decode(Date.self, forKey: .date)
+        kind = try container.decode(Kind.self, forKey: .kind)
+        // Absent in indexes written before pinning — defaults to unpinned.
+        isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+    }
 }
 
 final class ClipboardHistoryService {
@@ -160,7 +185,8 @@ final class ClipboardHistoryService {
             let entry = ClipboardEntry(id: UUID(), date: Date(),
                                        kind: .image(file: fileName,
                                                     width: rep.pixelsWide,
-                                                    height: rep.pixelsHigh))
+                                                    height: rep.pixelsHigh),
+                                       isPinned: false)
             insert(entry)
             ioQueue.async { [weak self, data, fileURL, entryId = entry.id] in
                 let payload = NSBitmapImageRep(data: data)?
@@ -185,13 +211,39 @@ final class ClipboardHistoryService {
         scheduleSave()
     }
 
-    /// FIFO trim: drops the oldest entries past the limit and deletes their
-    /// image files on the IO queue.
+    /// FIFO trim over the UNPINNED entries only: pinned rows are the user's
+    /// explicit keep list and never fall out of the history. Removing a pinned
+    /// row from the middle would also shuffle the visible order, so the trimmed
+    /// array keeps its original sequence.
     private func trimToLimit() {
         guard entries.count > Self.entryLimit else { return }
-        let removed = Array(entries[Self.entryLimit...])
-        entries = Array(entries[..<Self.entryLimit])
+        var kept: [ClipboardEntry] = []
+        kept.reserveCapacity(entries.count)
+        var unpinnedCount = 0
+        var removed: [ClipboardEntry] = []
+        for entry in entries {
+            if entry.isPinned {
+                kept.append(entry)
+            } else if unpinnedCount < Self.entryLimit {
+                kept.append(entry)
+                unpinnedCount += 1
+            } else {
+                removed.append(entry)
+            }
+        }
+        guard !removed.isEmpty else { return }
+        entries = kept
         deleteImageFiles(of: removed)
+    }
+
+    // MARK: - Pinning
+
+    /// ⌘P in the panel: pinned entries sort above the chronological list and
+    /// survive the FIFO trim.
+    func togglePin(_ entry: ClipboardEntry) {
+        guard let index = entries.firstIndex(where: { $0.id == entry.id }) else { return }
+        entries[index].isPinned.toggle()
+        scheduleSave()
     }
 
     // MARK: - Read helpers (panel rows)
@@ -208,6 +260,20 @@ final class ClipboardHistoryService {
         guard let image = NSImage(contentsOf: url) else { return nil }
         thumbnailCache.setObject(image, forKey: url as NSURL)
         return image
+    }
+
+    /// Full-size image of an image entry — the OCR source. Read off the main
+    /// thread by the caller (a 5K screenshot decodes slowly).
+    func imageData(for entry: ClipboardEntry) -> Data? {
+        guard case .image(let file, _, _) = entry.kind else { return nil }
+        return try? Data(contentsOf: directory.appendingPathComponent(file))
+    }
+
+    /// Pinned rows first (in their original chronological order), then the
+    /// rest — the single ordering the panel renders and the reason a pinned
+    /// row never scrolls away.
+    var displayEntries: [ClipboardEntry] {
+        entries.filter(\.isPinned) + entries.filter { !$0.isPinned }
     }
 
     // MARK: - Write back

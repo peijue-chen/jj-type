@@ -20,6 +20,9 @@ private enum LauncherRow {
     case system(SystemCommand)
     case direct(String)
     case webSearch(String)
+    /// Inline calculator / unit conversion result — always the first row so
+    /// Return copies the answer.
+    case calc(result: InlineCalculator.Result, query: String)
 
     var title: String {
         switch self {
@@ -28,6 +31,7 @@ private enum LauncherRow {
         case .system(let command): return command.title
         case .direct(let raw): return "打开「\(raw)」"
         case .webSearch(let term): return "用 Google 搜索「\(term)」"
+        case .calc(let result, _): return result.display
         }
     }
 }
@@ -196,7 +200,7 @@ final class LauncherWindowController: NSWindowController {
         searchField.drawsBackground = false
         searchField.focusRingType = .none
         searchField.font = .systemFont(ofSize: 20, weight: .light)
-        searchField.placeholderString = "输入名字打开 App、文件夹、文件或网址…"
+        searchField.placeholderString = "打开 App / 文件 / 网址，或直接算数：2+3*4、100km to mi…"
         searchField.delegate = self
         searchField.translatesAutoresizingMaskIntoConstraints = false
 
@@ -420,6 +424,11 @@ final class LauncherWindowController: NSWindowController {
                     rows = [.webSearch(query)]
                 }
             }
+            // Calculator first: it is the answer the user is typing toward, and
+            // it must win over a same-named app ("calc" / "Calendar").
+            if let calc = InlineCalculator.evaluate(query) {
+                rows.insert(.calc(result: calc, query: query), at: 0)
+            }
         }
 
         tableView.reloadData()
@@ -539,7 +548,20 @@ final class LauncherWindowController: NSWindowController {
             // The URL goes through NSWorkspace, i.e. the user's DEFAULT browser
             // (Chrome here) — the same reason Alfred's Google search opens there.
             onOpenDirect?(Self.googleSearchURL(for: term))
+        case .calc(let result, _):
+            copyCalculation(result.display)
         }
+    }
+
+    /// Return on a calculator row copies the answer and closes the launcher.
+    /// The value copied is the bare number for arithmetic ("14") and the full
+    /// "100 km = 62.14 mi" sentence for a conversion (that is what reads well
+    /// pasted into a chat).
+    private func copyCalculation(_ display: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(display, forType: .string)
+        CaptureToast.shared.show("已复制 \(display)", symbol: "equal.circle")
     }
 
     @objc private func rowClicked() {
@@ -640,6 +662,10 @@ extension LauncherWindowController: NSTableViewDataSource, NSTableViewDelegate {
             cell.configure(title: "用 Google 搜索「\(term)」",
                            detail: "按 ⏎ 在默认浏览器中搜索",
                            icon: Self.symbolIcon("magnifyingglass"))
+        case .calc(let result, let query):
+            cell.configure(title: result.display,
+                           detail: "\(query) · \(result.detail)",
+                           icon: Self.symbolIcon("equal.square"))
         }
         return cell
     }

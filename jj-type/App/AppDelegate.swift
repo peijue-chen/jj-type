@@ -34,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var clipboardPanel: ClipboardHistoryPanelController?
     private var qrWindow: QRWindowController?
     private var devToolWindow: DevToolWindowController?
+    private var historyPanel: TranslationHistoryPanelController?
     private var inFlightTask: Task<Void, Never>?
     /// Source text of the last successful ⌥+E capture — the input for the
     /// result panel's AI quick actions.
@@ -170,9 +171,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkeyManager.onLaunchItem = { [weak self] slot in
             MainActor.assumeIsolated { self?.openLaunchItem(slot: slot) }
         }
+        hotkeyManager.onWindowAction = { [weak self] action in
+            MainActor.assumeIsolated { self?.performWindowAction(action) }
+        }
 
         captureOverlay.onFinish = { [weak self] image, copied in
             self?.saveCapturedImage(image, alsoCopied: copied)
+        }
+        captureOverlay.onAIVision = { [weak self] image, task in
+            MainActor.assumeIsolated { self?.runScreenshotVision(image, task: task) }
         }
 
         // Pinned images save through their right-click menu, to the same place.
@@ -335,6 +342,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                      action: #selector(openQRWindow), keyEquivalent: "").target = self
         menu.addItem(withTitle: "开发工具  \(settingsStore.devToolHotkey.displayText)",
                      action: #selector(openDevToolWindow), keyEquivalent: "").target = self
+        menu.addItem(windowMenuItem())
         menu.addItem(keepAwakeMenuItem())
         menu.addItem(inputSourceMenuItem())
         menu.addItem(netWatchMenuItem())
@@ -408,6 +416,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // direct "Open System Settings" button). Supplementary: our Chinese guide.
         if !AccessibilityPermission.requestTrust() {
             AccessibilityGuideWindowController.shared.showIfNeeded(force: true)
+        }
+    }
+
+    // MARK: - Window tiling
+
+    /// 「窗口」submenu: every tiling action is reachable by click (the menu is
+    /// the discoverable half of the shortcut pair), with its live binding.
+    private func windowMenuItem() -> NSMenuItem {
+        let parent = NSMenuItem(title: "窗口", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        let entries: [(WindowAction, Hotkey)] = [
+            (.leftHalf, settingsStore.windowLeftHotkey),
+            (.rightHalf, settingsStore.windowRightHotkey),
+            (.maximize, settingsStore.windowMaximizeHotkey),
+            (.center, settingsStore.windowCenterHotkey),
+            (.nextDisplay, settingsStore.windowNextDisplayHotkey),
+        ]
+        for (action, hotkey) in entries {
+            let item = NSMenuItem(title: "\(action.title)  \(hotkey.displayText)",
+                                  action: #selector(windowActionClicked(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.representedObject = action.rawValue
+            item.image = NSImage(systemSymbolName: action.symbol, accessibilityDescription: nil)
+            submenu.addItem(item)
+        }
+        submenu.addItem(.separator())
+        let hint = NSMenuItem(title: "作用于当前最前窗口 · 需要辅助功能权限",
+                              action: nil, keyEquivalent: "")
+        hint.isEnabled = false
+        submenu.addItem(hint)
+        parent.submenu = submenu
+        return parent
+    }
+
+    @objc private func windowActionClicked(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let action = WindowAction(rawValue: raw) else { return }
+        performWindowAction(action)
+    }
+
+    private func performWindowAction(_ action: WindowAction) {
+        guard AccessibilityPermission.isGranted else {
+            requestAccessibilityIfNeeded()
+            return
+        }
+        // A refusal is worth saying out loud: the usual causes are a full-screen
+        // app or a window that does not accept AX resizing.
+        if !WindowManager.perform(action) {
+            CaptureToast.shared.show("无法调整当前窗口（全屏应用或不支持窗口调整）",
+                                     symbol: "rectangle.slash")
         }
     }
 
@@ -902,15 +961,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         panel.showError("该服务未配置 API Key，请在设置中填写")
                         return
                     }
-                let reply = try await aiClient.complete(provider: provider, apiKey: apiKey,
+                // Streamed: the panel fills in as the model writes, so a long
+                // selection no longer sits behind an unchanging spinner.
+                var reply = try await aiClient.stream(provider: provider, apiKey: apiKey,
+                                                      systemPrompt: systemPrompt,
+                                                      userPrompt: userPrompt,
+                                                      jsonMode: true) { preview in
+                    guard !Task.isCancelled else { return }
+                    panel.showStreamPreview(preview)
+                }
+                guard !Task.isCancelled else { return }
+                // Reasoning models occasionally emit a literal "{}" (the answer
+                // lands only in thinking) — one retry beats a failed ⌥E.
+                if PromptBuilder.parse(reply) == nil {
+                    DiagnosticLog.note("pipeline parse failed — retrying once")
+                    reply = try await aiClient.complete(provider: provider, apiKey: apiKey,
                                                         systemPrompt: systemPrompt,
                                                         userPrompt: userPrompt)
-                guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled else { return }
+                }
                 guard let result = PromptBuilder.parse(reply) else {
                     panel.showError("AI 返回异常（未包含有效结果，可能被截断），请重试")
                     return
                 }
                 panel.showResult(result, replaceEnabled: AccessibilityPermission.isGranted)
+                let stored = result.translation.isEmpty ? result.corrected : result.translation
+                recordTranslation(input: text, output: stored)
                 } catch {
                     guard !Task.isCancelled else { return }
                     let message = Self.errorMessage(for: error)
@@ -960,7 +1036,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.onGenerateQR = { [weak self] text in
             self?.generateAndPinQR(text)
         }
+        window.onShowHistory = { [weak self] in
+            self?.showTranslationHistory()
+        }
+        window.onTranslated = { [weak self] input, output in
+            self?.recordTranslation(input: input, output: output)
+        }
         return window
+    }
+
+    // MARK: - Translation history
+
+    /// 历史 button in the ⌥D window: a popover with search / favourites.
+    /// Picking a record refills the window and copies the stored translation.
+    private func showTranslationHistory() {
+        if historyPanel == nil {
+            let controller = TranslationHistoryPanelController()
+            controller.onPick = { [weak self] record in
+                self?.translationWindow?.applyHistoryRecord(record)
+            }
+            historyPanel = controller
+        }
+        guard let panel = historyPanel else { return }
+        if panel.isVisible {
+            panel.dismiss()
+        } else {
+            panel.present()
+        }
+    }
+
+    /// Every successful translation lands in the local history (input, output,
+    /// provider, date). Silent by design — the history panel is the surface.
+    private func recordTranslation(input: String, output: String) {
+        let provider = settingsStore.activeProvider?.name ?? "未知服务"
+        TranslationHistoryStore.shared.add(input: input, output: output, provider: provider)
     }
 
     /// Translates text entered in the input window and renders below it.
@@ -983,9 +1092,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     window.showError("该服务未配置 API Key，请在设置中填写")
                     return
                 }
-                let reply = try await aiClient.complete(provider: provider, apiKey: apiKey,
-                                                        systemPrompt: systemPrompt,
-                                                        userPrompt: userPrompt)
+                // Streamed: the result area fills in as the model writes, which
+                // is also what keeps a long paragraph under the timeout.
+                let reply = try await aiClient.stream(provider: provider, apiKey: apiKey,
+                                                      systemPrompt: systemPrompt,
+                                                      userPrompt: userPrompt,
+                                                      jsonMode: true) { preview in
+                    guard !Task.isCancelled else { return }
+                    window.showStreamPreview(preview)
+                }
                 guard !Task.isCancelled else { return }
                 guard let result = PromptBuilder.parse(reply) else {
                     window.showError("AI 返回异常（未包含有效结果，可能被截断），请重试")
@@ -1055,9 +1170,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let systemPrompt = PromptBuilder.systemPrompt(mode: .translate,
                                                                   language: task.language)
                     let userPrompt = PromptBuilder.userPrompt(text: source, mode: .translate)
-                    var reply = try await aiClient.complete(provider: provider, apiKey: apiKey,
-                                                            systemPrompt: systemPrompt,
-                                                            userPrompt: userPrompt)
+                    var reply = try await aiClient.stream(provider: provider, apiKey: apiKey,
+                                                          systemPrompt: systemPrompt,
+                                                          userPrompt: userPrompt,
+                                                          jsonMode: true) { preview in
+                        guard !Task.isCancelled else { return }
+                        panel.showStreamPreview(preview)
+                    }
                     if Task.isCancelled { return }
                     // Reasoning models occasionally emit a literal "{}" (seen in
                     // ai.log: content=2, answer rehearsed only in reasoning) —
@@ -1088,6 +1207,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         DiagnosticLog.note("quick[\(action.name)] showing result \(translated.count) chars")
                         panel.showQuickResult(title: action.name, text: translated,
                                               replaceEnabled: AccessibilityPermission.isGranted)
+                        // The 翻译 chip is a real translation: it belongs in the
+                        // history just like the ⌥D window's results.
+                        recordTranslation(input: source, output: translated)
                     }
                 } catch {
                     guard !Task.isCancelled else { return }
@@ -1220,6 +1342,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ? "图片已在剪贴板，写入文件时出错：\(reason)"
                     : reason
                 alert.runModal()
+            }
+        }
+    }
+
+    // MARK: - Screenshot AI (vision)
+
+    /// 「AI 解释」/「提取表格」 on the capture toolbar: the composited selection
+    /// goes to the active provider as a data URL. The result reuses the result
+    /// panel (loading → text, auto-copied), so the screenshot tool and the
+    /// translate tool share one output surface.
+    private func runScreenshotVision(_ image: CGImage, task: ScreenshotVisionTask) {
+        guard let provider = settingsStore.activeProvider else {
+            resultPanel?.showError("尚未选择当前使用的 AI 服务，请在菜单栏图标或设置… 中选择")
+            return
+        }
+        resultPanel?.quickActions = []
+        resultPanel?.sourceText = ""
+        resultPanel?.showQuickLoading(actionName: task.displayName)
+        inFlightTask?.cancel()
+        inFlightTask = Task { [aiClient, weak self] in
+            do {
+                guard let apiKey = KeychainStore.loadAPIKey(for: provider.id), !apiKey.isEmpty else {
+                    self?.resultPanel?.showError("该服务未配置 API Key，请在设置中填写")
+                    return
+                }
+                let dataURL = try await Task.detached(priority: .userInitiated) {
+                    try VisionImagePreparer.dataURL(for: image)
+                }.value
+                let reply = try await aiClient.completeVision(provider: provider, apiKey: apiKey,
+                                                              systemPrompt: task.systemPrompt,
+                                                              userPrompt: task.userPrompt,
+                                                              imageDataURL: dataURL)
+                guard !Task.isCancelled else { return }
+                let cleaned = PromptBuilder.extractPlainText(reply)
+                if cleaned.isEmpty {
+                    self?.resultPanel?.showError("AI 返回为空，请重试或更换支持视觉的模型")
+                } else {
+                    self?.resultPanel?.showQuickResult(title: task.displayName, text: cleaned,
+                                                       replaceEnabled: false)
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                DiagnosticLog.note("vision[\(task.displayName)] error: \(error.localizedDescription)")
+                self?.resultPanel?.showError(Self.errorMessage(for: error))
             }
         }
     }
@@ -1379,6 +1545,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             HotkeyManager.HotkeyID.qrCode.rawValue: settingsStore.qrCodeHotkey,
             HotkeyManager.HotkeyID.devTool.rawValue: settingsStore.devToolHotkey,
             HotkeyManager.HotkeyID.selectionBar.rawValue: settingsStore.selectionBarHotkey,
+            HotkeyManager.HotkeyID.windowLeft.rawValue: settingsStore.windowLeftHotkey,
+            HotkeyManager.HotkeyID.windowRight.rawValue: settingsStore.windowRightHotkey,
+            HotkeyManager.HotkeyID.windowMaximize.rawValue: settingsStore.windowMaximizeHotkey,
+            HotkeyManager.HotkeyID.windowCenter.rawValue: settingsStore.windowCenterHotkey,
+            HotkeyManager.HotkeyID.windowNextDisplay.rawValue: settingsStore.windowNextDisplayHotkey,
         ]
         var names: [UInt32: String] = [
             HotkeyManager.HotkeyID.translate.rawValue: "翻译",
@@ -1390,6 +1561,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             HotkeyManager.HotkeyID.qrCode.rawValue: "二维码",
             HotkeyManager.HotkeyID.devTool.rawValue: "开发工具",
             HotkeyManager.HotkeyID.selectionBar.rawValue: "划词动作条",
+            HotkeyManager.HotkeyID.windowLeft.rawValue: "窗口左半屏",
+            HotkeyManager.HotkeyID.windowRight.rawValue: "窗口右半屏",
+            HotkeyManager.HotkeyID.windowMaximize.rawValue: "窗口最大化",
+            HotkeyManager.HotkeyID.windowCenter.rawValue: "窗口居中",
+            HotkeyManager.HotkeyID.windowNextDisplay.rawValue: "窗口移到下一屏",
         ]
         for item in settingsStore.launchItems {
             guard let hotkey = item.hotkey else { continue }

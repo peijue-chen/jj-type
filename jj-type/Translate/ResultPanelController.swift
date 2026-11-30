@@ -101,7 +101,51 @@ final class ResultPanelController: NSObject {
         present(near: point)
     }
 
+    // MARK: - Streaming preview
+
+    private var streamRefitWorkItem: DispatchWorkItem?
+    private var lastStreamPreview = ""
+    /// Preview repaints are throttled: a refit per token would re-layout the
+    /// panel dozens of times a second (and the panel grows on every line).
+    private static let streamRefitInterval: TimeInterval = 0.08
+
+    /// Live preview while a request streams. Stays in the loading state (the
+    /// spinner keeps turning) but shows the growing translation under it, so a
+    /// long paragraph never looks frozen.
+    func showStreamPreview(_ text: String) {
+        lastStreamPreview = text
+        guard streamRefitWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.streamRefitWorkItem = nil
+            self.applyStreamPreview()
+        }
+        streamRefitWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.streamRefitInterval, execute: work)
+    }
+
+    private func applyStreamPreview() {
+        guard !lastStreamPreview.isEmpty else { return }
+        correctedLabel.stringValue = ""
+        correctedCaption.isHidden = true
+        correctedLabel.isHidden = true
+        translationCaption.stringValue = "翻译中…"
+        translationLabel.stringValue = lastStreamPreview
+        translationCaption.isHidden = false
+        translationLabel.isHidden = false
+        setState(.loading)
+        refit()
+    }
+
+    /// Drops any pending preview repaint (the final result replaces it).
+    private func cancelStreamPreview() {
+        streamRefitWorkItem?.cancel()
+        streamRefitWorkItem = nil
+        lastStreamPreview = ""
+    }
+
     func showResult(_ result: GrammarResult, replaceEnabled: Bool) {
+        cancelStreamPreview()
         let corrected = result.corrected.trimmingCharacters(in: .whitespacesAndNewlines)
         let translation = result.translation.trimmingCharacters(in: .whitespacesAndNewlines)
         let source = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -153,6 +197,7 @@ final class ResultPanelController: NSObject {
     /// Quick action result: single text block titled with the action name,
     /// same replace / copy affordances as the grammar result.
     func showQuickResult(title: String, text: String, replaceEnabled: Bool) {
+        cancelStreamPreview()
         cancelAutoDismiss()
         correctedLabel.stringValue = ""
         translationCaption.stringValue = title
@@ -175,6 +220,7 @@ final class ResultPanelController: NSObject {
     }
 
     func showError(_ message: String) {
+        cancelStreamPreview()
         errorLabel.stringValue = message
         replaceText = nil
         setState(.error)
@@ -188,6 +234,7 @@ final class ResultPanelController: NSObject {
     }
 
     func dismiss() {
+        cancelStreamPreview()
         cancelAutoDismiss()
         removeDismissMonitors()
         // The panel is the only stop control — never leave a voice talking to

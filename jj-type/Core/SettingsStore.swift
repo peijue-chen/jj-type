@@ -39,6 +39,11 @@ final class SettingsStore {
         static let hotkeyQRCode = "jjtype.hotkey.qrCode"
         static let hotkeyDevTool = "jjtype.hotkey.devTool"
         static let hotkeySelectionBar = "jjtype.hotkey.selectionBar"
+        static let hotkeyWindowLeft = "jjtype.hotkey.windowLeft"
+        static let hotkeyWindowRight = "jjtype.hotkey.windowRight"
+        static let hotkeyWindowMaximize = "jjtype.hotkey.windowMaximize"
+        static let hotkeyWindowCenter = "jjtype.hotkey.windowCenter"
+        static let hotkeyWindowNextDisplay = "jjtype.hotkey.windowNextDisplay"
         static let colorHistory = "jjtype.colorPicker.history"
         static let captureSaveDirectory = "jjtype.capture.saveDirectory"
         static let captureFormat = "jjtype.capture.format"
@@ -235,6 +240,33 @@ final class SettingsStore {
     var selectionBarHotkey: Hotkey {
         get { hotkey(forKey: Key.hotkeySelectionBar) ?? .defaultSelectionBar }
         set { saveHotkey(newValue, forKey: Key.hotkeySelectionBar); onHotkeyChanged?() }
+    }
+
+    // MARK: - Window tiling hotkeys
+
+    var windowLeftHotkey: Hotkey {
+        get { hotkey(forKey: Key.hotkeyWindowLeft) ?? .defaultWindowLeft }
+        set { saveHotkey(newValue, forKey: Key.hotkeyWindowLeft); onHotkeyChanged?() }
+    }
+
+    var windowRightHotkey: Hotkey {
+        get { hotkey(forKey: Key.hotkeyWindowRight) ?? .defaultWindowRight }
+        set { saveHotkey(newValue, forKey: Key.hotkeyWindowRight); onHotkeyChanged?() }
+    }
+
+    var windowMaximizeHotkey: Hotkey {
+        get { hotkey(forKey: Key.hotkeyWindowMaximize) ?? .defaultWindowMaximize }
+        set { saveHotkey(newValue, forKey: Key.hotkeyWindowMaximize); onHotkeyChanged?() }
+    }
+
+    var windowCenterHotkey: Hotkey {
+        get { hotkey(forKey: Key.hotkeyWindowCenter) ?? .defaultWindowCenter }
+        set { saveHotkey(newValue, forKey: Key.hotkeyWindowCenter); onHotkeyChanged?() }
+    }
+
+    var windowNextDisplayHotkey: Hotkey {
+        get { hotkey(forKey: Key.hotkeyWindowNextDisplay) ?? .defaultWindowNextDisplay }
+        set { saveHotkey(newValue, forKey: Key.hotkeyWindowNextDisplay); onHotkeyChanged?() }
     }
 
     /// Recent picked colors (as copied strings), newest first, capped at 12.
