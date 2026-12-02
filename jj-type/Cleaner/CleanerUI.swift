@@ -276,6 +276,9 @@ final class CleanerDetailPanel: NSView {
     /// Reports the AI verdict so the page can adjust the selection (a "建议保留"
     /// item is unchecked, so the user must opt back in explicitly).
     var onAdviceChange: ((UUID, CleanerAdviceInfo) -> Void)?
+    /// Fired when the panel's height changes (the advice text arrives later),
+    /// so the page can scroll the inspected row back into view.
+    var onLayoutChanged: (() -> Void)?
 
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(wrappingLabelWithString: "")
@@ -301,6 +304,10 @@ final class CleanerDetailPanel: NSView {
     init(width: CGFloat) {
         super.init(frame: .zero)
         wantsLayer = true
+        // Belt and braces: NSView does NOT clip subviews, so any content that
+        // ever exceeds the panel's bounds would paint straight over the list
+        // below it (the "AI 框挡住最后一行" report).
+        layer?.masksToBounds = true
         translatesAutoresizingMaskIntoConstraints = false
         build(width: width)
     }
@@ -349,7 +356,9 @@ final class CleanerDetailPanel: NSView {
 
         hintLabel.font = Theme.body()
         hintLabel.textColor = .labelColor
-        hintLabel.maximumNumberOfLines = 3
+        // Line-bounded instead of height-capped: a hard height cap made
+        // NSTextField compress and OVERLAP its lines.
+        hintLabel.maximumNumberOfLines = 2
 
         pathField.font = Theme.mono()
         pathField.textColor = .secondaryLabelColor
@@ -378,7 +387,7 @@ final class CleanerDetailPanel: NSView {
         adviceTitle.font = .systemFont(ofSize: 12, weight: .semibold)
         adviceBody.font = Theme.caption()
         adviceBody.textColor = .secondaryLabelColor
-        adviceBody.maximumNumberOfLines = 6
+        adviceBody.maximumNumberOfLines = 4
 
         adviceSpinner.style = .spinning
         adviceSpinner.controlSize = .small
@@ -396,9 +405,19 @@ final class CleanerDetailPanel: NSView {
         adviceBox.addArrangedSubview(adviceBody)
         adviceBox.isHidden = true
 
+        // Every row of a wrapping label must be driven from the TOP: an
+        // NSTextField that grows inside a stack whose alignment is not
+        // top/leading gets centred on its old height and the second line
+        // lands ON the first one (the "文字上下行重叠" report).
+        for wrapper in [hintLabel, adviceBody] {
+            wrapper.cell?.wraps = true
+            wrapper.cell?.isScrollable = false
+        }
+
         let stack = NSStackView(views: [header, hintLabel, pathRow, adviceBox])
         stack.orientation = .vertical
         stack.alignment = .leading
+        stack.distribution = .fill
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.setCustomSpacing(10, after: header)
@@ -461,6 +480,7 @@ final class CleanerDetailPanel: NSView {
     }
 
     private func showAdvice(_ advice: CleanerAdviceInfo?, loading: Bool = false) {
+        defer { onLayoutChanged?() }
         adviceBox.isHidden = false
         adviceBody.isHidden = loading || advice == nil
         adviceBox.alphaValue = 1

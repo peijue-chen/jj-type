@@ -360,10 +360,10 @@ class CleanerBasePage: NSViewController, CleanerPage {
                  onAdvice: ((UUID, CleanerAdviceInfo) -> Void)? = nil) {
         if detailPanel == nil {
             let panel = CleanerDetailPanel(width: contentWidth)
-            // Hard cap: the 大文件 card is 360 pt and the window is 640 pt —
-            // an unbounded panel (advice text can wrap to 6 lines) pushed the
-            // list's last row out of the viewport entirely.
-            panel.heightAnchor.constraint(lessThanOrEqualToConstant: 150).isActive = true
+            // NO height cap: squeezing the panel made its labels draw on top
+            // of each other (the "文字上下行重叠" report). The panel's text is
+            // line-bounded instead (hint 2 lines, advice 4), which keeps its
+            // height predictable without ever compressing a label.
             detailPanel = panel
             bannerStack.addArrangedSubview(panel)
             panel.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
@@ -371,6 +371,9 @@ class CleanerBasePage: NSViewController, CleanerPage {
         }
         guard let detailPanel else { return }
         detailPanel.onAdviceChange = onAdvice
+        // The panel GROWS when the AI answer arrives (a couple of seconds
+        // later), which shoves the list down again — re-run the reveal then.
+        detailPanel.onLayoutChanged = { [weak self] in self?.revealItem(id: item.id) }
         detailPanel.show(item: item, allowAI: allowsAIAdvice)
         // The panel eats ~190 pt at the bottom, so the list's tail ends up
         // clipped behind it. Scroll the inspected row into the remaining

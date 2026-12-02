@@ -381,9 +381,13 @@ final class CleanerFileCard: NSView {
         // scrolling only the table left the whole card half below the detail
         // panel (the "遮住 last item" report on 大文件). Return the row rect in
         // the CARD's coordinates so the page can scroll the card into view.
+        // `rect(ofRow:)` is already in the TABLE's coordinate system, which
+        // IS the clip view's coordinate system (its bounds.origin is just the
+        // scroll offset). Subtracting that offset again shifted the rect up by
+        // the scroll position, so the page scrolled to the wrong place and the
+        // last row stayed under the detail panel.
         let rowRect = tableView.rect(ofRow: row)
-        let inScroll = rowRect.offsetBy(dx: 0, dy: -scroll.contentView.bounds.origin.y)
-        return convert(inScroll, from: scroll.contentView)
+        return convert(rowRect, from: tableView)
     }
 
     /// Re-colours the rows that are on screen instead of `reloadData()`,
