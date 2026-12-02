@@ -34,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var clipboardPanel: ClipboardHistoryPanelController?
     private var qrWindow: QRWindowController?
     private var devToolWindow: DevToolWindowController?
+    private var cleanerWindow: CleanerWindowController?
     private var historyPanel: TranslationHistoryPanelController?
     private var inFlightTask: Task<Void, Never>?
     /// Source text of the last successful ⌥+E capture — the input for the
@@ -53,7 +54,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         configureStatusIcon()
-
         rebuildStatusMenu()
 
         // Register global hotkeys IMMEDIATELY after the status item — a fresh
@@ -164,6 +164,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         hotkeyManager.onDevTool = { [weak self] in
             MainActor.assumeIsolated { self?.toggleDevToolWindow() }
+        }
+        hotkeyManager.onCleaner = { [weak self] in
+            MainActor.assumeIsolated { self?.toggleCleanerWindow() }
         }
         hotkeyManager.onSelectionBar = { [weak self] in
             MainActor.assumeIsolated { self?.runSelectionBarFlow() }
@@ -342,6 +345,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                      action: #selector(openQRWindow), keyEquivalent: "").target = self
         menu.addItem(withTitle: "开发工具  \(settingsStore.devToolHotkey.displayText)",
                      action: #selector(openDevToolWindow), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "清理  \(settingsStore.cleanerHotkey.displayText)",
+                     action: #selector(openCleanerWindow), keyEquivalent: "").target = self
         menu.addItem(windowMenuItem())
         menu.addItem(keepAwakeMenuItem())
         menu.addItem(inputSourceMenuItem())
@@ -827,6 +832,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         devToolWindow = controller
         return controller
     }
+
+    // MARK: - Cleaner window (cleaner)
+
+    /// ⌥C toggles the cleaner window. Same raise-vs-close rule as the dev
+    /// tool: a visible but buried window is RAISED, only a focused one closes.
+    private func toggleCleanerWindow() {
+        if let cleanerWindow, cleanerWindow.window?.isVisible == true,
+           NSApp.isActive, cleanerWindow.window?.isKeyWindow == true {
+            cleanerWindow.closeAndRelease()
+        } else {
+            cleanerWindowIfNeeded().present()
+        }
+    }
+
+    @objc private func openCleanerWindow() {
+        cleanerWindowIfNeeded().present()
+    }
+
+    private func cleanerWindowIfNeeded() -> CleanerWindowController {
+        if let cleanerWindow { return cleanerWindow }
+        let controller = CleanerWindowController()
+        // Closing drops every page, scan result and task — a 200k-file scan
+        // must never survive a closed window.
+        controller.onClosed = { [weak self] in
+            self?.cleanerWindow = nil
+        }
+        cleanerWindow = controller
+        return controller
+    }
+
 
     // MARK: - QR window (utils-6)
 
@@ -1544,6 +1579,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             HotkeyManager.HotkeyID.colorPicker.rawValue: settingsStore.colorPickerHotkey,
             HotkeyManager.HotkeyID.qrCode.rawValue: settingsStore.qrCodeHotkey,
             HotkeyManager.HotkeyID.devTool.rawValue: settingsStore.devToolHotkey,
+            HotkeyManager.HotkeyID.cleaner.rawValue: settingsStore.cleanerHotkey,
             HotkeyManager.HotkeyID.selectionBar.rawValue: settingsStore.selectionBarHotkey,
             HotkeyManager.HotkeyID.windowLeft.rawValue: settingsStore.windowLeftHotkey,
             HotkeyManager.HotkeyID.windowRight.rawValue: settingsStore.windowRightHotkey,
@@ -1560,6 +1596,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             HotkeyManager.HotkeyID.colorPicker.rawValue: "取色",
             HotkeyManager.HotkeyID.qrCode.rawValue: "二维码",
             HotkeyManager.HotkeyID.devTool.rawValue: "开发工具",
+            HotkeyManager.HotkeyID.cleaner.rawValue: "清理",
             HotkeyManager.HotkeyID.selectionBar.rawValue: "划词动作条",
             HotkeyManager.HotkeyID.windowLeft.rawValue: "窗口左半屏",
             HotkeyManager.HotkeyID.windowRight.rawValue: "窗口右半屏",

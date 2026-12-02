@@ -1,8 +1,8 @@
 ---
 type: Capability
-title: Utilities — Keep Awake, Eyedropper, QR, Dev Tools, Clipboard History
-description: "JJType's background utilities: caffeinate keep-awake sessions, the ⌥P eyedropper, QR generation/recognition windows, the ⌥J developer tool window, and the clipboard history recorder."
-tags: [jjtype, tools, clipboard, qr, devtools]
+title: Utilities — Keep Awake, Eyedropper, QR, Dev Tools, Cleaner, Clipboard History
+description: "JJType's background utilities: caffeinate keep-awake sessions, the ⌥P eyedropper, QR generation/recognition windows, the ⌥J developer tool window, the ⌥C cleaner window, and the clipboard history recorder."
+tags: [jjtype, tools, clipboard, qr, devtools, cleaner]
 timestamp: "2026-12-07"
 ---
 
@@ -34,6 +34,24 @@ timestamp: "2026-12-07"
 - JSON results render as a collapsible `NSOutlineView` tree — `JSONNode.children` builds wrappers **lazily per branch**, so a 10 MB JSON never materializes unfolded branches; root-only auto-expand; type-tinted rows; 全部展开/折叠; right-click = 复制值 / 复制子树 JSON / 复制键; 树形/文本 switch.
 - **Large-document support**: both text views use **TextKit 2** (`NSTextView(usingTextLayoutManager:)`) — TextKit 1 lays out the entire document on assignment (a 6 MB / 116k-line JSON costs ~2 s per layout and re-lays out on every edit). TextKit 2 lays out only what is on screen, keeping multi-MB assignment in the millisecond range. On top of that, tree-mode results skip text rendering entirely: the document is only handed to the text view when 文本 mode is opened; 复制结果 / 结果 → 输入 always read `prettyText` directly, never the view. Parse + serialize also run on a background queue so a multi-MB transform never freezes the window.
 - **Memory policy**: `closeAndRelease()` (Esc/⌘W/⌥J toggle) AND `windowWillClose` (red button, deferred `onClosed`) clear texts + tree + prettyText, then `onClosed` makes AppDelegate drop the whole controller — a huge JSON never survives a closed window. The ⌥J toggle RAISES a buried window and closes only when it's the key window.
+
+## Cleaner window (⌥C)
+
+`jj-type/Cleaner/` is the CleanMyMac-style disk cleaner. Five pages share one footer (selected size, throttled progress, cancel / primary button) and one confirmation sheet that always states item count, total size and the delete policy.
+
+- **智能清理** — user caches, user logs, Xcode DerivedData / iOS DeviceSupport, simulator caches, old iOS backups, Trash. Caches and logs are deleted directly; backups go to the Trash. Safe groups are pre-selected.
+- **大文件** — home-directory sweep, top 1000 by allocated size (bounded min-heap), 100 MB / 500 MB / 1 GB thresholds and an optional "6 months unaccessed" filter. Always trashes, never deletes.
+- **应用卸载** — scans `/Applications` and `~/Applications`, then finds leftovers by **bundle id only** (Application Support, Caches, Preferences, Logs, Saved State, Containers, LaunchAgents, HTTPStorages, WebKit). A running app is reported before removal; the bundle and every related item go to the Trash.
+- **隐私清理** — Safari (`History.db` + `-wal`/`-shm`, needs Full Disk Access), Chromium profiles (History, Cache, Code Cache, GPUCache) and Firefox (places.sqlite, cache2). History is never pre-selected and the sheet marks it irreversible.
+- **废纸篓** — item count and size with one-click empty; on TCC denial it falls back to a Finder AppleScript (Automation) and otherwise shows the Chinese guide.
+
+Safety: `CleanerSafety.isDeletable` is re-run on every URL immediately before removal — allowed roots only, protected exact paths and subtrees (Mail, Messages, Keychains, Mobile Documents, CloudStorage, Group Containers), no symlinks, no `..`, minimum depth, and children of a selected parent are dropped. `/Library/Caches` needs elevation and is deliberately reported but never touched.
+
+Engineering notes worth keeping:
+
+- **Never enumerate the home directory with `getattrlistbulk`.** On macOS 26 the NAME field is 8-byte back-patched (length at +28, bytes at +60 while the record keeps the requested layout elsewhere); offset-derived parsing reads garbage and the scan silently reports zero files. The large-file sweep uses `FileManager.enumerator` plus fast resource keys, and `walk()` survives only for directory-size aggregation where the name is not trusted.
+- Progress is emitted at most every 100 ms from a `@Sendable` hook created outside the detached task; UI updates hop with `Task { @MainActor in }` (never `assumeIsolated` off-main).
+- Every deletion is appended to `~/Library/Logs/JJType/cleaner.log` (256 KB rotation, paths/policy/outcome only — no file contents).
 
 ## Clipboard history (⌥V)
 

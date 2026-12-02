@@ -15,10 +15,12 @@ import Foundation
 nonisolated struct NetWatchMessage {
     enum Kind: String {
         case recovered = "网络已恢复"
+        case recoveryFailed = "恢复流程未完成"
         case vpnRestored = "VPN 已重新连接"
         case vpnFailed = "VPN 连接失败"
         case switchFailed = "备用网络切换失败"
         case networkUnusable = "备用网络不可用"
+        case needsLogin = "网络需要网页登录"
         case heartbeat = "守护进程运行中"
         case test = "测试通知"
     }
@@ -148,6 +150,10 @@ nonisolated enum NetWatchWebhook {
         lock.lock()
         defer { lock.unlock() }
         let items = loadQueue()
+        // Nothing pending: do NOT touch the file. `flush` runs on every healthy
+        // tick (every 30 s), and rewriting an empty `[]` each time was a
+        // pointless write on the user's disk.
+        if items.isEmpty { return [] }
         saveQueue([])
         return items
     }
@@ -168,6 +174,12 @@ nonisolated enum NetWatchWebhook {
     }
 
     private static func saveQueue(_ items: [String]) {
+        guard !items.isEmpty else {
+            // An empty queue is represented by the ABSENCE of the file, so the
+            // next load is a cheap failed read instead of a JSON parse.
+            try? FileManager.default.removeItem(at: queueURL)
+            return
+        }
         guard let data = try? JSONEncoder().encode(items) else { return }
         try? data.write(to: queueURL, options: .atomic)
     }

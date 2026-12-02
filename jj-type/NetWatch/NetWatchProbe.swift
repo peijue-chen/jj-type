@@ -44,16 +44,33 @@ nonisolated enum Connectivity: Equatable {
     case noLink(reason: String)
     case localOnly(domestic: String, overseas: String)
     case overseasOK(detail: String)
+    /// The link works but everything is behind a login page (hotel / airport /
+    /// office Wi-Fi). None of the automatic actions can fix this and switching
+    /// the backup network would be pointless, so it is its own verdict — and it
+    /// is NOT `.overseasOK`, so a hijacked link never looks healthy.
+    case captivePortal(host: String)
 
     var overseasReachable: Bool {
         if case .overseasOK = self { return true }
         return false
     }
 
-    /// True when the machine has any working internet at all.
+    /// True when the machine has any USABLE internet.
+    ///
+    /// `.captivePortal` counts as no: requests leave the machine but nothing
+    /// real comes back, so a backup Wi-Fi that only reaches a login page must
+    /// not be reported as a successful switch.
     var hasInternet: Bool {
-        if case .noLink = self { return false }
-        return true
+        switch self {
+        case .noLink, .captivePortal: return false
+        case .localOnly, .overseasOK: return true
+        }
+    }
+
+    /// The portal host when this verdict came from a login page.
+    var captiveHost: String? {
+        if case .captivePortal(let host) = self { return host }
+        return nil
     }
 
     var detail: String {
@@ -62,6 +79,8 @@ nonisolated enum Connectivity: Equatable {
         case .localOnly(let domestic, let overseas):
             return "domestic ok (\(domestic)), overseas failed (\(overseas))"
         case .overseasOK(let detail): return "overseas ok (http \(detail))"
+        case .captivePortal(let host):
+            return "captive portal (\(host)) — 需要网页登录"
         }
     }
 }
@@ -92,12 +111,68 @@ nonisolated enum NetWatchProbe {
 
         if semaphore.wait(timeout: .now() + timeout) == .timedOut {
             process.terminate()
-            _ = semaphore.wait(timeout: .now() + 2)
+            // SIGTERM is only a request: `networksetup` can ignore it while it
+            // waits on the system configuration daemon. Without the SIGKILL
+            // escalation this function — and the detached probe task around it —
+            // would block forever on `readDataToEndOfFile()` below, leaving
+            // `isChecking == true` and freezing the watchdog for the rest of the
+            // session with no log line at all.
+            if semaphore.wait(timeout: .now() + 2) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+                _ = semaphore.wait(timeout: .now() + 2)
+            }
         }
 
         let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
         return CommandResult(exitCode: process.terminationStatus, stdout: out, stderr: err)
+    }
+
+    // MARK: - HTTP verdict
+
+    /// The HTTP layer of one probe, kept separate from the transport so the
+    /// reachability rule lives in ONE place.
+    ///
+    /// A bare exit code is not enough: `curl -w %{http_code}` reports `000` on
+    /// a transport failure, and a captive portal answers a perfectly fine `200`
+    /// with a login page. Both are "the HTTP layer said something", but only the
+    /// first means the link is down.
+    nonisolated struct HTTPOutcome {
+        let code: Int
+        let redirectURL: String
+        let exitCode: Int32
+        let stderr: String
+
+        /// True when an HTTP response actually came back (any status).
+        var answered: Bool { code > 0 }
+
+        var summary: String {
+            guard answered else {
+                let err = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                return "exit \(exitCode)\(err.isEmpty ? "" : " \(err)")"
+            }
+            // A redirect into a loopback address is a local proxy / hijack
+            // marker (ip.cn answers `302 → http://127.0.0.1/`), worth showing.
+            if (300..<400).contains(code), !redirectURL.isEmpty {
+                return "\(code) -> \(redirectURL)"
+            }
+            return "\(code)"
+        }
+    }
+
+    /// The reachability rule used by every probe.
+    ///
+    /// 2xx/3xx = the path works: 200 is a normal answer, 204/304 are cache /
+    /// connectivity-check answers, 301/302 are normal redirects. Anything else
+    /// (403 blocked, 5xx gateway down, or no answer at all) is NOT proof that
+    /// the road works, so it counts as unreachable.
+    ///
+    /// Deliberately not "200 only": `ip.cn` (still in the fallback list)
+    /// redirects to `http://127.0.0.1/` and never returns 200, and a captive
+    /// portal answers 200 while sending you to a login page — "200 only" would
+    /// both false-alarm and false-clear.
+    static func isReachable(_ outcome: HTTPOutcome) -> Bool {
+        (200..<400).contains(outcome.code)
     }
 
     // MARK: - Interfaces
@@ -132,9 +207,14 @@ nonisolated enum NetWatchProbe {
         let list = run("/sbin/ifconfig", ["-l"]).trimmedOut
         var result: [String] = []
         for name in list.split(separator: " ").map(String.init) where name.hasPrefix("en") {
+            // Link state FIRST: it is one cheap command, while `ipconfig
+            // getifaddr` must not be asked for an interface that is already
+            // known to be down. A Mac usually carries several inactive `en*`
+            // adapters (en0..en7 on a laptop with Ethernet), and both commands
+            // were spawned for every one of them on every 30 s tick.
+            guard linkIsActive(name) else { continue }
             let address = run("/usr/sbin/ipconfig", ["getifaddr", name]).trimmedOut
             guard !address.isEmpty else { continue }
-            guard linkIsActive(name) else { continue }
             result.append(name)
         }
         return result
@@ -193,13 +273,24 @@ nonisolated enum NetWatchProbe {
             }
             linkDetail = "\(interface): gateway \(gateway) unreachable"
         }
-        // Only used as a nil check: the interface name itself is already in
-        // `linkDetail`, so binding it would just produce an unused value.
-        guard linkedInterface != nil else {
+        // Some routers / APs drop ICMP towards the gateway (client isolation,
+        // ICMP filtering), so "ping failed" alone must not be reported as a
+        // dead link — that would switch the user's Wi-Fi for no reason.
+        // Confirm with a DOMESTIC request bound to the interface.
+        if linkedInterface == nil {
+            for interface in interfaces where domesticProbe(url: domesticURL, interface: interface).reachable {
+                linkedInterface = interface
+                linkDetail = "\(interface): gateway ping blocked, domestic reachable"
+                break
+            }
+        }
+        guard let interface = linkedInterface else {
             return .noLink(reason: linkDetail)
         }
 
         // Layer 2: the real question — can we actually open an overseas site?
+        // Deliberately NOT bound to the interface: this one has to go through
+        // the tunnel to prove that the road abroad works.
         let overseas = httpProbe(url: overseasURL)
         if overseas.reachable {
             return .overseasOK(detail: overseas.summary)
@@ -208,46 +299,150 @@ nonisolated enum NetWatchProbe {
         // Layer 3: is the domestic internet alive? This is what separates
         // "只有出国的路断了" from "整个网络都不通".
         //
+        // BOUND to the physical interface: with a full-tunnel VPN the default
+        // route belongs to utun, and a HALF-OPEN tunnel swallows the request
+        // too. Unbound, that case read "domestic unreachable" and was reported
+        // as `.noLink` → the watchdog switched Wi-Fi although the physical
+        // link was fine (netwatch.log: `no link: en0: gateway … ok; domestic
+        // unreachable (exit 28)`). Bound, the same case is correctly
+        // `.localOnly` → restart the VPN.
+        //
         // The configured domestic URL is not trusted on its own: a single
         // endpoint being down (maintenance, DNS hiccup) must not be reported as
-        // a whole-network outage — that would switch the user's Wi-Fi for no
-        // reason. A short fallback list decides.
-        var domestic = httpProbe(url: domesticURL)
-        if !domestic.reachable {
-            for fallback in domesticFallbackURLs where fallback != domesticURL {
-                let retry = httpProbe(url: fallback)
-                if retry.reachable { domestic = retry; break }
-            }
-        }
+        // a whole-network outage — a short fallback list decides.
+        let domestic = domesticProbe(url: domesticURL, interface: interface)
         if domestic.reachable {
+            // Local link works, nothing abroad does. Before blaming the VPN,
+            // rule out a login page: a captive portal answers its own hijacked
+            // requests, so it looks exactly like "domestic ok, abroad blocked".
+            // Neither restarting the VPN nor switching Wi-Fi could fix that, and
+            // `.localOnly` would nag about the tunnel on every tick.
+            NetWatchLog.note("overseas \(overseas.summary) while domestic ok — checking captive portal")
+            if let portal = captivePortalHost(interface: interface) {
+                return .captivePortal(host: portal)
+            }
             return .localOnly(domestic: domestic.summary, overseas: overseas.summary)
         }
         return .noLink(reason: "\(linkDetail); domestic unreachable (\(domestic.summary))")
+    }
+
+    /// Domestic connectivity, tried through the configured URL first and then
+    /// through the fallback list. Every attempt is bound to `interface` so the
+    /// verdict describes the PHYSICAL link, never the tunnel.
+    private static func domesticProbe(url: String,
+                                      interface: String) -> (reachable: Bool, summary: String) {
+        let result = httpProbe(url: url, interface: interface)
+        if result.reachable { return result }
+        for fallback in domesticFallbackURLs where fallback != url {
+            let retry = httpProbe(url: fallback, interface: interface)
+            if retry.reachable { return retry }
+        }
+        return result
     }
 
     /// Endpoints tried when the configured domestic URL does not answer. Kept
     /// small and independent of any single provider.
     private static let domesticFallbackURLs = [
         "https://www.baidu.com/img/flexible/logo/pc/result.png",
+        "http://captive.apple.com/hotspot-detect.html",
         "https://ip.cn/",
         "http://connect.rom.miui.com/generate_204",
     ]
 
-    /// `(reachable, summary)` for one URL. Any HTTP status counts as reachable:
-    /// a captive portal or a 302 answers too, and only a transport failure
-    /// (DNS / connect / TLS / timeout) means the path is down.
-    static func httpProbe(url urlString: String) -> (reachable: Bool, summary: String) {
+    /// Raw HTTP result for one URL (status + exit code + redirect target).
+    ///
+    /// `--max-redirs 0` so the FIRST status is what gets judged: a redirect is
+    /// a perfectly good answer, and following it would hang on destinations
+    /// like `http://127.0.0.1/`. NO `interface` binding by default — the
+    /// overseas probe has to go through the tunnel.
+    static func httpOutcome(url urlString: String) -> HTTPOutcome {
         let curl = run("/usr/bin/curl",
-                       ["-s", "-o", "/dev/null", "-w", "%{http_code}",
-                        "--max-time", "8", urlString],
+                       ["-s", "-o", "/dev/null",
+                        "-w", "%{http_code} %{redirect_url}",
+                        "--max-redirs", "0", "--max-time", "8", urlString],
                        timeout: 11)
-        if curl.succeeded {
-            let code = curl.trimmedOut
-            return (true, code.isEmpty ? "no status" : code)
-        }
-        let err = curl.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (false, "exit \(curl.exitCode)\(err.isEmpty ? "" : " \(err)")")
+        let parts = curl.trimmedOut.split(separator: " ", maxSplits: 1,
+                                          omittingEmptySubsequences: false)
+        let code = parts.first.flatMap { Int($0) } ?? 0
+        let redirect = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespaces) : ""
+        return HTTPOutcome(code: code,
+                           redirectURL: redirect,
+                           exitCode: curl.exitCode,
+                           stderr: curl.stderr)
     }
+
+    /// Reachability for one URL, judged by `isReachable` (2xx/3xx).
+    ///
+    /// `interface` binds the request to that network device (`curl --interface`,
+    /// which uses `IP_BOUND_IF` on macOS), i.e. the packet leaves through the
+    /// physical link and never through a utun tunnel.
+    static func httpProbe(url urlString: String,
+                          interface: String? = nil) -> (reachable: Bool, summary: String) {
+        var arguments = ["-s", "-o", "/dev/null",
+                         "-w", "%{http_code} %{redirect_url}",
+                         "--max-redirs", "0", "--max-time", "8"]
+        if let interface, !interface.isEmpty {
+            arguments.append(contentsOf: ["--interface", interface])
+        }
+        arguments.append(urlString)
+        let curl = run("/usr/bin/curl", arguments, timeout: 11)
+        let parts = curl.trimmedOut.split(separator: " ", maxSplits: 1,
+                                          omittingEmptySubsequences: false)
+        let code = parts.first.flatMap { Int($0) } ?? 0
+        let redirect = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespaces) : ""
+        let outcome = HTTPOutcome(code: code,
+                                  redirectURL: redirect,
+                                  exitCode: curl.exitCode,
+                                  stderr: curl.stderr)
+        return (isReachable(outcome), outcome.summary)
+    }
+
+    /// Status code + redirect target + body for the captive-portal probe, so
+    /// "200 + Success" can be told apart from "200 + login page" — and the
+    /// redirect target is captured in the SAME request (asking again would
+    /// double the probe cost on every degraded tick).
+    private static func httpBody(url urlString: String,
+                                 interface: String?) -> (code: Int, redirect: String, body: String) {
+        var arguments = ["-s", "-w", "\n%{http_code} %{redirect_url}",
+                         "--max-redirs", "0", "--max-time", "5"]
+        if let interface, !interface.isEmpty {
+            arguments.append(contentsOf: ["--interface", interface])
+        }
+        arguments.append(urlString)
+        let curl = run("/usr/bin/curl", arguments, timeout: 8)
+        let lines = curl.stdout.components(separatedBy: "\n")
+        let tail = (lines.last ?? "").split(separator: " ", maxSplits: 1,
+                                            omittingEmptySubsequences: false)
+        let code = tail.first.flatMap { Int($0) } ?? 0
+        let redirect = tail.count > 1 ? String(tail[1]).trimmingCharacters(in: .whitespaces) : ""
+        return (code, redirect, lines.dropLast().joined(separator: "\n"))
+    }
+
+    /// Captive-portal fingerprint. `nil` = no portal detected (or the probe
+    /// could not run), otherwise the host the login page points at.
+    ///
+    /// Only Apple's own endpoint is used: it answers `Success` on a healthy
+    /// network, while a hotel / airport portal intercepts it with a redirect or
+    /// a login page — both of which plain status-code probing calls healthy.
+    ///
+    /// BOUND to the physical interface: a portal intercepts the LINK, and an
+    /// unbound request would disappear into a dead tunnel instead of reaching
+    /// the login page.
+    static func captivePortalHost(interface: String) -> String? {
+        let result = httpBody(url: captivePortalURL, interface: interface)
+        guard result.code > 0 else { return nil }
+        if (300..<400).contains(result.code) {
+            // The redirect itself is the portal: report its host.
+            return URL(string: result.redirect)?.host ?? result.redirect
+        }
+        if result.body.contains("Success") { return nil }
+        // A captive portal rewrites the body; an unrelated 5xx/maintenance page
+        // on Apple's host is not something to alert about.
+        guard (200..<300).contains(result.code) else { return nil }
+        return URL(string: captivePortalURL)?.host ?? captivePortalURL
+    }
+
+    private static let captivePortalURL = "http://captive.apple.com/hotspot-detect.html"
 
     // MARK: - VPN probe
 

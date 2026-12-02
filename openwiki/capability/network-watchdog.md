@@ -58,11 +58,21 @@ One `NSTimer` on the main actor fires every `checkInterval` (default 30 s). Bloc
 
 | Verdict | Detection | Action |
 |---|---|---|
-| `.noLink` | Interface has no active status, or gateway ping fails over the physical interface | Switch to backup Wi-Fi immediately |
-| `.localOnly(domestic:, overseas:)` | Domestic URL (default `https://ip.cn/`) succeeds but overseas URL (default `https://www.google.com.hk/`) fails | Do NOT switch Wi-Fi — the physical link is fine; restart VPN instead |
-| `.overseasOK(detail:)` | Overseas URL returns any HTTP status over the physical interface | Healthy; no action |
+| `.noLink` | No interface with an active link, or gateway ping fails AND the interface-bound domestic probe fails | Switch to backup Wi-Fi immediately |
+| `.localOnly(domestic:, overseas:)` | Domestic URL (default `https://www.baidu.com/`) answers but the overseas URL fails, and no captive portal is behind it | Do NOT switch Wi-Fi — the physical link is fine; restart VPN instead |
+| `.captivePortal(host:)` | Domestic answers, overseas does not, AND Apple's connectivity page (interface-bound) returns something other than `Success` | Nothing automatic: no VPN restart, no switch, no heartbeat. Shows 「需要网页登录」 until the user signs in, then the recovery notice reports how long the portal blocked the network |
+| `.overseasOK(detail:)` | Overseas URL answers 2xx/3xx | Healthy; no action |
 
-**Key design rule**: probes bind to the physical interface (`ping -I en0`, `curl --interface en0`) so a full-tunnel VPN that owns the default route never masks the real link state. The old VPN-status-only (`scutil --nc status`) check was replaced because non-system VPN clients (or networks that are themselves VPNs) would not show up there.
+**Reachability rule (1.15.0)**: 2xx and 3xx count as reachable; 403 (blocked), 5xx (gateway down), a transport failure or a timeout do not. Not "200 only" — `ip.cn` answers `302 → http://127.0.0.1/` on a healthy network, and `generate_204` endpoints answer 204. `--max-redirs 0` so the FIRST status is judged (following the `127.0.0.1` redirect hangs).
+
+**Default domestic URL caveat**: `https://ip.cn/` used to be the default and is now only a fallback — on a normal Mac network it redirects into `http://127.0.0.1/` (local proxy / hijack shape), which makes it a poor first-choice probe.
+
+**Key design rule**: probes bind to the physical interface (`ping -b en0`, `curl --interface en0`) so a full-tunnel VPN that owns the default route never masks the real link state. The old VPN-status-only (`scutil --nc status`) check was replaced because non-system VPN clients (or networks that are themselves VPNs) would not show up there.
+
+- The **overseas** probe is deliberately UNBOUND — it has to go through the tunnel, that is the proof.
+- The **domestic** probe is BOUND to the linked interface (`1.15.0`). Unbound, a HALF-OPEN tunnel (default route installed, no traffic) also killed the domestic request, so the verdict became `.noLink` and the watchdog switched Wi-Fi while the physical link was fine (`netwatch.log`: `no link: en0: gateway … ok; domestic unreachable (exit 28)`). Bound, the same situation is `.localOnly` → restart the VPN.
+- A **failed gateway ping** no longer means "no link" on its own: when no interface answers the ping, an interface-bound domestic request decides, because routers and APs routinely filter ICMP to the gateway.
+- Child processes run with a hard timeout and escalate `SIGTERM` → `SIGKILL` after 2 s. Without the SIGKILL an unresponsive `networksetup` blocked the pipe read forever, leaving `isChecking == true` and freezing the whole watchdog with no log line.
 
 ## VPN restart logic
 
@@ -82,12 +92,31 @@ Periodic "still running" webhook that fires on the normal probe tick — **no de
 **Anchor rules (1.13.1)** — these exist because the heartbeat used to stall silently:
 
 - **Persisted** to `UserDefaults` (`netWatch.heartbeatClock`). An app restart (kill -9, update reload, quit/relaunch) no longer restarts the count. An anchor older than 2 × interval is discarded on start, because reporting "still running" for a process that was not running is a lie.
-- **Re-anchored only on a REAL recovery** — `NetWatchPhase.isOutage` (networkDown / switching / failed / vpnDown / recovering) returning to healthy. A brief `localOnly`/`vpnDown` blip no longer resets the window; with a 2 h interval and frequent VPN hiccups, that reset was postponing the heartbeat forever.
+- **NEVER re-anchored on recovery** (1.15.0) — the earlier rule re-anchored when any `NetWatchPhase.isOutage` state (which INCLUDES `vpnDown`) returned to healthy, so every brief VPN blip postponed the next heartbeat by a whole interval. A real log showed 09:09 → 12:01 and 15:05 → 20:23 between two heartbeats with a 7200 s interval. The anchor now means "the last heartbeat was actually sent"; the cadence can only drift by one check interval (plus the outage itself, during which no heartbeat can be sent).
 - **Re-anchored on wake** (`NSWorkspace.didWakeNotification` → `handleWake()`), which also probes immediately. A sleeping `Timer` coalesces missed fires into one, so a nap crossing the interval used to deliver a single stale heartbeat right after waking — the notorious "one notification at 2 am".
 - **Shortened interval** takes effect at once: re-anchor only if the new interval has not already elapsed, so an already-due heartbeat is not postponed.
 - Every rejection is logged **once per change** (`heartbeat skipped: <reason>`), so a stalled heartbeat is visible in `netwatch.log`. The old silent `guard` made this undebuggable.
 
 **Outage anchor (1.13.1)**: `outageStart` is also persisted (`netWatch.outageStart`, 24 h stale limit) so a process restart mid-outage does not restart the 断网判定 countdown — the backup-Wi-Fi switch resumes immediately instead of waiting another full threshold. `stop(preservingOutage:)` distinguishes a user disabling the watchdog (clears both anchors) from the process going away (`AppDelegate.applicationWillTerminate` passes `true`, keeping them).
+
+## Recovery notification (1.15.0)
+
+Any degraded period that ends is announced on the very tick that detected the recovery — no waiting for the recovery chain:
+
+| Incident | Notifier | Result line |
+|---|---|---|
+| link back before `outageThresholdSeconds` | `sendRecoveryNotice()` in `handle()`'s `.overseasOK` branch | 网络已自行恢复，未触发备用网络切换 |
+| tunnel reconnected on its own (`vpnDown` → `.overseasOK`, no restart attempted) | same | 国外链接已恢复，VPN 未重启 |
+| outage that reached the switch chain | head of `runRecovery()` | 已切换到备用 Wi-Fi「…」，正在检查 VPN |
+| outage that ENDED while the app was not running (quit / relaunch / update) | `sendStartupRecoveryNotice()` on the first healthy probe after launch | 网络已恢复（守护启动时探测正常，上次运行在 MM-dd HH:mm 曾检测到断网） |
+
+The last row exists because a process that is not running cannot observe the transition: `restoreOutageStart()` keeps the anchor, `start()` remembers it in `startupOutageNotice`, and the first verdict consumes it — still down resumes the normal outage flow, already up sends the catch-up notice. The anchor is reported as a start TIME, never as a duration, since the app cannot know when the link actually came back.
+
+`runRecovery()` sends its notice **before** the VPN kill/relaunch/wait + app launch, because that chain can take a full minute and used to delay the message until long after the network was usable again. A successful chain then stays silent; only failures produce a follow-up with kind `恢复流程未完成` / `VPN 连接失败`.
+
+`recoveryNoticeMinSeconds` (default 60 s, settings: 恢复通知最小中断) suppresses the chain-less notices for shorter blips — the same log contained ten 15-30 s `localOnly` blips in one hour, and each one would have posted a message. Incidents that were already announced by a switch/VPN-failure message always report their recovery, so the floor is not applied to them.
+
+Both paths use `NetWatchWebhook.deliver`, so a notice that cannot be POSTed (fresh DHCP lease, DNS still down) is queued and flushed on the next healthy tick.
 
 ## Offline queue
 
@@ -101,13 +130,16 @@ Wi-Fi passwords live in a **separate Keychain service** (`com.aigens.jj-type.net
 
 - **Config**: `NetWatchConfig` persisted as JSON in UserDefaults under `jjtype.netWatch.config`.
 - **Wi-Fi password**: Keychain service `com.aigens.jj-type.netwatch`, account = SSID.
-- **Webhook queue**: `~/Library/Application Support/JJType/NetWatchQueue.json`.
+- **Webhook queue**: `~/Library/Application Support/JJType/netwatch-queue.json`. The file's ABSENCE means "empty" — an empty queue is never written, so the per-tick `flush` costs one failed read instead of a rewrite.
+- **Heartbeat state**: `netWatch.heartbeatClock` (last heartbeat sent) and `netWatch.lastHeartbeatSent` (shown as 「上次心跳」, survives a relaunch).
+- **Outage anchor**: `netWatch.outageStart`, 24 h stale limit.
 
 ## Settings page gotchas
 
 - **All fields save on edit** — switching pages never overwrites in-progress edits; leaving the page ends editing.
 - **Empty numeric fields** revert to the previous valid value instead of collapsing to the minimum.
 - **Missing selected app** in the dropdown is preserved and labelled "(未找到)" rather than silently cleared.
+- **The 启用 checkbox follows the service** — the menu bar can toggle the watchdog while the page is not visible, and a stale checkbox would be written back by the next save (silently re-enabling it). Every other field stays page-owned so an in-progress edit is never overwritten.
 - **If the watchdog turns Wi-Fi on to switch, and the switch fails**, Wi-Fi is restored to its previous state (prevents idle radio drain on a machine that normally uses wired ethernet).
 
 ## Dependencies on other systems

@@ -38,6 +38,7 @@ final class SettingsStore {
         static let hotkeyColorPicker = "jjtype.hotkey.colorPicker"
         static let hotkeyQRCode = "jjtype.hotkey.qrCode"
         static let hotkeyDevTool = "jjtype.hotkey.devTool"
+        static let hotkeyCleaner = "jjtype.hotkey.cleaner"
         static let hotkeySelectionBar = "jjtype.hotkey.selectionBar"
         static let hotkeyWindowLeft = "jjtype.hotkey.windowLeft"
         static let hotkeyWindowRight = "jjtype.hotkey.windowRight"
@@ -233,6 +234,12 @@ final class SettingsStore {
     var devToolHotkey: Hotkey {
         get { hotkey(forKey: Key.hotkeyDevTool) ?? .defaultDevTool }
         set { saveHotkey(newValue, forKey: Key.hotkeyDevTool); onHotkeyChanged?() }
+    }
+
+    /// ⌥C — opens the cleaner window.
+    var cleanerHotkey: Hotkey {
+        get { hotkey(forKey: Key.hotkeyCleaner) ?? .defaultCleaner }
+        set { saveHotkey(newValue, forKey: Key.hotkeyCleaner); onHotkeyChanged?() }
     }
 
     /// Summons the selection action bar on demand (works even when the

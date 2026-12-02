@@ -58,6 +58,7 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
     private let webhookField = NSTextField()
     private let notifySuccessToggle = NSButton(checkboxWithTitle: "成功时通知", target: nil, action: nil)
     private let notifyFailureToggle = NSButton(checkboxWithTitle: "失败时通知", target: nil, action: nil)
+    private let recoveryMinField = NSTextField()
     private let heartbeatToggle = NSButton(checkboxWithTitle: "定期发送「守护进程运行中」通知", target: nil, action: nil)
     private let heartbeatIntervalField = NSTextField()
     private let webhookTestButton = Theme.button("发送测试通知", symbol: "paperplane")
@@ -68,7 +69,8 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
 
     /// Number fields skipped by `controlTextDidChange` (see there).
     private var numberFields: [NSTextField] {
-        [intervalField, outageField, cooldownField, vpnGraceField, heartbeatIntervalField]
+        [intervalField, outageField, cooldownField, vpnGraceField,
+         recoveryMinField, heartbeatIntervalField]
     }
 
     init(service: NetWatchService) {
@@ -211,10 +213,13 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         card.content.addArrangedSubview(fieldExplanation("切换冷却",
             "两次切换备用网络之间的最短间隔。默认 300 秒（5 分钟）。切换失败后不会立刻反复重试，避免 Wi-Fi 被反复断开重连。"))
         card.content.addArrangedSubview(fieldExplanation("三层探测",
-            "① 先看物理链路（有网卡、网关能 ping 通）。连链路都不通时不会发任何请求，直接走「备用网络 → OpenVPN」。\n"
+            "① 先看物理链路（有网卡、网关能 ping 通；网关禁 ping 时用绑定该网卡的国内请求确认）。链路不通时不发任何请求，"
+            + "直接走「备用网络 → OpenVPN」。\n"
             + "② 再打开**国外链接**：能打开就说明出国的路是通的，判定健康。\n"
             + "③ 国外打不开时，才进一步测**国内链接**：国内通 → 只重启 OpenVPN，不动网络；国内也不通 → 判定断网，切备用网络。\n"
-            + "只要能返回任意 HTTP 状态码（含 302）就算通，只有连接失败/超时才判定不通。"))
+            + "「通」的标准是返回 **2xx / 3xx**（200、204、301、302 都算）；403 被封锁、5xx 网关故障、连接失败或超时都算不通。\n"
+            + "另外会抽查一次 Apple 的连通性页面：如果它能连上却把内容换成了登录页，判定为「需要网页登录」（酒店 / 机场 Wi-Fi），"
+            + "此时不会重启 VPN、也不会切备用网络 —— 这类网络只能手动登录。"))
         return card
     }
 
@@ -330,8 +335,10 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         card.content.addArrangedSubview(heartbeatToggle)
 
         configureNumberField(heartbeatIntervalField, value: config.heartbeatIntervalSeconds)
+        configureNumberField(recoveryMinField, value: config.recoveryNoticeMinSeconds)
         card.content.addArrangedSubview(formGrid([
             ("心跳间隔（秒）", heartbeatIntervalField),
+            ("恢复通知最小中断（秒）", recoveryMinField),
         ]))
 
         webhookTestButton.target = self
@@ -344,10 +351,14 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         card.content.addArrangedSubview(webhookResultLabel)
 
         card.content.addArrangedSubview(hint("通知格式：标题 / 时间 / 主机 / 原因 / 结果 / 详情，末尾带分隔线，方便在群里按条阅读。断网期间通知会进入本地队列，网络恢复后自动补发。"))
+        card.content.addArrangedSubview(fieldExplanation("恢复通知",
+            "任何一次中断结束（断链自行恢复、切到备用网络、或 VPN 自己重新连上）都会在探测到恢复的**那一次检查**里立刻发一条「网络已恢复」，"
+            + "不等 VPN 重启 / App 启动完成 —— 那一步较慢，之前正是它把恢复通知拖到了网络已经可用之后。"
+            + "中断时长小于「恢复通知最小中断」不单独通知，避免 VPN 抖动十几秒就刷一条。"))
         card.content.addArrangedSubview(fieldExplanation("心跳通知",
             "开启后，只要网络正常，每隔「心跳间隔」就发一条「守护进程仍在运行」的通知，用来确认守护没有悄悄退出。"
             + "默认 7200 秒（2 小时）。它借用正常的探测节奏，不额外开定时器，所以实际间隔可能比设定值多出一个检查间隔。"
-            + "断网期间不发；网络真正恢复后从恢复那一刻重新计时，不会紧接着恢复通知再发一条。"
+            + "断网期间不发；恢复后仍按上次心跳的时间继续计时，间隔不会被断网或恢复推迟（因此可能紧接着恢复通知再发一条）。"
             + "Mac 休眠期间不会发；睡眠超过一个间隔醒来后，计时会从醒来的时刻重新开始，而不是醒来立刻补发一条。"))
         return card
     }
@@ -403,8 +414,23 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         // Flush anything still being edited before the page is hidden, so a
         // pending edit is saved rather than silently dropped.
         view.window?.makeFirstResponder(nil)
+        syncEnabledToggle()
         refreshStatus()
         loadAppList()
+    }
+
+    /// Keeps the 启用 checkbox in sync with the service.
+    ///
+    /// The toggle can also be flipped from the menu bar. Without this the
+    /// checkbox kept its old state and the NEXT save ("var newConfig = config"
+    /// plus that stale checkbox) silently switched the watchdog back on — or
+    /// off — behind the user's back. Only the toggle is synced: the text fields
+    /// stay owned by the page so an in-progress edit is never overwritten.
+    private func syncEnabledToggle() {
+        let live = service.config.enabled
+        guard live != config.enabled else { return }
+        config.enabled = live
+        enabledToggle.state = live ? .on : .off
     }
 
     /// One-time population from the persisted config, run after `build()`.
@@ -428,6 +454,7 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         webhookField.stringValue = config.webhookURL
         notifySuccessToggle.state = config.notifyOnSuccess ? .on : .off
         notifyFailureToggle.state = config.notifyOnFailure ? .on : .off
+        recoveryMinField.stringValue = String(config.recoveryNoticeMinSeconds)
         heartbeatToggle.state = config.heartbeatEnabled ? .on : .off
         heartbeatIntervalField.stringValue = String(config.heartbeatIntervalSeconds)
         loadAppList()
@@ -435,6 +462,8 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
     }
 
     @objc private func statusChanged() {
+        // A menu-bar toggle can arrive while this page is visible.
+        syncEnabledToggle()
         refreshStatus()
     }
 
@@ -567,6 +596,7 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         newConfig.webhookURL = webhookField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         newConfig.notifyOnSuccess = notifySuccessToggle.state == .on
         newConfig.notifyOnFailure = notifyFailureToggle.state == .on
+        newConfig.recoveryNoticeMinSeconds = positiveInt(recoveryMinField, fallback: config.recoveryNoticeMinSeconds)
         newConfig.heartbeatEnabled = heartbeatToggle.state == .on
         newConfig.heartbeatIntervalSeconds = positiveInt(heartbeatIntervalField, fallback: config.heartbeatIntervalSeconds)
 

@@ -229,7 +229,11 @@ final class IconTileView: NSView {
         gradientLayer.cornerRadius = side * 0.28
         layer?.addSublayer(gradientLayer)
 
+        // Never leave a bare gradient: a mistyped symbol name (SF Symbols has
+        // no `app.badge.minus`, for instance) used to render an empty tile.
         imageView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            ?? NSImage(systemSymbolName: "square.dashed",
+                       accessibilityDescription: nil)
         imageView.contentTintColor = .white
         imageView.imageScaling = .scaleProportionallyUpOrDown
         imageView.translatesAutoresizingMaskIntoConstraints = false

@@ -126,6 +126,7 @@ final class SettingsWindowController: NSWindowController {
     private var colorPickerRecorder: HotkeyRecorderView?
     private var qrCodeRecorder: HotkeyRecorderView?
     private var devToolRecorder: HotkeyRecorderView?
+    private var cleanerRecorder: HotkeyRecorderView?
     private var selectionBarRecorder: HotkeyRecorderView?
 
     // MARK: - Launch page
@@ -678,6 +679,7 @@ final class SettingsWindowController: NSWindowController {
             ("取色", store.colorPickerHotkey, .colorPicker),
             ("二维码", store.qrCodeHotkey, .qrCode),
             ("开发工具", store.devToolHotkey, .devTool),
+            ("清理", store.cleanerHotkey, .cleaner),
             ("窗口左半屏", store.windowLeftHotkey, .windowLeft),
             ("窗口右半屏", store.windowRightHotkey, .windowRight),
             ("窗口最大化", store.windowMaximizeHotkey, .windowMaximize),
@@ -701,6 +703,7 @@ final class SettingsWindowController: NSWindowController {
             case .colorPicker: colorPickerRecorder = recorder
             case .qrCode: qrCodeRecorder = recorder
             case .devTool: devToolRecorder = recorder
+            case .cleaner: cleanerRecorder = recorder
             case .selectionBar: selectionBarRecorder = recorder
             case .windowLeft, .windowRight, .windowMaximize, .windowCenter, .windowNextDisplay:
                 // Window tiling rows need no stored reference — nothing refreshes them.
@@ -1744,6 +1747,7 @@ final class SettingsWindowController: NSWindowController {
         case .colorPicker: return store.colorPickerHotkey
         case .qrCode: return store.qrCodeHotkey
         case .devTool: return store.devToolHotkey
+        case .cleaner: return store.cleanerHotkey
         case .selectionBar: return store.selectionBarHotkey
         case .windowLeft: return store.windowLeftHotkey
         case .windowRight: return store.windowRightHotkey
@@ -1765,6 +1769,7 @@ final class SettingsWindowController: NSWindowController {
         case .colorPicker: store.colorPickerHotkey = hotkey
         case .qrCode: store.qrCodeHotkey = hotkey
         case .devTool: store.devToolHotkey = hotkey
+        case .cleaner: store.cleanerHotkey = hotkey
         case .selectionBar:
             store.selectionBarHotkey = hotkey
             selectionBarHintLabel?.stringValue = Self.selectionBarHintText(hotkey: hotkey)
@@ -1793,6 +1798,7 @@ final class SettingsWindowController: NSWindowController {
         case .colorPicker: return colorPickerRecorder
         case .qrCode: return qrCodeRecorder
         case .devTool: return devToolRecorder
+        case .cleaner: return cleanerRecorder
         case .selectionBar: return selectionBarRecorder
         // Window rows are created on the fly and never refreshed afterwards,
         // so they carry no stored reference; applying a binding still works
@@ -1998,6 +2004,7 @@ final class SettingsWindowController: NSWindowController {
         if store.colorPickerHotkey == hotkey { return "取色" }
         if store.qrCodeHotkey == hotkey { return "二维码" }
         if store.devToolHotkey == hotkey { return "开发工具" }
+        if store.cleanerHotkey == hotkey { return "清理" }
         if store.selectionBarHotkey == hotkey { return "划词动作条" }
         return store.launchItems.first { $0.id != id && $0.hotkey == hotkey }?.name
     }

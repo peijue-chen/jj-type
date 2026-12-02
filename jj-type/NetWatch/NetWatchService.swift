@@ -25,6 +25,9 @@ enum NetWatchPhase: Equatable {
     case recovering
     case vpnDown(since: Date)
     case failed(reason: String)
+    /// Link works, but a login page blocks the internet (hotel / airport /
+    /// office Wi-Fi). Nothing automatic can fix it; the user has to sign in.
+    case needsLogin(host: String)
 
     var title: String {
         switch self {
@@ -35,22 +38,19 @@ enum NetWatchPhase: Equatable {
         case .recovering: return "正在恢复"
         case .vpnDown: return "VPN 断开"
         case .failed: return "失败"
+        case .needsLogin: return "需要网页登录"
         }
     }
 
-    var isDown: Bool {
-        switch self {
-        case .networkDown, .switching, .failed: return true
-        default: return false
-        }
-    }
-
-    /// A real outage (link/switch/VPN), as opposed to a healthy tick or a
-    /// transient state. Used to decide whether returning to `.healthy` counts
-    /// as a recovery worth re-anchoring the heartbeat window for.
+    /// A real outage (link / switch / VPN), as opposed to a healthy tick.
+    ///
+    /// Drives the recovery notice: returning to healthy from one of these states
+    /// is what the user is told about ("网络已恢复"). It is NOT used for the
+    /// heartbeat any more — that cadence is anchored to the last SENT heartbeat
+    /// only (see `NetWatchService.maybeSendHeartbeat`).
     var isOutage: Bool {
         switch self {
-        case .networkDown, .switching, .failed, .vpnDown, .recovering: return true
+        case .networkDown, .switching, .failed, .vpnDown, .recovering, .needsLogin: return true
         case .disabled, .healthy: return false
         }
     }
@@ -82,8 +82,12 @@ final class NetWatchService {
     /// Memory-only was a real failure mode: with a 2 h interval and an app that
     /// is relaunched (or restarted by an update) more often than that, every
     /// start re-anchored to "now" and the heartbeat never came due at all.
-    /// It is still re-anchored on a REAL recovery (so a heartbeat never lands
-    /// right after a recovery notification) and on wake from sleep.
+    ///
+    /// It is re-anchored ONLY on wake from sleep (the interval counts awake
+    /// time) plus an explicit user change of the interval. It is deliberately
+    /// NOT re-anchored after a recovery any more: that reset pushed the next
+    /// heartbeat a full interval out on every VPN blip, producing the 3-5 h gaps
+    /// users saw between two heartbeats.
     private(set) var heartbeatClock: Date? {
         didSet {
             if let heartbeatClock {
@@ -97,7 +101,21 @@ final class NetWatchService {
 
     private static let heartbeatClockKey = "netWatch.heartbeatClock"
     /// Last time a heartbeat webhook was actually delivered (shown in the UI).
-    private(set) var lastHeartbeatSent: Date?
+    ///
+    /// Persisted: the settings page reads it as 「上次心跳」, and a memory-only
+    /// value made that line vanish on every relaunch — the moment it matters
+    /// most ("is the watchdog still sending?").
+    private(set) var lastHeartbeatSent: Date? {
+        didSet {
+            if let lastHeartbeatSent {
+                UserDefaults.standard.set(lastHeartbeatSent.timeIntervalSince1970,
+                                          forKey: Self.lastHeartbeatSentKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.lastHeartbeatSentKey)
+            }
+        }
+    }
+    private static let lastHeartbeatSentKey = "netWatch.lastHeartbeatSent"
     /// After a failed heartbeat send, wait this long before trying again so a
     /// broken endpoint is not hammered on every 30 s tick.
     private var heartbeatRetryAt: Date?
@@ -118,6 +136,17 @@ final class NetWatchService {
     /// re-run the full VPN + app + webhook chain on every single tick.
     private var needsRecovery = false
 
+    /// Outage anchor inherited from the PREVIOUS process (see
+    /// `restoreOutageStart()`), consumed by the first verdict after launch.
+    ///
+    /// Exists because a quit/relaunch/update in the middle of an outage used to
+    /// swallow the recovery completely: the network came back while the app was
+    /// not running, so no tick ever saw the transition and the user was never
+    /// told. The anchor is deliberately reported as a TIME, never as a duration
+    /// — the app cannot know when the link actually came back, and "断网约 9
+    /// 小时" for a 10-minute outage would be a lie.
+    private var startupOutageNotice: Date?
+
     private weak var store: SettingsStore?
     private var timer: Timer?
     private var isChecking = false
@@ -126,7 +155,6 @@ final class NetWatchService {
     private var isSwitching = false
     private var isRestartingVPN = false
     private var isRecovering = false
-    private var consecutiveFailures = 0
     /// When the CURRENT outage began, PERSISTED (`UserDefaults`) so a `kill -9`
     /// during an outage does not restart the 断网判定 countdown.
     ///
@@ -148,8 +176,19 @@ final class NetWatchService {
     /// A persisted outage older than 24 h is ignored on start: too old to be
     /// the same incident.
     private static let outageStaleLimit: TimeInterval = 24 * 60 * 60
+    /// Short timestamp used in notification text ("11-27 01:23").
+    private static let stampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "MM-dd HH:mm"
+        return formatter
+    }()
 
     private var vpnDownStart: Date?
+    /// When the current captcha-free 「需要网页登录」 period began. Feeds the
+    /// duration of the recovery notice — a portal visit is an outage from the
+    /// user's point of view even though no action can fix it.
+    private var loginStart: Date?
     private var lastSwitchAttempt: Date?
     private var backoffUntil: Date?
     /// Consecutive failed VPN restarts + the exponential backoff deadline.
@@ -245,10 +284,21 @@ final class NetWatchService {
             // First heartbeat lands one full interval after the service starts.
             heartbeatClock = Date()
         }
+        // A heartbeat sent by a previous process is still the last one; the
+        // settings page must not claim "never" just because the app restarted.
+        let storedBeat = UserDefaults.standard.double(forKey: Self.lastHeartbeatSentKey)
+        if storedBeat > 0 {
+            lastHeartbeatSent = Date(timeIntervalSince1970: storedBeat)
+        }
         // Resume an outage that was already in progress when this process died.
         // Without it a `kill -9` mid-outage restarted the whole 断网判定
         // countdown, delaying the backup-Wi-Fi switch the user was waiting for.
         restoreOutageStart()
+        // An outage in progress must not be displayed as 正常 during the seconds
+        // before the first probe answers.
+        if let outageStart {
+            phase = .networkDown(since: outageStart)
+        }
         // While the Mac sleeps the timer does not fire, so a nap longer than
         // the interval would otherwise swallow a whole heartbeat window and
         // send the next one only after ANOTHER full interval. Re-anchor on
@@ -294,12 +344,13 @@ final class NetWatchService {
         // slate, otherwise a stale `needsRecovery` / `outageStart` would fire a
         // VPN restart and an app launch the user never triggered.
         needsRecovery = false
-        consecutiveFailures = 0
         if !preservingOutage {
             // Clearing this also erases the PERSISTED anchor (see didSet).
             outageStart = nil
         }
         vpnDownStart = nil
+        loginStart = nil
+        startupOutageNotice = nil
         lastSwitchAttempt = nil
         backoffUntil = nil
         isChecking = false
@@ -354,6 +405,11 @@ final class NetWatchService {
         // broken network switches to the backup Wi-Fi immediately instead of
         // waiting out a fresh threshold.
         outageStart = anchor
+        // The first probe this start() triggers decides what the anchor means:
+        // still down → the normal outage flow (switch / VPN, and its own notice
+        // when it ends), already up → the recovery happened while the app was
+        // not running, so it has to be reported here.
+        startupOutageNotice = anchor
         NetWatchLog.note("outage anchor restored (in progress for \(Int(age))s)")
     }
 
@@ -423,6 +479,10 @@ final class NetWatchService {
         // is not a system VPN service is judged correctly too.
         let current = await Task.detached { NetWatchProbe.httpProbe(url: cfg.overseasProbeURL) }.value
         if current.reachable {
+            // The tunnel is fine: drop any stale degraded anchor, otherwise the
+            // NEXT unrelated `.overseasOK` tick would report a bogus "down for
+            // hours" duration in its recovery notice.
+            vpnDownStart = nil
             vpnRestartFailures = 0
             vpnRestartBackoffUntil = nil
             return true
@@ -458,6 +518,11 @@ final class NetWatchService {
         // request was in flight). Acting on it would flip the phase back to
         // .healthy and show "正常" while the timer is already gone.
         guard self.config.enabled else { return }
+        // Consumed exactly once: this first verdict decides whether the outage
+        // inherited from the previous process is still running (normal flow) or
+        // already over (startup notice).
+        let inheritedOutage = startupOutageNotice
+        startupOutageNotice = nil
         lastCheck = Date()
         lastProbeDetail = connectivity.detail
         // A layer change always logs; a repeated layer logs once per 30 min
@@ -471,19 +536,25 @@ final class NetWatchService {
         switch connectivity {
         case .overseasOK:
             // Captured before the phase is mutated: a transition from anything
-            // other than `.healthy` means the network just came back, and the
-            // heartbeat window must restart from that moment.
+            // other than `.healthy` means the network just came back, and a
+            // recovery notice is due.
             let wasHealthy = phase == .healthy
-            // A real link/VPN outage (as opposed to a transient blip) — see
-            // the heartbeat note below.
+            // A real link/VPN outage (as opposed to a healthy tick).
             let wasDown = phase.isOutage
-            consecutiveFailures = 0
-            // READ THE DURATION BEFORE CLEARING THE ANCHOR. This used to be the
-            // other way round, so `outageDuration` always saw a nil start and
-            // the recovery notification reported "未能确定中断时长" for every
-            // real outage.
+            // READ THE DURATIONS BEFORE CLEARING THE ANCHORS. This used to be
+            // the other way round, so `outageDuration` always saw a nil start
+            // and the recovery notification reported "未能确定中断时长" for
+            // every real outage.
             let outage = outageDuration
+            // A link outage that cleared while the tunnel was still blocked
+            // leaves only `vpnDownStart` behind — the longest of the three is
+            // the honest "how long was it unusable" figure.
+            let vpnDown = vpnDownStart.map { Int(Date().timeIntervalSince($0)) } ?? 0
+            let portalDown = loginStart.map { Int(Date().timeIntervalSince($0)) } ?? 0
+            let downSeconds = max(outage, max(vpnDown, portalDown))
+            let justRecovered = !wasHealthy && wasDown
             outageStart = nil
+            loginStart = nil
             if needsRecovery {
                 needsRecovery = false
                 Task { [weak self] in
@@ -493,27 +564,47 @@ final class NetWatchService {
             } else {
                 phase = .healthy
                 vpnDownStart = nil
+                // A stale 「最近错误」 must not survive a clean probe (it used to
+                // stay on screen forever after e.g. one failed switch).
+                lastError = nil
                 // Healthy again: forget the failure history so a future incident
                 // starts from a 2-minute backoff, not a 30-minute one.
                 vpnRestartFailures = 0
                 vpnRestartBackoffUntil = nil
+                // The recovery chain never ran (the link came back before the
+                // 断网判定 threshold, or the tunnel reconnected on its own), so
+                // this is the ONLY place that can tell the user "it is back".
+                // It fires on the very tick that detected the recovery, which
+                // is what 「恢复后马上有通知」 means — these incidents used to
+                // be completely silent.
+                if let inheritedOutage {
+                    // The outage ended while the previous process was gone: no
+                    // tick saw the transition, so this first healthy probe is
+                    // the only chance to say "it is back". Checked BEFORE the
+                    // normal notice because the inherited anchor would make the
+                    // duration include the time the app spent closed.
+                    sendStartupRecoveryNotice(config: config,
+                                              anchor: inheritedOutage,
+                                              detail: connectivity.detail)
+                } else if justRecovered, downSeconds >= config.recoveryNoticeMinSeconds {
+                    sendRecoveryNotice(config: config,
+                                       seconds: downSeconds,
+                                       result: outage > 0
+                                           ? "网络已自行恢复，未触发备用网络切换"
+                                           : (portalDown > 0
+                                              ? "网页登录已完成，网络恢复"
+                                              : (vpnRestartFailures > 0
+                                                 ? "国外链接已恢复（此前 VPN 重启未成功）"
+                                                 : "国外链接已恢复，VPN 未重启")),
+                                       detail: connectivity.detail)
+                }
             }
-            // Only a genuine RECOVERY re-anchors the heartbeat. A transient
-            // flip into `localOnly`/`vpnDown` (a VPN reconnect hiccup, which is
-            // common overnight) used to reset the clock on every return, so
-            // with a long interval the heartbeat could be postponed forever —
-            // the exact "one heartbeat at 2 am, then nothing" symptom.
-            //
-            // `wasDown` is the second half of the fix: an `.overseasOK` probe
-            // after a long outage is a real recovery and deserves a fresh
-            // window (the recovery notification just went out), but a flip
-            // back from a brief `localOnly`/`failed` blip must not defer a
-            // heartbeat that is already due.
-            if !wasHealthy, wasDown {
-                heartbeatClock = Date()
-                heartbeatRetryAt = nil
-                NetWatchLog.note("heartbeat anchor reset after recovery")
-            }
+            // The heartbeat clock is deliberately NOT re-anchored on recovery
+            // any more. The anchor means "the last heartbeat was actually sent",
+            // and resetting it here pushed the next one a FULL interval out: a
+            // real log showed 09:09 → 12:01 and 15:05 → 20:23 (3-5 h) because
+            // every brief `localOnly` blip reset it again. Only wake-from-sleep
+            // re-anchors (the interval counts AWAKE time) — see handleWake().
             if config.webhookEnabled {
                 Task { await NetWatchWebhook.flush(urlString: config.webhookURL) }
             }
@@ -525,13 +616,30 @@ final class NetWatchService {
             if shouldLog {
                 NetWatchLog.note("overseas unreachable (\(overseas)) but domestic ok → \(config.vpnTestEnabled ? "restart vpn" : "vpn checks disabled")")
             }
-            consecutiveFailures = 0
-            outageStart = nil
+            // Leaving a portal: 403/5xx abroad while the domestic link answers.
+            // The portal verdict is never part of a recovery chain, so this is
+            // not announced as "网络已恢复" — the block simply cleared.
+            if case .needsLogin(let host) = phase {
+                NetWatchLog.note("left captive portal at \(host): overseas now answers (\(overseas))")
+                lastError = nil
+            }
+            loginStart = nil
+            // Keep the link-outage anchor while a recovery chain is still
+            // pending: the real "how long was it down" figure is reported by
+            // runRecovery(), and clearing it here made every switched outage
+            // report "未能确定中断时长".
+            if !needsRecovery {
+                outageStart = nil
+            }
             guard config.vpnTestEnabled else {
                 // The user turned VPN handling off, so nothing is restarted.
                 // Do NOT report `.healthy` though: the overseas link is still
                 // down, and a green "正常" would hide that.
-                vpnDownStart = nil
+                //
+                // The degraded start is KEPT (not nil'ed) so the eventual
+                // recovery notice can report a real duration instead of
+                // "未能确定中断时长".
+                if vpnDownStart == nil { vpnDownStart = Date() }
                 phase = .failed(reason: "国外不可访问（已关闭 VPN 自动处理）")
                 lastError = "国外不可访问：国内正常（\(domestic)），国外失败（\(overseas)）"
                 break
@@ -541,6 +649,29 @@ final class NetWatchService {
                 Task { await NetWatchWebhook.flush(urlString: config.webhookURL) }
             }
 
+        case .captivePortal(let host):
+            // The link is up but every request lands on a login page. No
+            // automatic action exists (the watchdog cannot type credentials),
+            // and switching the backup network / restarting the VPN would be
+            // pure guesswork. Report it once and keep probing: the moment the
+            // user finishes the login in a browser, the next tick returns to
+            // `.overseasOK` and the normal recovery notice fires.
+            //
+            // Cleared like a link outage, so the heartbeat stays quiet while the
+            // portal is up (a "still running" message would be misleading when
+            // nothing actually works).
+            if shouldLog {
+                NetWatchLog.note("captive portal detected at \(host) — 需要网页登录")
+            }
+            // Remembered so the recovery notice can say how long the network was
+            // unusable (a portal visit is a real outage from the user's point of
+            // view, it just cannot be fixed automatically).
+            if loginStart == nil { loginStart = Date() }
+            if !needsRecovery { outageStart = nil }
+            vpnDownStart = nil
+            phase = .needsLogin(host: host)
+            lastError = "网络需要网页登录（\(host)）"
+
         case .noLink(let reason):
             // Not even the domestic internet works. Do not call any API yet —
             // this is the "switch to the backup line, then bring the VPN up"
@@ -548,7 +679,6 @@ final class NetWatchService {
             if shouldLog {
                 NetWatchLog.note("no link (\(reason)) → backup network path")
             }
-            consecutiveFailures += 1
             if outageStart == nil {
                 outageStart = Date()
                 NetWatchLog.note("outage started, threshold \(config.outageThresholdSeconds)s")
@@ -570,6 +700,7 @@ final class NetWatchService {
         case .noLink: return "noLink"
         case .localOnly: return "localOnly"
         case .overseasOK: return "overseasOK"
+        case .captivePortal: return "needsLogin"
         }
     }
 
@@ -613,7 +744,8 @@ final class NetWatchService {
     /// Called from the healthy branch of `handle()`, i.e. on the normal probe
     /// tick — there is no dedicated timer. The heartbeat only fires once the
     /// configured interval has elapsed, so with a 30 s check interval it lands
-    /// within 30 s of the target.
+    /// within 30 s of the target. The anchor is the last SENT heartbeat, so the
+    /// cadence stays honest even across outages and recoveries.
     ///
     /// Deliberately uses `NetWatchWebhook.send` (not `deliver`): a heartbeat is
     /// only meaningful "now", so a failed one must NOT enter the offline queue
@@ -678,9 +810,9 @@ final class NetWatchService {
                 // every tick.
                 //
                 // Only if nothing else has moved the clock in the meantime: a
-                // recovery (or a stop/start) resets it to "now", and that must
-                // win — otherwise a slow failing send would resurrect a stale
-                // anchor and fire an early heartbeat right after recovery.
+                // wake, a stop/start or an interval change re-anchors it to
+                // "now", and that must win — otherwise a slow failing send
+                // would resurrect a stale anchor and fire an early heartbeat.
                 if self.heartbeatClock == now {
                     self.heartbeatClock = clock
                     self.heartbeatRetryAt = Date().addingTimeInterval(300)
@@ -789,6 +921,14 @@ final class NetWatchService {
                                    keepPoweredOn: !manual)
         }.value
 
+        // The watchdog may have been switched off while the (blocking) join was
+        // running. A finished action must not resurrect a phase or send a
+        // message for a disabled watchdog.
+        guard self.config.enabled else {
+            NetWatchLog.note("switch result discarded: watchdog disabled")
+            return
+        }
+
         guard joined else {
             lastError = "无法连接备用 Wi-Fi \(config.backupSSID)"
             phase = .failed(reason: lastError ?? "")
@@ -821,8 +961,14 @@ final class NetWatchService {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
         }
 
+        guard self.config.enabled else {
+            NetWatchLog.note("switch verification discarded: watchdog disabled")
+            return
+        }
+
         guard connectivity.hasInternet else {
-            lastError = "已连接 \(config.backupSSID)，但网络仍不可用"
+            let why = connectivity.captiveHost != nil ? "需要网页登录" : "探测不到外网"
+            lastError = "已连接 \(config.backupSSID)，但\(why)"
             phase = .failed(reason: lastError ?? "")
             backoffUntil = Date().addingTimeInterval(300)
             if manual {
@@ -834,7 +980,7 @@ final class NetWatchService {
             await notify(config: config, message: NetWatchMessage(
                 kind: .networkUnusable,
                 reason: "主网络中断 \(outageText(outageDuration))，需要切换备用网络",
-                result: "已加入备用 Wi-Fi「\(config.backupSSID)」，但探测不到外网，将在 5 分钟后重试",
+                result: "已加入备用 Wi-Fi「\(config.backupSSID)」，但\(why)，将在 5 分钟后重试",
                 detail: connectivity.detail))
             publishStatus()
             return
@@ -851,7 +997,7 @@ final class NetWatchService {
                           switchedTo: config.backupSSID)
     }
 
-    /// Runs the post-outage chain once: VPN → app → notification.
+    /// Runs the post-outage chain once: notification → VPN → app.
     ///
     /// `outageSeconds` and `switchedTo` only feed the notification text; the
     /// actions themselves do not depend on them. `connectivity` decides whether
@@ -861,11 +1007,58 @@ final class NetWatchService {
                              connectivity: Connectivity,
                              outageSeconds: Int,
                              switchedTo: String? = nil) async {
-        guard !isRecovering else { return }
+        // `self.config`, not the captured copy: it may have been disabled after
+        // the action was queued.
+        guard self.config.enabled, !isRecovering else { return }
         isRecovering = true
         defer { isRecovering = false }
+
+        // A switch can land on a network that only answers a login page. No
+        // automatic step can fix that (the watchdog cannot type credentials),
+        // so stop here: restarting the VPN or launching the app would be pure
+        // guesswork, and the user needs the login hint instead.
+        if let host = connectivity.captiveHost {
+            if loginStart == nil { loginStart = Date() }
+            phase = .needsLogin(host: host)
+            lastError = "网络需要网页登录（\(host)）"
+            publishStatus()
+            NetWatchLog.note("recovery stopped: captive portal at \(host)")
+            if config.notifyOnFailure {
+                await notify(config: config, message: NetWatchMessage(
+                    kind: .needsLogin,
+                    reason: "主网络中断 \(outageText(outageSeconds))，已切换到备用网络",
+                    result: "备用网络需要网页登录，自动处理无法恢复，请在浏览器中完成登录",
+                    detail: connectivity.detail))
+            }
+            return
+        }
+
         phase = .recovering
         publishStatus()
+
+        // Notify FIRST, before the VPN restart below. 「网络恢复」must land the
+        // moment the link is usable; the kill+relaunch+wait cycle can take a
+        // full minute, and waiting for it used to delay the recovery message
+        // until long after the network was actually back. Awaited (not fired
+        // and forgotten) so it can never arrive after the follow-up message.
+        if config.notifyOnSuccess {
+            let reason: String
+            let result: String
+            let chain = config.vpnTestEnabled ? "，正在检查 VPN" : ""
+            if let switchedTo {
+                reason = "主网络中断 \(outageText(outageSeconds))，已切换备用网络"
+                result = "已切换到备用 Wi-Fi「\(switchedTo)」\(chain)"
+            } else if connectivity.overseasReachable {
+                reason = "网络中断 \(outageText(outageSeconds))，现已重新连通"
+                result = "网络已自行恢复，未切换网络\(chain)"
+            } else {
+                reason = "主网络中断 \(outageText(outageSeconds))，国内网络已恢复"
+                result = "已重新连通，但国外仍不可达\(chain)"
+            }
+            NetWatchLog.note("recovery notice (switched=\(switchedTo != nil), down \(outageSeconds)s)")
+            await notify(config: config, message: NetWatchMessage(
+                kind: .recovered, reason: reason, result: result, detail: connectivity.detail))
+        }
 
         var vpnResult: Bool?
         if config.vpnTestEnabled {
@@ -891,6 +1084,11 @@ final class NetWatchService {
             }.value
         }
 
+        guard self.config.enabled else {
+            NetWatchLog.note("recovery result discarded: watchdog disabled")
+            return
+        }
+
         lastRecovery = Date()
         let success = (vpnResult ?? true) && (appResult ?? true)
         if success {
@@ -899,13 +1097,7 @@ final class NetWatchService {
             vpnDownStart = nil
             vpnRestartFailures = 0
             vpnRestartBackoffUntil = nil
-            // Recovery just finished: restart the heartbeat window here so the
-            // first heartbeat is a full interval after the network came back,
-            // not immediately after the recovery notification.
-            heartbeatClock = Date()
-            heartbeatRetryAt = nil
-            heartbeatSkippedReason = nil
-            NetWatchLog.note("heartbeat anchor reset after recovery completed")
+            NetWatchLog.note("recovery chain completed")
         } else {
             phase = .failed(reason: "恢复后 VPN 或 App 启动失败")
             lastError = "恢复后 VPN 或 App 启动失败"
@@ -920,41 +1112,23 @@ final class NetWatchService {
         }
         publishStatus()
 
+        // "网络已恢复" already went out BEFORE the chain, so a successful chain
+        // needs no second message. Only a failure is worth a follow-up.
+        guard !success, config.notifyOnFailure else { return }
         let appName = (config.launchAppPath as NSString).lastPathComponent
             .replacingOccurrences(of: ".app", with: "")
         var results: [String] = []
-        if let switchedTo {
-            results.append("已切换到备用 Wi-Fi「\(switchedTo)」")
-        } else {
-            // "网络已恢复" is only truthful when the road abroad is back; a
-            // switch that only restored the domestic link must not claim it.
-            results.append(connectivity.overseasReachable ? "网络已恢复" : "国内网络已恢复，国外仍不可达")
-        }
         if let vpnResult {
             results.append(vpnResult ? "VPN 已连接" : "VPN 连接失败")
         }
         if let appResult {
             results.append(appResult ? "已打开 \(appName)" : "打开 \(appName) 失败")
         }
-
-        let kind: NetWatchMessage.Kind
-        if success {
-            kind = .recovered
-        } else if vpnResult == false {
-            kind = .vpnFailed
-        } else {
-            kind = .recovered
-        }
-
-        if success ? config.notifyOnSuccess : config.notifyOnFailure {
-            await notify(config: config, message: NetWatchMessage(
-                kind: kind,
-                reason: switchedTo == nil
-                    ? "主网络中断 \(outageText(outageSeconds))，现已重新连通"
-                    : "主网络中断 \(outageText(outageSeconds))，需要切换备用网络",
-                result: results.joined(separator: "；"),
-                detail: lastProbeDetail))
-        }
+        await notify(config: config, message: NetWatchMessage(
+            kind: vpnResult == false ? .vpnFailed : .recoveryFailed,
+            reason: "网络已恢复，但恢复流程未全部完成",
+            result: results.isEmpty ? "恢复后 VPN 或 App 启动失败" : results.joined(separator: "；"),
+            detail: connectivity.detail))
     }
 
     /// Full VPN restart cycle: kill OpenVPN Connect, start it again and wait
@@ -982,6 +1156,14 @@ final class NetWatchService {
             let domestic = overseas ? false : NetWatchProbe.httpProbe(url: config.domesticProbeURL).reachable
             return (overseas, domestic)
         }.value
+
+        // Same rule as the switch / recovery chain: a restart that was already
+        // in flight when the user disabled the watchdog must not flip the phase
+        // back to 正常 or send a message.
+        guard self.config.enabled else {
+            NetWatchLog.note("vpn restart result discarded: watchdog disabled")
+            return
+        }
 
         let ok = outcome.ok
         if ok {
@@ -1026,6 +1208,51 @@ final class NetWatchService {
     private func notify(config: NetWatchConfig, message: NetWatchMessage) async {
         guard config.webhookEnabled, !config.webhookURL.isEmpty else { return }
         await NetWatchWebhook.deliver(urlString: config.webhookURL, message: message)
+    }
+
+    /// Immediate "network is back" notice for an incident that never reached
+    /// the switch / VPN chain: the link returned before the 断网判定 threshold,
+    /// or the tunnel reconnected on its own.
+    ///
+    /// Uses `deliver` (queue on failure): right after a recovery the DNS or a
+    /// fresh DHCP lease may still be missing, and dropping the one message that
+    /// says "it works again" would be worse than sending it a tick later.
+    private func sendRecoveryNotice(config: NetWatchConfig,
+                                    seconds: Int,
+                                    result: String,
+                                    detail: String) {
+        guard config.webhookEnabled, !config.webhookURL.isEmpty, config.notifyOnSuccess else { return }
+        NetWatchLog.note("recovery notice (down \(seconds)s, no chain)")
+        lastRecovery = Date()
+        let message = NetWatchMessage(
+            kind: .recovered,
+            reason: "网络中断 \(outageText(seconds))，现已恢复",
+            result: result,
+            detail: detail)
+        Task { await NetWatchWebhook.deliver(urlString: config.webhookURL, message: message) }
+    }
+
+    /// Reports an outage that ENDED while the app was not running (quit,
+    /// relaunch, update) — the one recovery no in-process tick can ever see.
+    ///
+    /// The anchor is reported as a start TIME and never as a duration: the
+    /// process cannot know when the link came back, and a 10-minute outage
+    /// described as "断网约 9 小时" (the time the app spent closed) would be a
+    /// lie. Only the `.overseasOK` verdict triggers it — a link that came back
+    /// but still cannot reach abroad is handled by the normal VPN path.
+    private func sendStartupRecoveryNotice(config: NetWatchConfig,
+                                           anchor: Date,
+                                           detail: String) {
+        guard config.webhookEnabled, !config.webhookURL.isEmpty, config.notifyOnSuccess else { return }
+        let stamp = Self.stampFormatter.string(from: anchor)
+        NetWatchLog.note("recovery notice (outage ended while app was not running, anchor \(stamp))")
+        lastRecovery = Date()
+        let message = NetWatchMessage(
+            kind: .recovered,
+            reason: "网络已恢复（守护启动时探测正常，上次运行在 \(stamp) 曾检测到断网）",
+            result: "启动后未再检测到中断，无需切换网络",
+            detail: detail)
+        Task { await NetWatchWebhook.deliver(urlString: config.webhookURL, message: message) }
     }
 
     // MARK: - Wake

@@ -22,12 +22,16 @@ struct NetWatchConfig: Equatable {
 
     /// Overseas URL. Reaching it is the real proof that the "road abroad" works
     /// — regardless of HOW that road is provided (OpenVPN, another client, or
-    /// a network that is itself a VPN). Any HTTP status counts; only a
-    /// transport failure means unreachable.
+    /// a network that is itself a VPN). 2xx/3xx counts as reachable (see
+    /// `NetWatchProbe.isReachable`); a 4xx/5xx or no answer does not.
     var overseasProbeURL: String = "https://www.google.com.hk/"
     /// Domestic URL. Used to tell "the whole internet is down" apart from
     /// "只有出国的路断了" — a distinction the old VPN-status-only check missed.
-    var domesticProbeURL: String = "https://ip.cn/"
+    ///
+    /// `https://ip.cn/` is NOT the default any more: on a normal network it
+    /// redirects to `http://127.0.0.1/` (measured 2026-12-01), which is a local
+    /// proxy / hijack shaped answer. It stays in the fallback list.
+    var domesticProbeURL: String = "https://www.baidu.com/"
     var checkIntervalSeconds: Int = 30
     var outageThresholdSeconds: Int = 600
     var switchCooldownSeconds: Int = 300
@@ -54,6 +58,18 @@ struct NetWatchConfig: Equatable {
     var webhookURL: String = ""
     var notifyOnSuccess: Bool = true
     var notifyOnFailure: Bool = true
+    /// Minimum degraded duration before a "网络已恢复" notice is sent for an
+    /// incident that never reached the switch/VPN chain (link back within the
+    /// 断网判定 threshold, or the tunnel reconnecting on its own).
+    ///
+    /// Without a floor the watchdog would post a message every time the VPN
+    /// hiccuped: a real netwatch.log showed ten 15-30 s `localOnly` blips in a
+    /// single hour. 60 s keeps those quiet while still reporting every outage a
+    /// human would notice, the moment it ends.
+    ///
+    /// Incidents that DID reach the switch chain always report their recovery
+    /// (they were already announced by a switch failure message).
+    var recoveryNoticeMinSeconds: Int = 60
 
     // MARK: - Heartbeat
 
@@ -76,6 +92,8 @@ struct NetWatchConfig: Equatable {
         copy.switchCooldownSeconds = min(max(copy.switchCooldownSeconds, 60), 86_400)
         copy.vpnGraceSeconds = min(max(copy.vpnGraceSeconds, 30), 86_400)
         copy.vpnWaitSeconds = min(max(copy.vpnWaitSeconds, 10), 600)
+        // 0 disables the floor (every recovery is reported, blips included).
+        copy.recoveryNoticeMinSeconds = min(max(copy.recoveryNoticeMinSeconds, 0), 86_400)
         // 5 minutes .. 24 hours. A shorter heartbeat would just be noise.
         copy.heartbeatIntervalSeconds = min(max(copy.heartbeatIntervalSeconds, 300), 86_400)
         copy.backupSSID = copy.backupSSID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -122,6 +140,7 @@ extension NetWatchConfig: Codable {
         case webhookURL
         case notifyOnSuccess
         case notifyOnFailure
+        case recoveryNoticeMinSeconds
         case heartbeatEnabled
         case heartbeatIntervalSeconds
     }
@@ -149,6 +168,7 @@ extension NetWatchConfig: Codable {
         webhookURL = try container.decodeIfPresent(String.self, forKey: .webhookURL) ?? fallback.webhookURL
         notifyOnSuccess = try container.decodeIfPresent(Bool.self, forKey: .notifyOnSuccess) ?? fallback.notifyOnSuccess
         notifyOnFailure = try container.decodeIfPresent(Bool.self, forKey: .notifyOnFailure) ?? fallback.notifyOnFailure
+        recoveryNoticeMinSeconds = try container.decodeIfPresent(Int.self, forKey: .recoveryNoticeMinSeconds) ?? fallback.recoveryNoticeMinSeconds
         heartbeatEnabled = try container.decodeIfPresent(Bool.self, forKey: .heartbeatEnabled) ?? fallback.heartbeatEnabled
         heartbeatIntervalSeconds = try container.decodeIfPresent(Int.self, forKey: .heartbeatIntervalSeconds) ?? fallback.heartbeatIntervalSeconds
     }

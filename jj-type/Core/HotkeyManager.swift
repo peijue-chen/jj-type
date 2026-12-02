@@ -28,6 +28,8 @@ struct Hotkey: Codable, Equatable {
     static let defaultQRCode = Hotkey(keyCode: UInt32(kVK_ANSI_Q), modifierFlags: NSEvent.ModifierFlags.option.rawValue)
     /// Developer tool window: ⌥J ("JSON").
     static let defaultDevTool = Hotkey(keyCode: UInt32(kVK_ANSI_J), modifierFlags: NSEvent.ModifierFlags.option.rawValue)
+    /// Cleaner window: ⌥C ("Clean").
+    static let defaultCleaner = Hotkey(keyCode: UInt32(kVK_ANSI_C), modifierFlags: NSEvent.ModifierFlags.option.rawValue)
     /// Selection action bar ("select"): ⌥S — the explicit way to summon the
     /// chips when the automatic bar is switched off (or in apps whose AX tree
     /// exposes no selected text).
@@ -126,6 +128,7 @@ final class HotkeyManager {
         case windowMaximize = 12
         case windowCenter = 13
         case windowNextDisplay = 14
+        case cleaner = 15
     }
 
     /// Dynamic ids (launch items) start here so they can never collide with the
@@ -143,6 +146,7 @@ final class HotkeyManager {
     var onColorPicker: (() -> Void)?
     var onQRCode: (() -> Void)?
     var onDevTool: (() -> Void)?
+    var onCleaner: (() -> Void)?
     var onSelectionBar: (() -> Void)?
     /// Window tiling fires with the action itself — one callback, five ids.
     var onWindowAction: ((WindowAction) -> Void)?
@@ -232,6 +236,8 @@ final class HotkeyManager {
                     onQRCode?()
                 case .devTool:
                     onDevTool?()
+                case .cleaner:
+                    onCleaner?()
                 case .selectionBar:
                     onSelectionBar?()
                 case .windowLeft:

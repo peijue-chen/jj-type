@@ -38,15 +38,31 @@ nonisolated enum NetWatchLog {
             let size = (try? manager.attributesOfItem(atPath: logURL.path))?[.size] as? Int ?? 0
             if size > maxBytes {
                 rotate(manager)
+                ensureDirectory(manager)
                 try? data.write(to: logURL)
             } else if let handle = try? FileHandle(forWritingTo: logURL) {
                 defer { try? handle.close() }
                 _ = try? handle.seekToEnd()
                 try? handle.write(contentsOf: data)
             } else {
+                // The file — or the whole `Logs/JJType` directory — was deleted
+                // while the app keeps running. `logURL` creates the directory
+                // only once, at static-init time, so WITHOUT this call every
+                // later write failed silently (`try?`) until the next launch.
+                ensureDirectory(manager)
                 try? data.write(to: logURL)
             }
         }
+    }
+
+    /// Recreates `~/Library/Logs/JJType` if it is missing.
+    ///
+    /// Idempotent and cheap (a stat when it exists); runs on the log's private
+    /// queue, never on the main thread. The static-init call in `logURL` stays
+    /// as the fast path — this is the self-healing one.
+    private static func ensureDirectory(_ manager: FileManager) {
+        try? manager.createDirectory(at: logURL.deletingLastPathComponent(),
+                                     withIntermediateDirectories: true)
     }
 
     /// Moves the live file to `netwatch.log.1` (replacing the older backup)
