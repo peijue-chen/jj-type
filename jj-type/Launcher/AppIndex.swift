@@ -15,6 +15,10 @@ struct DiscoveredApp: Equatable, Sendable {
     /// items must compare REAL locations: `/Applications/Safari.app` is only a
     /// symlink into the system cryptex, so the visible path is not unique.
     let canonicalPath: String
+    /// Lower-cased extra search keys: pinyin of a Chinese display name plus a
+    /// small curated table. Lets `yao` / `钥匙串` hit system apps that ship an
+    /// English bundle name ("Keychain Access"). Empty when no alias applies.
+    let aliases: String
 }
 
 /// `nonisolated` on the type (SE-0449) opts this helper out of the project-wide
@@ -51,6 +55,10 @@ nonisolated final class AppIndex: @unchecked Sendable {
         "/Applications/Utilities",
         "/System/Applications",
         "/System/Applications/Utilities",
+        // CoreServices ships several system utilities that are NOT linked into
+        // /System/Applications: Keychain Access, Wireless Diagnostics, Migration
+        // Assistant, … — without this root they were entirely unsearchable.
+        "/System/Library/CoreServices/Applications",
         "/System/Cryptexes/App/System/Applications",
         "/System/Cryptexes/App/System/Applications/Utilities",
         NSHomeDirectory() + "/Applications",
@@ -71,7 +79,8 @@ nonisolated final class AppIndex: @unchecked Sendable {
                 guard !name.isEmpty else { continue }
                 result.append(DiscoveredApp(name: name,
                                             url: URL(fileURLWithPath: path),
-                                            canonicalPath: canonical))
+                                            canonicalPath: canonical,
+                                            aliases: Self.aliases(forPath: path, displayName: name)))
             }
         }
         return result.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -109,4 +118,41 @@ nonisolated final class AppIndex: @unchecked Sendable {
         }
         return bundles
     }
+
+    // MARK: - Search aliases
+
+    /// Combined extra search keys for one app: pinyin of a Chinese display name
+    /// plus a curated table for system apps whose bundle name is English but
+    /// which users know by their Chinese name. Keyed by bundle file name so no
+    /// per-app Info.plist read is needed during the scan.
+    private static func aliases(forPath path: String, displayName name: String) -> String {
+        var parts: [String] = []
+        if let pinyin = pinyinAliases(name) { parts.append(pinyin) }
+        let fileName = (path as NSString).lastPathComponent.lowercased()
+        if let curated = curatedAliases[fileName] { parts.append(curated) }
+        return parts.joined(separator: " ").lowercased()
+    }
+
+    /// "钥匙串访问" → "yao shi chuan fang wen yscfw". Returns nil for pure-ASCII
+    /// names (their display name already matches), so the transform only runs
+    /// for apps that actually need it.
+    private static func pinyinAliases(_ name: String) -> String? {
+        guard name.unicodeScalars.contains(where: { $0.value > 0x7F }) else { return nil }
+        let mutable = NSMutableString(string: name)
+        CFStringTransform(mutable as CFMutableString, nil, kCFStringTransformMandarinLatin, false)
+        CFStringTransform(mutable as CFMutableString, nil, kCFStringTransformStripDiacritics, false)
+        let spoken = (mutable as String).lowercased()
+        let compact = spoken.replacingOccurrences(of: " ", with: "")
+        let initials = spoken.split(separator: " ").compactMap(\.first).map(String.init).joined()
+        var forms = [spoken]
+        if compact != spoken { forms.append(compact) }
+        if !initials.isEmpty { forms.append(initials) }
+        return forms.joined(separator: " ")
+    }
+
+    /// Curated aliases for apps the system names in English but users search in
+    /// Chinese / pinyin. Extend deliberately — one entry per app.
+    private static let curatedAliases: [String: String] = [
+        "keychain access.app": "钥匙串访问 钥匙串 keychain yao shi chuan fang wen yaoshi yaoshichuanfangwen yscfw",
+    ]
 }

@@ -536,6 +536,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stop.target = self
         stop.isEnabled = keepAwake.isActive
         submenu.addItem(stop)
+        submenu.addItem(.separator())
+        // caffeinate is a power assertion, not a lid sensor: closing the lid
+        // still sleeps. Say so, so "防休眠" is not mistaken for "合盖不睡".
+        let lidHint = NSMenuItem(title: "合盖仍会休眠（系统行为）", action: nil, keyEquivalent: "")
+        lidHint.isEnabled = false
+        submenu.addItem(lidHint)
         parent.submenu = submenu
         return parent
     }

@@ -124,14 +124,6 @@ final class InputSourceKeeper {
     /// Ignore source-change notifications this soon after our own correction.
     private let correctionCooldown: TimeInterval = 1.0
 
-    /// Delay before correcting a *source change* (always mode).
-    ///
-    /// Switching back instantly leaves the IME stuck in English mode: the
-    /// activate arrives while the deactivate is still in flight, so the IME's
-    /// input controller never gets a valid client and stops handling key
-    /// events — Shift no longer toggles Chinese/English. Waiting for the
-    /// deactivate cycle to finish avoids that race.
-    private let sourceChangeDelay: TimeInterval = 0.3
     /// Settle window for app switches. The system restores the app's remembered
     /// input source asynchronously after activation; correcting before that
     /// settles leaves the IME's input controller without a valid client (Shift
@@ -150,11 +142,16 @@ final class InputSourceKeeper {
 
     private init() {}
 
+    private func log(_ message: String) {
+        DiagnosticLog.note("[输入法] \(message)", file: "input-source.log")
+    }
+
     // MARK: - Public control
 
     func setEnabled(_ enabled: Bool) {
         guard enabled != isEnabled else { return }
         isEnabled = enabled
+        log("enabled=\(enabled)")
         if enabled {
             // refreshStatus() installs the observers only when the target
             // source is actually ready — enabling the keeper without the
@@ -171,6 +168,7 @@ final class InputSourceKeeper {
     func setMode(_ mode: InputSourceKeeperMode) {
         guard mode != self.mode else { return }
         self.mode = mode
+        log("mode=\(mode.rawValue)")
         onChanged?()
     }
 
@@ -178,6 +176,7 @@ final class InputSourceKeeper {
     func setTarget(_ id: String?) {
         guard id != targetID else { return }
         targetID = id
+        log("target=\(id ?? "auto")")
         refreshStatus()
         onChanged?()
     }
@@ -197,6 +196,7 @@ final class InputSourceKeeper {
             }
         }
         if status != previous {
+            log("status \(previous.summary) → \(status.summary) current=\(currentSourceName ?? "?")")
             onChanged?()
         }
     }
@@ -217,6 +217,7 @@ final class InputSourceKeeper {
         defer { isCorrecting = false }
 
         let switched = Self.selectSource(id: targetID)
+        log("correct current=\(current.id) target=\(targetID) switched=\(switched)")
         if switched {
             lastCorrectionTime = Date()
             retryCount = 0
@@ -226,9 +227,11 @@ final class InputSourceKeeper {
             // failing switch (e.g. Sogou uninstalled but status still stale)
             // must not loop forever.
             retryCount += 1
+            log("correct retry \(retryCount)/\(maxRetries)")
             scheduleCorrection(after: 0.4)
         } else {
             retryCount = 0
+            log("correct gave up after \(maxRetries) retries")
         }
         return switched
     }
@@ -279,27 +282,25 @@ final class InputSourceKeeper {
             == Bundle.main.bundleIdentifier {
             return
         }
+        log("app activated front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "?")")
         scheduleSettledCorrection()
     }
 
     private func handleSourceChanged() {
         guard isEnabled, status.isReady else { return }
+        log("source changed mode=\(mode.rawValue) current=\(Self.currentSource()?.id ?? "?")")
         switch mode {
         case .always:
             // Our own TISSelectInputSource fires this notification. Re-correcting
             // within the cooldown would re-select the target while it is still
             // activating, which breaks its Shift key (stuck in English).
             guard Date().timeIntervalSince(lastCorrectionTime) >= correctionCooldown else { return }
-            // A genuine external change starts a fresh correction cycle, so give
-            // it a fresh retry budget. Without this, a retry cancelled by an app
-            // switch would leave retryCount at its limit and the next cycle would
-            // give up after a single failed attempt.
-            retryCount = 0
-            // Always schedule; correctNow() re-checks the live source when the
-            // delay elapses. Checking here would race the system: the
-            // notification can arrive before TISCopyCurrentKeyboardInputSource
-            // reflects the new source, which would make us skip a real switch.
-            scheduleCorrection(after: sourceChangeDelay)
+            // Wait for the source to settle instead of switching after a fixed
+            // delay. A fixed 0.3 s could still land mid-activation, leaving the
+            // IME's controller without a valid client — the input method then
+            // turns grey / unselectable until the next app switch. Settling on
+            // quiet avoids that race (and resets the retry budget).
+            scheduleSettledCorrection()
         case .onAppSwitch:
             // A source change while we are waiting to correct means the system
             // is still restoring the app's remembered input source. Restart the
@@ -311,9 +312,9 @@ final class InputSourceKeeper {
         }
     }
 
-    /// Schedules a correction after `delay`, replacing any pending one. The
-    /// delay lets the IME finish its deactivate cycle before we switch back —
-    /// see `sourceChangeDelay` for why that matters.
+    /// Schedules a correction after `delay`, replacing any pending one. Used by
+    /// the retry path (a switch that failed mid-restoration); the initial switch
+    /// waits for the source to settle instead (see scheduleSettledCorrection).
     ///
     /// Cancels any pending settle correction: two timers firing milliseconds
     /// apart would re-select the target while it is still activating.
@@ -348,8 +349,12 @@ final class InputSourceKeeper {
         // budget so a retry cancelled by the previous switch cannot make this
         // one give up after a single failed attempt.
         retryCount = 0
+        // Capture the interval locally: referencing the instance property inside
+        // the [weak self] closure would need explicit self (and an optional bind
+        // before the sleep), which is a Swift 6 error.
+        let delay = appSwitchDelay
         appSwitchSettleTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(appSwitchDelay * 1_000_000_000))
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
             self.appSwitchSettleTask = nil
             self.correctNow()

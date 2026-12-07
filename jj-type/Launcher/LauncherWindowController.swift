@@ -59,7 +59,7 @@ final class LauncherWindowController: NSWindowController {
     /// Pre-lowercased search key, word initials + REAL path per app: filtering
     /// must never lower-case or standardise hundreds of URLs again on every
     /// keystroke.
-    private var apps: [(app: DiscoveredApp, key: String, initials: String, path: String)] = []
+    private var apps: [(app: DiscoveredApp, key: String, initials: String, path: String, extra: String)] = []
     /// Icons are a bundle read (expensive). One lookup per path / item, reused by
     /// every keystroke and every reopen.
     private var fileIconCache: [String: NSImage] = [:]
@@ -185,7 +185,7 @@ final class LauncherWindowController: NSWindowController {
             guard let self else { return }
             let entries = scanned.map {
                 (app: $0, key: $0.name.lowercased(), initials: Self.initials(for: $0.name),
-                 path: $0.canonicalPath)
+                 path: $0.canonicalPath, extra: $0.aliases)
             }
             let changed = entries.map { $0.path } != self.apps.map { $0.path }
             self.apps = entries
@@ -407,7 +407,7 @@ final class LauncherWindowController: NSWindowController {
             }
             for entry in apps where !configuredPaths.contains(entry.path) {
                 if let score = Self.score(tokens: tokens, nameKey: entry.key,
-                                          initials: entry.initials, extra: "") {
+                                          initials: entry.initials, extra: entry.extra) {
                     scored.append((.app(entry.app), score))
                 }
             }
