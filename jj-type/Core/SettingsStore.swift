@@ -59,6 +59,7 @@ final class SettingsStore {
         static let inputSourceKeeperTarget = "jjtype.inputSourceKeeper.target"
         static let netWatchConfig = "jjtype.netWatch.config"
         static let keepAwakeAllowsDisplaySleep = "jjtype.keepAwake.allowsDisplaySleep"
+        static let vaults = "jjtype.vaults"
     }
 
     /// Fired whenever the provider list or active provider changes (menu rebuild).
@@ -67,12 +68,16 @@ final class SettingsStore {
     var onHotkeyChanged: (() -> Void)?
     /// Fired when a launch item is added, edited or removed (menu + hotkeys).
     var onLaunchItemsChanged: (() -> Void)?
+    /// Fired when a vault is added, edited or removed (menu + settings page).
+    var onVaultsChanged: (() -> Void)?
 
     private let defaults: UserDefaults
 
     private(set) var providers: [ProviderConfig]
     private(set) var activeProviderId: UUID?
     private(set) var launchItems: [LaunchItem]
+    /// Encrypted APFS vaults. Passphrases are NOT part of this list.
+    private(set) var vaults: [Vault]
     /// User-defined AI quick actions (shown after the built-ins).
     private(set) var aiActions: [QuickAction]
 
@@ -94,6 +99,12 @@ final class SettingsStore {
             launchItems = decoded
         } else {
             launchItems = []
+        }
+        if let data = defaults.data(forKey: Key.vaults),
+           let decoded = try? JSONDecoder().decode([Vault].self, from: data) {
+            vaults = decoded
+        } else {
+            vaults = []
         }
         if let data = defaults.data(forKey: Key.aiActions),
            let decoded = try? JSONDecoder().decode([QuickAction].self, from: data) {
@@ -397,6 +408,30 @@ final class SettingsStore {
         persistLaunchItems()
     }
 
+    // MARK: - Vaults
+
+    func addVault(_ vault: Vault) {
+        vaults.append(vault)
+        persistVaults()
+    }
+
+    /// Replaces the stored vault with the same id; ignored when it was removed
+    /// while the editor was open.
+    func updateVault(_ vault: Vault) {
+        guard let index = vaults.firstIndex(where: { $0.id == vault.id }) else { return }
+        guard vaults[index] != vault else { return }
+        vaults[index] = vault
+        persistVaults()
+    }
+
+    /// Removes the record only — the encrypted image is NEVER deleted here.
+    func deleteVault(id: UUID) {
+        let before = vaults.count
+        vaults.removeAll { $0.id == id }
+        guard vaults.count != before else { return }
+        persistVaults()
+    }
+
     // MARK: - AI quick actions
 
     /// Custom quick actions; the panel re-reads them on every show, so no
@@ -463,6 +498,13 @@ final class SettingsStore {
             defaults.set(data, forKey: Key.launchItems)
         }
         onLaunchItemsChanged?()
+    }
+
+    private func persistVaults() {
+        if let data = try? JSONEncoder().encode(vaults) {
+            defaults.set(data, forKey: Key.vaults)
+        }
+        onVaultsChanged?()
     }
 
     private func hotkey(forKey key: String) -> Hotkey? {

@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let store = SettingsStore()
         settingsStore = store
         hotkeyManager = HotkeyManager()
+        vaultManager = VaultManager(store: store)
         super.init()
     }
 
@@ -20,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let settingsStore: SettingsStore
     private let hotkeyManager: HotkeyManager
+    private let vaultManager: VaultManager
     private let textCapture = TextCaptureService()
     private let aiClient = AIClient()
     private let captureOverlay = CaptureOverlayController()
@@ -36,6 +38,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var devToolWindow: DevToolWindowController?
     private var cleanerWindow: CleanerWindowController?
     private var historyPanel: TranslationHistoryPanelController?
+    /// Holds the create/unlock sheet while it is on screen.
+    private var vaultSheet: NSWindowController?
     private var inFlightTask: Task<Void, Never>?
     /// Source text of the last successful ⌥+E capture — the input for the
     /// result panel's AI quick actions.
@@ -79,6 +83,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.reregisterHotkeys()
             }
         }
+        settingsStore.onVaultsChanged = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                // Keeps the vnode watchers and the records in sync (an edit may
+                // have renamed the image file).
+                self.vaultManager.vaultsDidChange()
+                self.rebuildStatusMenu()
+                // Rows are rebuilt on the next run-loop turn: the change may
+                // have come from a control inside one of those rows (auto-lock
+                // popup), and tearing the row down inside its own action is
+                // asking for trouble.
+                Task { @MainActor in self.settingsWindow?.refreshVaultSection() }
+            }
+        }
+        // Vaults: mount-state changes rebuild the menu and the settings page.
+        // `start()` reconciles images mounted in an earlier session (or from
+        // Finder) and installs the auto-lock triggers.
+        vaultManager.onChange = { [weak self] in
+            guard let self else { return }
+            self.rebuildStatusMenu()
+            Task { @MainActor in self.settingsWindow?.refreshVaultSection() }
+        }
+        vaultManager.start()
         // Keep-awake: one callback drives both the menu section and the status
         // icon (active state swaps the symbol; timed state counts down).
         keepAwake.onChanged = { [weak self] in
@@ -255,6 +282,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Carbon hotkeys are released with the process; nothing to clean up manually.
         // caffeinate children are NOT killed with their parent — stop them here.
         keepAwake.shutdown()
+        // Mounted vaults stay mounted after the process dies; eject them while
+        // we still can (the system only unmounts at logout).
+        vaultManager.shutdownOnQuit()
         // Stop the watchdog timer so no probe fires during teardown. An outage
         // in progress is preserved: quitting (or relaunching after an update)
         // mid-outage must not restart the 断网判定 countdown on the next launch.
@@ -313,8 +343,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.toolTip = "JJType"
     }
 
+    private var isRebuildingStatusMenu = false
+
     private func rebuildStatusMenu() {
         guard let statusItem else { return }
+        // Building the vault submenu reconciles the list with the filesystem,
+        // which can fire onVaultsChanged re-entrantly.
+        guard !isRebuildingStatusMenu else { return }
+        isRebuildingStatusMenu = true
+        defer { isRebuildingStatusMenu = false }
         let menu = NSMenu()
 
         if settingsStore.providers.isEmpty {
@@ -351,6 +388,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(keepAwakeMenuItem())
         menu.addItem(inputSourceMenuItem())
         menu.addItem(netWatchMenuItem())
+        menu.addItem(vaultMenuItem())
 
         if !settingsStore.launchItems.isEmpty {
             let parent = NSMenuItem(title: "快捷启动", action: nil, keyEquivalent: "")
@@ -392,11 +430,106 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openSettings() {
         if settingsWindow == nil {
-            settingsWindow = SettingsWindowController(store: settingsStore)
+            settingsWindow = SettingsWindowController(store: settingsStore, vaultManager: vaultManager)
         }
         settingsWindow?.showWindow(nil)
         settingsWindow?.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: - Vaults (encrypted APFS images)
+
+    private func vaultMenuItem() -> NSMenuItem {
+        // Cheap existence checks keep the menu honest about external deletions
+        // (the vnode watchers catch most of them; this is the belt-and-braces
+        // path for e.g. a network volume that never delivered an event).
+        vaultManager.reconcileFiles()
+        let parent = NSMenuItem(title: "保险箱", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+
+        if settingsStore.vaults.isEmpty {
+            let hint = NSMenuItem(title: "尚未创建保险箱", action: nil, keyEquivalent: "")
+            hint.isEnabled = false
+            submenu.addItem(hint)
+        } else {
+            for vault in settingsStore.vaults {
+                let mounted = vaultManager.isMounted(vault)
+                let exists = FileManager.default.fileExists(atPath: vault.imagePath)
+                let state = mounted ? "已解锁" : (exists ? "已锁定" : "文件缺失")
+                let item = NSMenuItem(title: "\(vault.name)    \(state)",
+                                      action: #selector(toggleVaultMenu(_:)),
+                                      keyEquivalent: "")
+                item.target = self
+                item.representedObject = vault.id
+                item.image = NSImage(systemSymbolName: mounted ? "lock.open.fill" : "lock.fill",
+                                     accessibilityDescription: nil)
+                submenu.addItem(item)
+            }
+
+            let unlocked = settingsStore.vaults.filter { vaultManager.isMounted($0) }
+            if !unlocked.isEmpty {
+                let importParent = NSMenuItem(title: "导入文件夹…", action: nil, keyEquivalent: "")
+                let importMenu = NSMenu()
+                for vault in unlocked {
+                    let entry = NSMenuItem(title: vault.name,
+                                           action: #selector(importFolderIntoVault(_:)),
+                                           keyEquivalent: "")
+                    entry.target = self
+                    entry.representedObject = vault.id
+                    importMenu.addItem(entry)
+                }
+                importParent.submenu = importMenu
+                submenu.addItem(importParent)
+            }
+            submenu.addItem(.separator())
+        }
+
+        submenu.addItem(withTitle: "新建保险箱…", action: #selector(createVault),
+                        keyEquivalent: "").target = self
+        submenu.addItem(withTitle: "保险箱设置…", action: #selector(openVaultSettings),
+                        keyEquivalent: "").target = self
+        parent.submenu = submenu
+        return parent
+    }
+
+    private func vault(with sender: NSMenuItem) -> Vault? {
+        guard let id = sender.representedObject as? UUID else { return nil }
+        return settingsStore.vaults.first { $0.id == id }
+    }
+
+    @objc private func toggleVaultMenu(_ sender: NSMenuItem) {
+        guard let vault = vault(with: sender) else { return }
+        if vaultManager.isMounted(vault) {
+            VaultActions.lock(vault, manager: vaultManager)
+        } else {
+            presentVaultUnlock(vault)
+        }
+    }
+
+    @objc private func importFolderIntoVault(_ sender: NSMenuItem) {
+        guard let vault = vault(with: sender) else { return }
+        VaultImportFlow.run(vault: vault, manager: vaultManager)
+    }
+
+    @objc private func createVault() {
+        vaultSheet = nil
+        let sheet = VaultCreateSheet(store: settingsStore, manager: vaultManager)
+        sheet.onClose = { [weak self] in self?.vaultSheet = nil }
+        vaultSheet = sheet
+        sheet.showWindow(nil)
+    }
+
+    @objc private func openVaultSettings() {
+        openSettings()
+        settingsWindow?.selectVaultSection()
+    }
+
+    private func presentVaultUnlock(_ vault: Vault) {
+        vaultSheet = nil
+        let sheet = VaultUnlockSheet(vault: vault, manager: vaultManager)
+        sheet.onClose = { [weak self] in self?.vaultSheet = nil }
+        vaultSheet = sheet
+        sheet.showWindow(nil)
     }
 
     @objc private func openAccessibilityGuide() {

@@ -14,6 +14,9 @@ import UniformTypeIdentifiers
 
 final class SettingsWindowController: NSWindowController {
     private var store: SettingsStore!
+    /// Bootstrap pattern (see AGENTS.md exception): assigned in the
+    /// convenience init right after `self.init(window:)`.
+    private var vaultManager: VaultManager!
     private let aiClient = AIClient()
 
     // MARK: - Page catalog
@@ -62,6 +65,10 @@ final class SettingsWindowController: NSWindowController {
                  symbol: "wifi",
                  colors: [NSColor(red: 0.10, green: 0.55, blue: 0.72, alpha: 1),
                           NSColor(red: 0.20, green: 0.72, blue: 0.80, alpha: 1)]),
+        PageSpec(title: "保险箱", subtitle: "加密文件夹，需要密码才能打开",
+                 symbol: "lock.shield",
+                 colors: [NSColor(red: 0.30, green: 0.22, blue: 0.66, alpha: 1),
+                          NSColor(red: 0.52, green: 0.40, blue: 0.92, alpha: 1)]),
     ]
 
     // MARK: - Chrome
@@ -90,6 +97,9 @@ final class SettingsWindowController: NSWindowController {
     private weak var currentPage: NSView?
     private var pageConstraints: [NSLayoutConstraint] = []
     private var netWatchPage: NetWatchSettingsPage?
+    private weak var vaultPage: NSStackView?
+    private var vaultRowsStack: NSStackView?
+    private var vaultSheet: NSWindowController?
 
     /// 236 pt leaves room for a four-character CJK title (网络守护) plus its
     /// 22 pt icon tile and the row's inner padding — at 208 pt the last row was
@@ -196,7 +206,7 @@ final class SettingsWindowController: NSWindowController {
 
     // MARK: - Init
 
-    convenience init(store: SettingsStore) {
+    convenience init(store: SettingsStore, vaultManager: VaultManager) {
         // No fixed final frame — the content view is fully constraint-driven and
         // the window auto-sizes to its fitting size, so trailing rows can never
         // be clipped.
@@ -214,12 +224,13 @@ final class SettingsWindowController: NSWindowController {
         window.contentViewController = NSViewController()
         window.contentViewController?.view = content
         self.store = store
+        self.vaultManager = vaultManager
         buildChrome(in: content)
         let netWatch = NetWatchSettingsPage(service: NetWatchService.shared)
         netWatchPage = netWatch
         pages = [makeGeneralPage(), makeProvidersPage(), makeHotkeyPage(),
                  makeLaunchPage(), makeTerminalPage(), makeCapturePage(),
-                 makeToolsPage(), makeInputSourcePage(), netWatch.view]
+                 makeToolsPage(), makeInputSourcePage(), netWatch.view, makeVaultPage()]
         reloadTable()
         reloadForm()
         reloadLaunchTable()
@@ -891,6 +902,247 @@ final class SettingsWindowController: NSWindowController {
         return makePage([card])
     }
 
+    // MARK: - Page 10: 保险箱
+
+    private static let vaultAutoLockMinutes = [0, 5, 15, 30, 60]
+
+    private func makeVaultPage() -> NSStackView {
+        let rows = NSStackView()
+        rows.orientation = .vertical
+        rows.alignment = .leading
+        rows.spacing = 12
+        rows.translatesAutoresizingMaskIntoConstraints = false
+        rows.widthAnchor.constraint(equalToConstant: Self.cardContentWidth - 2).isActive = true
+        vaultRowsStack = rows
+
+        let listCard = Theme.card()
+        listCard.content.addArrangedSubview(makeSectionHeader("保险箱"))
+        listCard.content.addArrangedSubview(rows)
+        listCard.content.addArrangedSubview(makeHint(
+            "解锁后保险箱以普通文件夹的形式挂载到 Finder，任何应用都可正常读写；锁定后必须输入密码才能再次打开。铅笔图标可编辑名称、容量和密码（需先锁定）。在 Finder 中双击 .sparsebundle 同样会要求系统密码。"))
+
+        let newButton = Theme.primaryButton("新建保险箱…", symbol: "plus")
+        newButton.target = self
+        newButton.action = #selector(createVaultFromSettings)
+        let createCard = Theme.card()
+        createCard.content.addArrangedSubview(newButton)
+        createCard.content.addArrangedSubview(makeHint(
+            "保险箱是一个 AES-256 加密的 APFS 磁盘映像（.sparsebundle），可以移动或备份；密码遗失后数据无法恢复。挂载期间本机其他程序可以读取其中的内容，请配合自动锁定使用。"))
+
+        let page = makePage([listCard, createCard])
+        vaultPage = page
+        refreshVaultSection()
+        return page
+    }
+
+    func refreshVaultSection() {
+        guard let rows = vaultRowsStack else { return }
+        // Entering the page is also a sync point for externally deleted images.
+        vaultManager.reconcileFiles()
+        for view in rows.arrangedSubviews {
+            rows.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        if store.vaults.isEmpty {
+            rows.addArrangedSubview(makeHint("尚未创建保险箱。点击下方「新建保险箱…」开始。"))
+            return
+        }
+        for vault in store.vaults {
+            rows.addArrangedSubview(makeVaultRow(vault))
+        }
+    }
+
+    private func makeVaultRow(_ vault: Vault) -> NSView {
+        let mounted = vaultManager.isMounted(vault)
+        let tile = IconTileView(symbol: "lock.shield.fill", side: 30,
+                                colors: [Theme.accentDeep, Theme.accent])
+
+        let nameLabel = NSTextField(labelWithString: vault.name)
+        nameLabel.font = Theme.bodyMedium()
+        nameLabel.lineBreakMode = .byTruncatingTail
+        var parts: [String]
+        if mounted, let mount = vaultManager.mountPoint(for: vault) {
+            parts = ["已解锁 · \(mount)"]
+        } else if !FileManager.default.fileExists(atPath: vault.imagePath) {
+            parts = ["已锁定 · 文件缺失"]
+        } else {
+            parts = ["已锁定"]
+        }
+        if let capacity = vault.capacityText {
+            parts.append("容量 \(capacity)")
+        }
+        let detail = parts.joined(separator: " · ")
+        let detailLabel = NSTextField(labelWithString: detail)
+        detailLabel.font = Theme.caption()
+        detailLabel.textColor = .secondaryLabelColor
+        detailLabel.lineBreakMode = .byTruncatingMiddle
+        let textStack = NSStackView(views: [nameLabel, detailLabel])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 2
+        textStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let autoLock = NSPopUpButton()
+        autoLock.addItems(withTitles: ["永不", "5 分钟", "15 分钟", "30 分钟", "1 小时"])
+        autoLock.selectItem(at: Self.vaultAutoLockIndex(for: vault.autoLockMinutes))
+        autoLock.identifier = NSUserInterfaceItemIdentifier("autolock." + vault.id.uuidString)
+        autoLock.target = self
+        autoLock.action = #selector(vaultAutoLockChanged(_:))
+        autoLock.toolTip = "闲置多久后自动锁定"
+        pinFieldWidth(autoLock, width: 92)
+
+        let lockButton = Theme.button(mounted ? "锁定" : "解锁",
+                                      symbol: mounted ? "lock.fill" : "lock.open")
+        lockButton.identifier = NSUserInterfaceItemIdentifier("lock." + vault.id.uuidString)
+        lockButton.target = self
+        lockButton.action = #selector(vaultLockUnlockClicked(_:))
+
+        let controls = NSStackView(views: [autoLock, lockButton])
+        controls.spacing = 8
+        controls.setContentHuggingPriority(.required, for: .horizontal)
+
+        if mounted {
+            let finder = Theme.iconButton(symbol: "folder", toolTip: "在 Finder 中显示")
+            finder.identifier = NSUserInterfaceItemIdentifier("finder." + vault.id.uuidString)
+            finder.target = self
+            finder.action = #selector(vaultShowInFinder(_:))
+            controls.addArrangedSubview(finder)
+
+            let importButton = Theme.iconButton(symbol: "square.and.arrow.down",
+                                                toolTip: "导入文件夹…")
+            importButton.identifier = NSUserInterfaceItemIdentifier("import." + vault.id.uuidString)
+            importButton.target = self
+            importButton.action = #selector(vaultImportFolder(_:))
+            controls.addArrangedSubview(importButton)
+        }
+
+        let edit = Theme.iconButton(symbol: "pencil", toolTip: "编辑（名称 / 容量 / 密码）")
+        edit.identifier = NSUserInterfaceItemIdentifier("edit." + vault.id.uuidString)
+        edit.target = self
+        edit.action = #selector(vaultEditClicked(_:))
+
+        let remove = Theme.iconButton(symbol: "trash", toolTip: "从列表移除")
+        remove.identifier = NSUserInterfaceItemIdentifier("remove." + vault.id.uuidString)
+        remove.target = self
+        remove.action = #selector(vaultRemoveClicked(_:))
+
+        let row = NSStackView(views: [tile, textStack, controls, edit, remove])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 10
+        row.widthAnchor.constraint(equalToConstant: Self.cardContentWidth - 2).isActive = true
+        return row
+    }
+
+    private func vault(for sender: NSView) -> Vault? {
+        guard let raw = sender.identifier?.rawValue,
+              let uuidPart = raw.split(separator: ".").last,
+              let id = UUID(uuidString: String(uuidPart)) else { return nil }
+        return store.vaults.first { $0.id == id }
+    }
+
+    private static func vaultAutoLockIndex(for minutes: Int) -> Int {
+        vaultAutoLockMinutes.firstIndex(of: minutes) ?? 2
+    }
+
+    private static func vaultAutoLockMinutes(at index: Int) -> Int {
+        vaultAutoLockMinutes[max(0, min(index, vaultAutoLockMinutes.count - 1))]
+    }
+
+    @objc private func vaultAutoLockChanged(_ sender: NSPopUpButton) {
+        guard var vault = vault(for: sender) else { return }
+        vault.autoLockMinutes = Self.vaultAutoLockMinutes(at: sender.indexOfSelectedItem)
+        store.updateVault(vault)
+    }
+
+    @objc private func vaultLockUnlockClicked(_ sender: NSButton) {
+        guard let vault = vault(for: sender) else { return }
+        if vaultManager.isMounted(vault) {
+            VaultActions.lock(vault, manager: vaultManager)
+        } else {
+            presentVaultUnlock(vault)
+        }
+    }
+
+    @objc private func vaultShowInFinder(_ sender: NSButton) {
+        guard let vault = vault(for: sender),
+              let mount = vaultManager.mountPoint(for: vault) else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: mount, isDirectory: true))
+    }
+
+    @objc private func vaultImportFolder(_ sender: NSButton) {
+        guard let vault = vault(for: sender) else { return }
+        VaultImportFlow.run(vault: vault, manager: vaultManager)
+    }
+
+    @objc private func vaultEditClicked(_ sender: NSButton) {
+        guard let vault = vault(for: sender) else { return }
+        guard !vaultManager.isMounted(vault) else {
+            let alert = NSAlert()
+            alert.messageText = "请先锁定保险箱"
+            alert.informativeText = "编辑需要校验密码并操作加密映像文件，请先锁定「\(vault.name)」。"
+            alert.runModal()
+            return
+        }
+        guard FileManager.default.fileExists(atPath: vault.imagePath) else {
+            let alert = NSAlert()
+            alert.messageText = "文件缺失"
+            alert.informativeText = "找不到保险箱文件，无法编辑：\n\(vault.imagePath)"
+            alert.runModal()
+            return
+        }
+        presentVaultEdit(vault)
+    }
+
+    @objc private func vaultRemoveClicked(_ sender: NSButton) {
+        guard let vault = vault(for: sender) else { return }
+        let mounted = vaultManager.isMounted(vault)
+        let alert = NSAlert()
+        alert.messageText = "从列表移除「\(vault.name)」？"
+        alert.informativeText = "只会移除这条记录，加密文件仍保留在：\n\(vault.imagePath)"
+        alert.addButton(withTitle: "移除")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        Task {
+            if mounted {
+                do {
+                    try await vaultManager.lock(vault)
+                } catch {
+                    let failure = NSAlert()
+                    failure.messageText = "无法移除"
+                    failure.informativeText = "请先关闭正在使用该保险箱的程序，再重试。\n\(error.localizedDescription)"
+                    failure.runModal()
+                    return
+                }
+            }
+            store.deleteVault(id: vault.id)
+        }
+    }
+
+    @objc private func createVaultFromSettings() {
+        vaultSheet = nil
+        let sheet = VaultCreateSheet(store: store, manager: vaultManager)
+        sheet.onClose = { [weak self] in self?.vaultSheet = nil }
+        vaultSheet = sheet
+        sheet.showWindow(nil)
+    }
+
+    private func presentVaultUnlock(_ vault: Vault) {
+        vaultSheet = nil
+        let sheet = VaultUnlockSheet(vault: vault, manager: vaultManager)
+        sheet.onClose = { [weak self] in self?.vaultSheet = nil }
+        vaultSheet = sheet
+        sheet.showWindow(nil)
+    }
+
+    private func presentVaultEdit(_ vault: Vault) {
+        vaultSheet = nil
+        let sheet = VaultEditSheet(vault: vault, store: store, manager: vaultManager)
+        sheet.onClose = { [weak self] in self?.vaultSheet = nil }
+        vaultSheet = sheet
+        sheet.showWindow(nil)
+    }
+
     // MARK: - Page 6: 划词动作 — selection bar toggle + quick actions + clipboard tools
 
     private func makeToolsPage() -> NSStackView {
@@ -1318,6 +1570,10 @@ final class SettingsWindowController: NSWindowController {
         if let netWatchPage, pages[index] === netWatchPage.view {
             netWatchPage.refresh()
         }
+        // Vaults: mount state may have changed while another page was shown.
+        if let vaultPage, pages[index] === vaultPage {
+            refreshVaultSection()
+        }
         applyFixedWindowSize()
     }
 
@@ -1342,6 +1598,13 @@ final class SettingsWindowController: NSWindowController {
     func selectNetWatchSection() {
         guard let index = specs.firstIndex(where: { $0.title == "网络守护" }) else { return }
         selectPage(index)
+    }
+
+    /// Menu entry: open settings on the 保险箱 page.
+    func selectVaultSection() {
+        guard let index = specs.firstIndex(where: { $0.title == "保险箱" }) else { return }
+        selectPage(index)
+        refreshVaultSection()
     }
 
 
