@@ -305,13 +305,27 @@ final class AIClient {
                 systemPrompt: String, userPrompt: String,
                 jsonMode: Bool = true,
                 onDelta: @escaping @MainActor (String) -> Void) async throws -> String {
+        try await stream(provider: provider, apiKey: apiKey,
+                         systemPrompt: systemPrompt, userPrompt: userPrompt,
+                         jsonMode: jsonMode, sendJSONFormat: jsonMode,
+                         onDelta: onDelta)
+    }
+
+    /// `jsonMode` controls DECODING (what counts as an answer); `sendJSONFormat`
+    /// controls whether response_format is sent at all. They are separate so a
+    /// strict endpoint that rejects response_format (HTTP 400) can be retried
+    /// without it — same compatibility fallback `complete()` has always had.
+    private func stream(provider: ProviderConfig, apiKey: String,
+                        systemPrompt: String, userPrompt: String,
+                        jsonMode: Bool, sendJSONFormat: Bool,
+                        onDelta: @escaping @MainActor (String) -> Void) async throws -> String {
         let messages = [Message(role: "system", content: systemPrompt),
                         Message(role: "user", content: userPrompt)]
         let request = try makeRequest(provider: provider, apiKey: apiKey,
                                       messages: messages,
-                                      responseFormat: jsonMode ? .jsonObject : nil,
+                                      responseFormat: sendJSONFormat ? .jsonObject : nil,
                                       maxTokens: 4096, timeout: nil, stream: true)
-        DiagnosticLog.note("sse → \(provider.model) json=\(jsonMode)")
+        DiagnosticLog.note("sse → \(provider.model) json=\(jsonMode) fmt=\(sendJSONFormat)")
 
         let bytes: URLSession.AsyncBytes
         let response: URLResponse
@@ -332,6 +346,16 @@ final class AIClient {
             } catch { /* the status code is the real error */ }
             let message = Self.serverMessage(from: body)
             DiagnosticLog.note("sse ✗ status \(http.statusCode): \(message.prefix(120))")
+            if http.statusCode == 400, sendJSONFormat {
+                // Compatibility fallback: some strict endpoints reject
+                // response_format. Retry once without it (the response is
+                // discarded anyway, so a fresh request is safe).
+                DiagnosticLog.note("sse ↺ 400 — retrying without response_format")
+                return try await stream(provider: provider, apiKey: apiKey,
+                                        systemPrompt: systemPrompt, userPrompt: userPrompt,
+                                        jsonMode: jsonMode, sendJSONFormat: false,
+                                        onDelta: onDelta)
+            }
             throw AIError.http(status: http.statusCode, message: message)
         }
 
@@ -355,8 +379,10 @@ final class AIClient {
 
         var parser = SSEParser()
         var raw = ""            // accumulated delta content
+        var rawReasoning = ""   // accumulated delta.reasoning_content
         var lastPreview = ""
         var sawError: String?
+        var finishReason: String?
 
         do {
             for try await line in bytes.lines {
@@ -374,11 +400,22 @@ final class AIClient {
                         sawError = message
                         continue
                     }
-                    guard let delta = chunk.choices?.first?.delta else { continue }
+                    guard let choice = chunk.choices?.first else { continue }
+                    if let reason = choice.finish_reason, !reason.isEmpty {
+                        finishReason = reason
+                    }
+                    guard let delta = choice.delta else { continue }
                     if let content = delta.content { raw += content }
+                    // Reasoning models may stream the answer only in thinking
+                    // (content stays empty) — accumulate it for recovery.
+                    if let reasoning = delta.reasoning_content { rawReasoning += reasoning }
                 }
-                if !raw.isEmpty {
-                    let preview = Self.previewText(raw, jsonMode: jsonMode)
+                // Preview follows content; only before content arrives does the
+                // thinking stream supply it (JSON mode extracts the answer
+                // values, so no thinking prose leaks into the panel).
+                let previewSource = raw.isEmpty ? rawReasoning : raw
+                if !previewSource.isEmpty {
+                    let preview = Self.previewText(previewSource, jsonMode: jsonMode)
                     if preview != lastPreview {
                         lastPreview = preview
                         await MainActor.run { onDelta(preview) }
@@ -389,23 +426,53 @@ final class AIClient {
             // A dropped connection mid-stream is only fatal when nothing usable
             // arrived; otherwise the partial answer is still worth showing.
             DiagnosticLog.note("sse ✗ mid-stream \(error.code.rawValue) after \(raw.count) chars")
-            if raw.isEmpty {
+            if raw.isEmpty, rawReasoning.isEmpty {
                 throw AIError.network(error.localizedDescription)
             }
         }
 
-        if let sawError, raw.isEmpty {
+        if let sawError, raw.isEmpty, rawReasoning.isEmpty {
             throw AIError.http(status: 200, message: sawError)
         }
-        let final = Self.finalText(raw, jsonMode: jsonMode)
+        var final = Self.finalText(raw, jsonMode: jsonMode)
+        if final.isEmpty, !rawReasoning.isEmpty {
+            // Same recovery rules as the non-streaming decoder: JSON mode
+            // rescues the last valid object, plain mode unwraps a JSON wrapper.
+            final = jsonMode
+                ? Self.finalText(rawReasoning, jsonMode: true)
+                : PromptBuilder.extractPlainText(rawReasoning)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         guard !final.isEmpty else {
-            throw AIError.noValidResult(truncated: false)
+            throw AIError.noValidResult(truncated: finishReason == "length")
+        }
+        // Cut off by max_tokens without a complete answer → rerun once at a
+        // doubled budget, exactly like complete(). Without this, the object
+        // finalText synthesizes from half-written fields is shown as final.
+        if finishReason == "length", !Self.hasCompleteAnswer(raw, jsonMode: jsonMode) {
+            DiagnosticLog.note("sse ⚠ max_tokens after \(raw.count) chars — retrying non-streaming")
+            let completion = try await attempt(provider: provider, apiKey: apiKey,
+                                               messages: messages, maxTokens: 8192,
+                                               jsonMode: jsonMode, useLongSession: true)
+            guard !completion.text.isEmpty else {
+                throw AIError.noValidResult(truncated: true)
+            }
+            final = completion.text
         }
         DiagnosticLog.note("sse ✓ \(final.count) chars")
         if final != lastPreview {
             await MainActor.run { onDelta(Self.previewText(final, jsonMode: jsonMode)) }
         }
         return final
+    }
+
+    /// True when the streamed JSON already closed cleanly (a trailing
+    /// finish_reason:length afterwards is harmless). Plain text can never be
+    /// verified, so a length cut there always triggers the retry.
+    private static func hasCompleteAnswer(_ raw: String, jsonMode: Bool) -> Bool {
+        guard jsonMode else { return false }
+        let cleaned = PromptBuilder.stripThinkingTags(PromptBuilder.stripFences(raw))
+        return PromptBuilder.extractLastValidJSON(in: cleaned) != nil
     }
 
     // MARK: - Private

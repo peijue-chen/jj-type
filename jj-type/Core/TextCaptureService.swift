@@ -117,9 +117,12 @@ final class TextCaptureService {
                 return .text(selected)
             }
             return .noSelection
-        case .attributeUnsupported, .apiDisabled, .cannotComplete:
+        case .attributeUnsupported, .apiDisabled, .cannotComplete,
+             .notImplemented, .failure:
             // App does not expose AX selected text (terminals, some Electron
-            // views) — fall back to the clipboard flow.
+            // views) — fall back to the clipboard flow. `.failure` and
+            // `.notImplemented` used to fall into `default` and were reported
+            // as "nothing selected", so the synthetic-⌘C fallback never ran.
             return .unavailable
         default:
             // e.g. kAXErrorNoValue: the attribute exists but nothing is selected.

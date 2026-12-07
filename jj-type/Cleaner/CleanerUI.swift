@@ -1063,7 +1063,7 @@ func makeCleanerResultBanner(result: CleanResult) -> NSView {
 
     var text = "已释放 \(CleanerFormat.size(result.freedBytes))"
     if result.trashedCount > 0 {
-        text += "，\(result.trashedCount) 项已移到废纸篓（\(CleanerFormat.size(result.trashedBytes)))"
+        text += "，\(result.trashedCount) 项已移到废纸篓（\(CleanerFormat.size(result.trashedBytes))）"
     }
     if !result.failures.isEmpty {
         text += "；\(result.failures.count) 项失败"

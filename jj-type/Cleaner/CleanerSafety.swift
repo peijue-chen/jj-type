@@ -75,14 +75,16 @@ nonisolated enum CleanerSafety {
 
     /// Folders that must survive even when a page offers something inside
     /// them: deleting `~/Library/Developer` (or an app folder) would take a
-    /// whole toolchain with it. Checked for the path AND its ancestors.
-    /// Subtrees that must survive as a WHOLE (checked for the path AND its
-    /// ancestors). Only genuinely-indivisible trees belong here: removing
-    /// `~/Library/Developer/Xcode` would take DerivedData plus every
-    /// device-support folder with it.
+    /// whole toolchain with it. Matched EXACTLY — their children are normal
+    /// items (an uninstaller prefs plist, an app inside ~/Applications, a
+    /// Developer/Xcode folder). The old prefix check rejected every child too,
+    /// which silently blocked those deletions.
     private static var neverRemoveSubtrees: [String] {
         [
             home + "/Library/Developer",
+            // Indivisible Xcode tree: its children (DerivedData, DeviceSupport,
+            // Archives …) are deleted individually, the parent never is.
+            home + "/Library/Developer/Xcode",
             home + "/Library/Preferences",
             home + "/Applications",
         ]
@@ -155,7 +157,6 @@ nonisolated enum CleanerSafety {
             return false
         }
 
-        if neverRemoveSubtrees.contains(where: { path.hasPrefix($0 + "/") }) { return false }
         if neverRemoveItself.contains(path) { return false }
 
         // Depth guard: /Applications/Foo.app is the shallowest allowed item,
@@ -165,6 +166,9 @@ nonisolated enum CleanerSafety {
         if path.hasPrefix("/Applications/") {
             // Only bundles: `/Applications/README.txt` is not ours to delete.
             guard depth >= 2, path.hasSuffix(".app") else { return false }
+        } else if path.hasPrefix(home + "/Applications/") {
+            // Same rule for the user Applications folder (one segment deeper).
+            guard depth >= 4, path.hasSuffix(".app") else { return false }
         } else if shortcuts.contains(where: { path.hasPrefix($0) }) {
             guard depth >= 4 else { return false }
         } else {

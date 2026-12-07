@@ -136,7 +136,11 @@ nonisolated enum DevToolTransforms {
             }
             return Result(output: data.base64EncodedString())
         case .base64Decode:
-            guard let data = Data(base64Encoded: input),
+            // Line-wrapped base64 (PEM, JWT chunks, email) is common —
+            // tolerate whitespace only; any other stray character stays a
+            // hard error instead of silently decoding garbage.
+            let compact = input.filter { !$0.isWhitespace }
+            guard let data = Data(base64Encoded: compact),
                   let text = String(data: data, encoding: .utf8) else {
                 return Result(error: "不是有效的 Base64 文本")
             }

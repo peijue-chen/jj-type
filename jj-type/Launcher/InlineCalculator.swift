@@ -18,10 +18,20 @@ import Foundation
 
 nonisolated enum InlineCalculator {
     struct Result {
-        /// The answer line, e.g. "14" or "100 km = 62.1371 mi".
+        /// The answer line, e.g. "1,234" or "100 km = 62.1371 mi".
         let display: String
         /// Secondary line under the answer.
         let detail: String
+        /// What ⏎ writes to the pasteboard: arithmetic answers are the BARE
+        /// number (no thousands separators — "1,234" cannot be pasted back
+        /// into a calculator or code), conversions keep the full sentence.
+        let copyText: String
+
+        init(display: String, detail: String, copyText: String? = nil) {
+            self.display = display
+            self.detail = detail
+            self.copyText = copyText ?? display
+        }
     }
 
     // MARK: - Entry point
@@ -80,7 +90,9 @@ nonisolated enum InlineCalculator {
         guard value.isFinite else { return nil }
         let formatted = format(value)
         guard !formatted.isEmpty else { return nil }
-        return Result(display: formatted, detail: "计算 · 按 ⏎ 复制结果")
+        return Result(display: formatted,
+                      detail: "计算 · 按 ⏎ 复制结果",
+                      copyText: formatted.replacingOccurrences(of: ",", with: ""))
     }
 
     /// "2026-11-30" / "2026-1-5" — a date, not 2026 minus 11 minus 30.

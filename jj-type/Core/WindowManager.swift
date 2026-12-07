@@ -136,19 +136,41 @@ nonisolated enum WindowManager {
 
     // MARK: - AX plumbing
 
+    /// CFTypeRef → AXUIElement, validated by runtime type (a blind `as!`
+    /// crashes when an app returns an unexpected type for an attribute).
+    private static func axElement(_ value: CFTypeRef?) -> AXUIElement? {
+        guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return unsafeBitCast(value, to: AXUIElement.self)
+    }
+
+    private static func axValue(_ value: CFTypeRef?) -> AXValue? {
+        guard let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        return unsafeBitCast(value, to: AXValue.self)
+    }
+
     private static func focusedWindow(of app: AXUIElement) -> AXUIElement? {
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString,
-                                            &value) == .success,
-              let element = value else {
-            // Some apps expose only the main window.
-            var main: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute as CFString,
-                                                &main) == .success,
-                  let mainElement = main else { return nil }
-            return (mainElement as! AXUIElement)
+        if AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString,
+                                         &value) == .success,
+           let element = axElement(value) {
+            return element
         }
-        return (element as! AXUIElement)
+        // Some apps expose only the main window.
+        var main: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute as CFString,
+                                            &main) == .success,
+              let mainElement = axElement(main) else { return nil }
+        return mainElement
+    }
+
+    /// Height of the screen AX coordinates are measured from — the one whose
+    /// AppKit origin is (0,0). nil when there is no usable screen (display
+    /// asleep / headless): the flip would otherwise be computed against 0 and
+    /// move every window to a bogus position.
+    private static func primaryScreenHeight() -> CGFloat? {
+        let primary = NSScreen.screens.first { $0.frame.origin == .zero }
+            ?? NSScreen.screens.first
+        return primary?.frame.height
     }
 
     private static func frame(of window: AXUIElement) -> CGRect? {
@@ -158,19 +180,20 @@ nonisolated enum WindowManager {
                                             &positionValue) == .success,
               AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString,
                                             &sizeValue) == .success,
-              let positionValue, let sizeValue else { return nil }
+              let position = axValue(positionValue),
+              let size = axValue(sizeValue) else { return nil }
         var axOrigin = CGPoint.zero
         var axSize = CGSize.zero
-        guard AXValueGetValue(positionValue as! AXValue, .cgPoint, &axOrigin),
-              AXValueGetValue(sizeValue as! AXValue, .cgSize, &axSize) else { return nil }
+        guard AXValueGetValue(position, .cgPoint, &axOrigin),
+              AXValueGetValue(size, .cgSize, &axSize),
+              let primaryHeight = primaryScreenHeight() else { return nil }
         // AX top-left → AppKit bottom-left.
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         let appKitY = primaryHeight - axOrigin.y - axSize.height
         return CGRect(x: axOrigin.x, y: appKitY, width: axSize.width, height: axSize.height)
     }
 
     private static func setFrame(of window: AXUIElement, to rect: CGRect) {
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        guard let primaryHeight = primaryScreenHeight() else { return }
         var axOrigin = CGPoint(x: rect.origin.x, y: primaryHeight - rect.origin.y - rect.height)
         var axSize = CGSize(width: rect.width, height: rect.height)
         // Position first, then size: apps that clamp the frame on move end up

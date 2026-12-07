@@ -28,6 +28,10 @@ final class SpeechService: NSObject {
     /// Text of the utterance currently being spoken (nil when idle). Used to
     /// tell "click again = stop" apart from "click another text = replace".
     private(set) var currentText: String?
+    /// Identity of the utterance in flight. A late callback of a REPLACED
+    /// utterance can carry the SAME text (toggle stop → speak again), so the
+    /// text comparison alone cannot tell it apart — the object identity can.
+    private var activeUtteranceID: ObjectIdentifier?
 
     private override init() {
         super.init()
@@ -61,6 +65,7 @@ final class SpeechService: NSObject {
         guard !trimmed.isEmpty else { return }
         // Replacing an utterance: stop first so the two never overlap. The
         // resulting didCancel is ignored by the identity check in finish().
+        activeUtteranceID = nil
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
@@ -86,11 +91,13 @@ final class SpeechService: NSObject {
         utterance.rate = trimmed.contains(where: \.isWhitespace)
             ? AVSpeechUtteranceDefaultSpeechRate
             : 0.45
+        activeUtteranceID = ObjectIdentifier(utterance)
         synthesizer.speak(utterance)
     }
 
     func stop() {
         guard synthesizer.isSpeaking || currentText != nil else { return }
+        activeUtteranceID = nil
         synthesizer.stopSpeaking(at: .immediate)
         currentText = nil
         notifyStateChanged()
@@ -122,10 +129,11 @@ final class SpeechService: NSObject {
     }
 
     /// Landing point for the delegate callbacks. A late callback from a
-    /// REPLACED utterance must not clear the state of the new one, hence the
-    /// text identity check.
-    private func finish(_ spokenText: String) {
-        guard currentText == spokenText else { return }
+    /// REPLACED utterance must not clear the state of the new one — compared
+    /// by object identity, because a replace can reuse the same text.
+    private func finish(_ utteranceID: ObjectIdentifier) {
+        guard activeUtteranceID == utteranceID else { return }
+        activeUtteranceID = nil
         currentText = nil
         notifyStateChanged()
     }
@@ -138,13 +146,13 @@ extension SpeechService: AVSpeechSynthesizerDelegate {
     /// hop explicitly instead of assuming isolation.
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                                        didFinish utterance: AVSpeechUtterance) {
-        let spoken = utterance.speechString
-        Task { @MainActor in self.finish(spoken) }
+        let id = ObjectIdentifier(utterance)
+        Task { @MainActor in self.finish(id) }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                                        didCancel utterance: AVSpeechUtterance) {
-        let spoken = utterance.speechString
-        Task { @MainActor in self.finish(spoken) }
+        let id = ObjectIdentifier(utterance)
+        Task { @MainActor in self.finish(id) }
     }
 }

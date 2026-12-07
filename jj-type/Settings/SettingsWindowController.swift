@@ -2006,6 +2006,11 @@ final class SettingsWindowController: NSWindowController {
         if store.devToolHotkey == hotkey { return "开发工具" }
         if store.cleanerHotkey == hotkey { return "清理" }
         if store.selectionBarHotkey == hotkey { return "划词动作条" }
+        if store.windowLeftHotkey == hotkey { return "左半屏" }
+        if store.windowRightHotkey == hotkey { return "右半屏" }
+        if store.windowMaximizeHotkey == hotkey { return "最大化" }
+        if store.windowCenterHotkey == hotkey { return "居中" }
+        if store.windowNextDisplayHotkey == hotkey { return "移到下一显示器" }
         return store.launchItems.first { $0.id != id && $0.hotkey == hotkey }?.name
     }
 

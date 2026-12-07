@@ -554,6 +554,16 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
     func controlTextDidChange(_ obj: Notification) {
         guard let field = obj.object as? NSTextField,
               !numberFields.contains(where: { $0 === field }) else { return }
+        // Track which network the CURRENT password text belongs to. Without
+        // this, typing an SSID fired a save while the field still held the old
+        // network's password — and it was written under the half-typed name,
+        // then the owner was advanced, making the corruption permanent.
+        if field === passwordField {
+            passwordOwnerSSID = ssidField.stringValue
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if field === ssidField {
+            passwordOwnerSSID = ""
+        }
         saveConfig()
     }
 
@@ -600,22 +610,17 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         newConfig.heartbeatEnabled = heartbeatToggle.state == .on
         newConfig.heartbeatIntervalSeconds = positiveInt(heartbeatIntervalField, fallback: config.heartbeatIntervalSeconds)
 
-        // Password bookkeeping: only write the key when the password still
-        // belongs to the SSID in the field. Editing the SSID invalidates it, and
+        // Password bookkeeping: only write the key when the password text
+        // belongs to the SSID in the field (ownership set by the edit handlers
+        // in controlTextDidChange). Editing the SSID invalidates it, and
         // writing an old password under a new SSID would corrupt that network.
+        // The owner is NEVER advanced here — that turned every SSID keystroke
+        // into "the old password belongs to the new name".
         let typedPassword = passwordField.stringValue
-        if !newConfig.backupSSID.isEmpty {
-            if passwordOwnerSSID == newConfig.backupSSID {
-                if !typedPassword.isEmpty {
-                    KeychainStore.saveWiFiPassword(typedPassword, ssid: newConfig.backupSSID)
-                }
-            } else {
-                // SSID changed: the typed password belongs to the NEW name.
-                if !typedPassword.isEmpty {
-                    KeychainStore.saveWiFiPassword(typedPassword, ssid: newConfig.backupSSID)
-                }
-                passwordOwnerSSID = newConfig.backupSSID
-            }
+        if !newConfig.backupSSID.isEmpty,
+           passwordOwnerSSID == newConfig.backupSSID,
+           !typedPassword.isEmpty {
+            KeychainStore.saveWiFiPassword(typedPassword, ssid: newConfig.backupSSID)
         }
 
         config = newConfig

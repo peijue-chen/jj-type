@@ -146,6 +146,9 @@ final class ResultPanelController: NSObject {
 
     func showResult(_ result: GrammarResult, replaceEnabled: Bool) {
         cancelStreamPreview()
+        // A copy click schedules an auto-dismiss; a late result (e.g. the
+        // stream's final frame) must not be torn down by it.
+        cancelAutoDismiss()
         let corrected = result.corrected.trimmingCharacters(in: .whitespacesAndNewlines)
         let translation = result.translation.trimmingCharacters(in: .whitespacesAndNewlines)
         let source = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -221,6 +224,7 @@ final class ResultPanelController: NSObject {
 
     func showError(_ message: String) {
         cancelStreamPreview()
+        cancelAutoDismiss()
         errorLabel.stringValue = message
         replaceText = nil
         setState(.error)

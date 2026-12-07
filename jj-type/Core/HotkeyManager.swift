@@ -96,7 +96,9 @@ struct Hotkey: Codable, Equatable {
         var deadKeyState: UInt32 = 0
         var chars = [UniChar](repeating: 0, count: 4)
         var length = 0
-        if let layout = TISCopyCurrentKeyboardLayoutInputSource().takeRetainedValue() as TISInputSource?,
+        // Optional-chain BEFORE takeRetainedValue(): the copy function may
+        // return nil, and an IUO receiver would trap there.
+        if let layout = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
            let layoutData = TISGetInputSourceProperty(layout, kTISPropertyUnicodeKeyLayoutData) {
             let layoutDataRef = Unmanaged<CFData>.fromOpaque(layoutData).takeUnretainedValue()
             let keyboardLayout = unsafeBitCast(CFDataGetBytePtr(layoutDataRef), to: UnsafePointer<UCKeyboardLayout>.self)
@@ -154,6 +156,7 @@ final class HotkeyManager {
     var onLaunchItem: ((UInt32) -> Void)?
 
     private var refs: [UInt32: EventHotKeyRef] = [:]
+    private var handlerRef: EventHandlerRef?
     private var handlerInstalled = false
 
     init() {
@@ -164,6 +167,12 @@ final class HotkeyManager {
 
     deinit {
         unregisterAll()
+        // The handler holds an unretained pointer to self — leaving it
+        // installed would fire into deallocated memory after a rebuild.
+        if let handlerRef {
+            RemoveEventHandler(handlerRef)
+            self.handlerRef = nil
+        }
     }
 
     /// Registers exactly this set of bindings, replacing whatever was registered
@@ -204,15 +213,17 @@ final class HotkeyManager {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
                                  eventKind: UInt32(kEventHotKeyPressed))
         // The Carbon callback arrives on the main thread for the application target.
-        InstallEventHandler(GetApplicationEventTarget(), { _, event, userData in
+        let status = InstallEventHandler(GetApplicationEventTarget(), { _, event, userData in
             guard let event, let userData else { return noErr }
             var storage = EventHotKeyID()
-            HotkeyManager.readHotKeyID(from: event, into: &storage)
+            guard HotkeyManager.readHotKeyID(from: event, into: &storage) == noErr else {
+                return noErr
+            }
             let manager = Unmanaged<HotkeyManager>.fromOpaque(userData).takeUnretainedValue()
             manager.dispatch(id: storage.id)
             return noErr
-        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
-        handlerInstalled = true
+        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handlerRef)
+        handlerInstalled = status == noErr
     }
 
     fileprivate func dispatch(id: UInt32) {
@@ -258,7 +269,9 @@ final class HotkeyManager {
     }
 
     /// Reads the hotkey id out of a Carbon hot-key event (typed pointer so & counts as inout).
-    private static func readHotKeyID(from event: EventRef?, into pointer: UnsafeMutablePointer<EventHotKeyID>) {
+    @discardableResult
+    private static func readHotKeyID(from event: EventRef?,
+                                     into pointer: UnsafeMutablePointer<EventHotKeyID>) -> OSStatus {
         GetEventParameter(event, UInt32(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                           nil, MemoryLayout<EventHotKeyID>.size, nil,
                           UnsafeMutableRawPointer(pointer))

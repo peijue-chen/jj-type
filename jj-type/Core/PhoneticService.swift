@@ -25,10 +25,12 @@ enum PhoneticService {
     /// `nonisolated(unsafe)` is required here: the project builds with
     /// SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor, so a plain static would be
     /// main-actor isolated and unreachable from the nonisolated lookup.
-    private nonisolated(unsafe) static let queue =
+    private nonisolated static let queue =
         DispatchQueue(label: "com.aigens.jj-type.phonetic", qos: .userInitiated)
-    /// word (lowercased) → display string; "" records a miss so a word the
+    /// Exact word → display string; "" records a miss so a word the
     /// dictionaries do not know is not looked up again on every keystroke.
+    /// Keyed on the exact spelling (not lowercased): "US" and "us" are
+    /// different dictionary entries.
     private nonisolated(unsafe) static var cache: [String: String] = [:]
     private static let cacheLimit = 256
 
@@ -62,7 +64,7 @@ enum PhoneticService {
             completion(nil)
             return
         }
-        let key = word.lowercased()
+        let key = word
         queue.async {
             if let cached = cache[key] {
                 let value = cached.isEmpty ? nil : cached

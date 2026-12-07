@@ -117,9 +117,12 @@ final class ClipboardHistoryService {
         let pasteboard = NSPasteboard.general
         let count = pasteboard.changeCount
         guard count != lastSeenCount else { return }
-        lastSeenCount = count
-        // Passive selection capture (synthetic ⌘C + restore): skip entirely.
+        // Passive selection capture (synthetic ⌘C + restore): skip entirely —
+        // and do NOT advance the baseline: endTransientCapture(recordCurrent:)
+        // depends on the stale count to pick up a FOREIGN copy made inside
+        // the window (advancing it here swallowed that copy for good).
         guard !isRecordingSuppressed() else { return }
+        lastSeenCount = count
         record(pasteboard)
     }
 
@@ -167,8 +170,14 @@ final class ClipboardHistoryService {
 
         if let text = pasteboard.string(forType: .string) {
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            // Re-copying the identical content is a no-op, not a duplicate row.
-            if case .text(let existing)? = entries.first?.kind, existing == text { return }
+            // Re-copying the identical content is a no-op, not a duplicate
+            // row. Compared against the newest TEXT entry, not `entries.first`
+            // — a later image copy used to hide the duplicate behind it.
+            let newestText = entries.lazy.compactMap { entry -> String? in
+                if case .text(let value) = entry.kind { return value }
+                return nil
+            }.first
+            if newestText == text { return }
             insert(ClipboardEntry(id: UUID(), date: Date(), kind: .text(text)))
             return
         }

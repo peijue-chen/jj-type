@@ -340,22 +340,20 @@ final class TranslationHistoryPanelController: NSWindowController {
         onPick?(record)
     }
 
-    /// ⌘F: toggles favourite. The row is updated in place (no full rebuild)
-    /// unless the 只看收藏 filter is on, where the record has to disappear.
+    /// ⌘F: toggles favourite. Always rebuilds: favourites sort to the top, so
+    /// the row can MOVE — writing the new value into the old `filtered` index
+    /// showed the wrong record. The selection follows the record by id.
     private func toggleFavoriteSelected() {
         flushPendingFilterIfNeeded()
         guard selectedIndex >= 0, selectedIndex < filtered.count else { return }
         let record = filtered[selectedIndex]
         TranslationHistoryStore.shared.toggleFavorite(record.id)
         allRecords = TranslationHistoryStore.shared.displayRecords
-        if favoriteFilter.state == .on {
-            rebuildRows(immediateResize: false)
-            return
-        }
-        if let newValue = allRecords.first(where: { $0.id == record.id }) {
-            filtered[selectedIndex] = newValue
-            tableView.reloadData(forRowIndexes: IndexSet(integer: selectedIndex),
-                                 columnIndexes: IndexSet(integer: 0))
+        rebuildRows(immediateResize: false)
+        if let index = filtered.firstIndex(where: { $0.id == record.id }) {
+            selectedIndex = index
+            applySelection()
+            tableView.scrollRowToVisible(index)
         }
     }
 

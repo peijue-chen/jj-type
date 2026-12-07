@@ -173,7 +173,9 @@ enum PromptBuilder {
             }
             switch char {
             case "\"":
-                inString = true
+                // A quote in surrounding PROSE (before the first "{") must not
+                // open a string — it would swallow the object that follows.
+                if depth > 0 { inString = true }
             case "{":
                 if depth == 0 { start = index }
                 depth += 1
@@ -224,17 +226,23 @@ enum PromptBuilder {
     /// no longest-value guessing, so an action whose legitimate OUTPUT is JSON
     /// (polishing / rewriting a JSON snippet) is never mangled.
     private static func plainValue(fromJSONObject candidate: String) -> String? {
+        // Decode as [String: Any], then keep string values only: metadata
+        // padded with numbers/bools used to fail the whole [String: String]
+        // cast and left raw JSON on screen.
         guard let data = candidate.data(using: .utf8),
-              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: String] else {
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              !object.isEmpty else {
             return nil
         }
+        let strings = object.compactMapValues { $0 as? String }
         if object.count == 1 {
-            if let value = object.values.first, !value.isEmpty { return value }
-            if let key = object.keys.first, !key.isEmpty { return key }
+            guard let entry = strings.first else { return nil }
+            if !entry.value.isEmpty { return entry.value }
+            if !entry.key.isEmpty { return entry.key }
             return nil
         }
         for key in plainAnswerKeys {
-            if let value = object[key], !value.isEmpty { return value }
+            if let value = strings[key], !value.isEmpty { return value }
         }
         return nil
     }

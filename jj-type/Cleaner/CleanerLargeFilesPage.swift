@@ -39,6 +39,9 @@ final class CleanerLargeFilesPage: CleanerBasePage {
     private let summaryLabel = NSTextField(labelWithString: "")
     /// Kept so the scan placeholder can be swapped back to the real chrome.
     private var toolbarCard: CardView?
+    /// `setBody` removes the header with everything else — keep a reference
+    /// or the title vanished after the first scan.
+    private var headerView: NSView?
     private var didBuild = false
 
     override func pageDidAppear() {
@@ -76,7 +79,7 @@ final class CleanerLargeFilesPage: CleanerBasePage {
     @discardableResult
     override func restoreAfterScan() -> Bool {
         guard let toolbarCard else { return false }
-        setBody([toolbarCard, card])
+        setBody([headerView, toolbarCard, card].compactMap { $0 })
         // Cancel also lands here — the summary must stop claiming a scan is
         // running (it stayed on "正在扫描…" forever before).
         if items.isEmpty {
@@ -96,8 +99,8 @@ final class CleanerLargeFilesPage: CleanerBasePage {
         // means the chrome must be rebuilt exactly once.
         guard !didBuild else { return }
         didBuild = true
-        addHeader("大文件", "找出主目录下占空间最多的文件。点击任意一行可以查看它在哪里、"
-                  + "是什么，必要时用 AI 判断能否清理。")
+        headerView = addHeader("大文件", "找出主目录下占空间最多的文件。点击任意一行可以查看它在哪里、"
+                               + "是什么，必要时用 AI 判断能否清理。")
 
         let toolbar = Theme.card()
         thresholdPopup.removeAllItems()

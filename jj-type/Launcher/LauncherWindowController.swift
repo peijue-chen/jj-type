@@ -549,19 +549,18 @@ final class LauncherWindowController: NSWindowController {
             // (Chrome here) — the same reason Alfred's Google search opens there.
             onOpenDirect?(Self.googleSearchURL(for: term))
         case .calc(let result, _):
-            copyCalculation(result.display)
+            copyCalculation(result)
         }
     }
 
     /// Return on a calculator row copies the answer and closes the launcher.
-    /// The value copied is the bare number for arithmetic ("14") and the full
-    /// "100 km = 62.14 mi" sentence for a conversion (that is what reads well
-    /// pasted into a chat).
-    private func copyCalculation(_ display: String) {
+    /// `copyText` is the bare number for arithmetic ("1234", not "1,234") and
+    /// the full "100 km = 62.14 mi" sentence for a conversion.
+    private func copyCalculation(_ result: InlineCalculator.Result) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setString(display, forType: .string)
-        CaptureToast.shared.show("已复制 \(display)", symbol: "equal.circle")
+        pasteboard.setString(result.copyText, forType: .string)
+        CaptureToast.shared.show("已复制 \(result.display)", symbol: "equal.circle")
     }
 
     @objc private func rowClicked() {

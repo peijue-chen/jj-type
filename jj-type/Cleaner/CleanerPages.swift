@@ -245,10 +245,14 @@ class CleanerBasePage: NSViewController, CleanerPage {
     var contentWidth: CGFloat { CleanerWindowController.pageWidth - Self.inset * 2 }
 
     /// Big page title + subtitle, pinned to the top of the scroll area.
-    func addHeader(_ title: String, _ subtitle: String) {
+    /// Returns the view: `setBody` wipes every arranged subview, so a page
+    /// that restores its body after a scan must re-supply the header.
+    @discardableResult
+    func addHeader(_ title: String, _ subtitle: String) -> NSView {
         let header = makeCleanerHeader(title: title, subtitle: subtitle)
         addBodyView(header)
         bodyStack.setCustomSpacing(18, after: header)
+        return header
     }
 
     /// Replaces every card in the body (scan results, permission cards …).

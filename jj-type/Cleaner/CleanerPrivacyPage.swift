@@ -138,7 +138,20 @@ final class CleanerPrivacyPage: CleanerBasePage {
             } else {
                 self.toast("\(result.failures.count) 项未能删除", symbol: "exclamationmark.triangle.fill")
             }
-            self.apply(PrivacyScanResult(groups: self.groups, warnings: self.warnings))
+            // Keep ONLY what survived: re-applying the pre-delete groups
+            // resurrected every deleted row, and a second 清理 then failed on
+            // paths that no longer existed.
+            let failedPaths = Set(result.failures.map { $0.url.standardizedFileURL.path })
+            var kept = self.groups
+            for index in kept.indices {
+                kept[index].items.removeAll { item in
+                    item.isSelected
+                        && !failedPaths.contains(item.url.standardizedFileURL.path)
+                }
+            }
+            kept.removeAll { $0.items.isEmpty }
+            self.groups = kept
+            self.apply(PrivacyScanResult(groups: kept, warnings: self.warnings))
         }
     }
 }

@@ -726,12 +726,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !sources.isEmpty {
             menu.addItem(.separator())
         }
+        // The stored target can be a parent id while the list holds its modes
+        // (or vice versa) — exact match first, then a SINGLE prefix-related
+        // entry. Without this no radio was lit after picking a source whose
+        // id is not stored verbatim.
+        let selectedID: String? = {
+            guard let target = keeper.targetID else { return nil }
+            if sources.contains(where: { $0.id == target }) { return target }
+            let matches = sources.filter { InputSourceKeeper.isSameSource($0.id, target) }
+            return matches.count == 1 ? matches[0].id : nil
+        }()
         for source in sources {
             let item = NSMenuItem(title: source.name, action: #selector(setInputSourceKeeperTarget(_:)),
                                   keyEquivalent: "")
             item.target = self
             item.representedObject = source.id
-            item.state = keeper.targetID == source.id ? .on : .off
+            item.state = selectedID == source.id ? .on : .off
             menu.addItem(item)
         }
         // Keep a stored target visible when it is not in the IME list: either a
@@ -1123,8 +1133,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         inFlightTask?.cancel()
         inFlightTask = Task { [aiClient, window] in
             // Single-exit loading reset: every path (result, error, cancellation,
-            // missing key) guarantees the spinner/status clear.
-            defer { window.setLoading(false) }
+            // missing key) guarantees the spinner/status clear. A SUPERSEDED
+            // task must not clear it — the newer translation still runs, and
+            // its spinner would vanish.
+            defer { if !Task.isCancelled { window.setLoading(false) } }
             let task = LanguageRouter.makeTask(text: text)
             let systemPrompt = PromptBuilder.systemPrompt(mode: .translate, language: task.language)
             let userPrompt = PromptBuilder.userPrompt(text: text, mode: .translate)

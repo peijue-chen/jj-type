@@ -82,9 +82,18 @@ final class CleanerUninstallerPage: CleanerBasePage {
             guard let self, let index = self.selectedIndex, index < self.filtered.count else {
                 return
             }
+            let appID = self.filtered[index].id
             for index2 in self.filtered[index].relatedItems.indices {
                 let item = self.filtered[index].relatedItems[index2]
-                self.filtered[index].relatedItems[index2].isSelected = ids.contains(item.id)
+                let selected = ids.contains(item.id)
+                self.filtered[index].relatedItems[index2].isSelected = selected
+                // Mirror into `apps`: applyFilter() rebuilds `filtered` from
+                // it, so a selection made here vanished on the next search.
+                if let appIndex = self.apps.firstIndex(where: { $0.id == appID }),
+                   let itemIndex = self.apps[appIndex].relatedItems
+                    .firstIndex(where: { $0.id == item.id }) {
+                    self.apps[appIndex].relatedItems[itemIndex].isSelected = selected
+                }
             }
             self.updateFooterForSelection()
         }
