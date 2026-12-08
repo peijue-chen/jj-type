@@ -55,6 +55,10 @@ final class VaultManager {
         mounted[vault.id] != nil
     }
 
+    /// Read-only view of the stored vaults for features that need to list
+    /// them (LAN sharing resolves vault-backed share roots by vault id).
+    var vaults: [Vault] { store.vaults }
+
     func mountPoint(for vault: Vault) -> String? {
         mounted[vault.id]
     }

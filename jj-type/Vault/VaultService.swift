@@ -166,6 +166,18 @@ nonisolated enum VaultService {
         }
     }
 
+    /// Moves the .sparsebundle to the Trash. A missing image is not an error —
+    /// the record can still be dropped. Must not be called while mounted.
+    static func trashImage(at url: URL) throws {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        do {
+            var trashed: NSURL?
+            try FileManager.default.trashItem(at: url, resultingItemURL: &trashed)
+        } catch {
+            throw VaultError.commandFailed(error.localizedDescription)
+        }
+    }
+
     /// Total capacity (MB) of the volume mounted at `mountPoint`. Works without
     /// asking hdiutil anything: encrypted images reject `imageinfo`.
     static func volumeCapacityMB(mountPoint: String) -> Int? {
@@ -305,12 +317,18 @@ nonisolated enum VaultService {
             throw VaultError.copyFailed(detail)
         }
 
-        let sourceStats = try stats(of: source)
-        let targetStats = try stats(of: target)
-        guard sourceStats == targetStats else {
-            throw VaultError.verificationFailed
+        do {
+            let sourceStats = try stats(of: source)
+            let targetStats = try stats(of: target)
+            guard sourceStats == targetStats else {
+                throw VaultError.verificationFailed
+            }
+            return targetStats
+        } catch {
+            // Never leave a half-verified copy inside the vault.
+            try? fm.removeItem(at: target)
+            throw error
         }
-        return targetStats
     }
 
     // MARK: - Helpers

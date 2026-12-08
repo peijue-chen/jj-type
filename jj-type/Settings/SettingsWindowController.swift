@@ -69,6 +69,10 @@ final class SettingsWindowController: NSWindowController {
                  symbol: "lock.shield",
                  colors: [NSColor(red: 0.30, green: 0.22, blue: 0.66, alpha: 1),
                           NSColor(red: 0.52, green: 0.40, blue: 0.92, alpha: 1)]),
+        PageSpec(title: "共享", subtitle: "同一 Wi-Fi 下手机扫码取文件",
+                 symbol: "square.and.arrow.up",
+                 colors: [NSColor(red: 0.08, green: 0.58, blue: 0.52, alpha: 1),
+                          NSColor(red: 0.20, green: 0.78, blue: 0.68, alpha: 1)]),
     ]
 
     // MARK: - Chrome
@@ -97,6 +101,7 @@ final class SettingsWindowController: NSWindowController {
     private weak var currentPage: NSView?
     private var pageConstraints: [NSLayoutConstraint] = []
     private var netWatchPage: NetWatchSettingsPage?
+    private var sharePage: ShareSettingsPage?
     private weak var vaultPage: NSStackView?
     private var vaultRowsStack: NSStackView?
     private var vaultSheet: NSWindowController?
@@ -228,9 +233,12 @@ final class SettingsWindowController: NSWindowController {
         buildChrome(in: content)
         let netWatch = NetWatchSettingsPage(service: NetWatchService.shared)
         netWatchPage = netWatch
+        let share = ShareSettingsPage(service: .shared, vaultManager: vaultManager)
+        sharePage = share
         pages = [makeGeneralPage(), makeProvidersPage(), makeHotkeyPage(),
                  makeLaunchPage(), makeTerminalPage(), makeCapturePage(),
-                 makeToolsPage(), makeInputSourcePage(), netWatch.view, makeVaultPage()]
+                 makeToolsPage(), makeInputSourcePage(), netWatch.view, makeVaultPage(),
+                 share.view]
         reloadTable()
         reloadForm()
         reloadLaunchTable()
@@ -1098,8 +1106,8 @@ final class SettingsWindowController: NSWindowController {
         guard let vault = vault(for: sender) else { return }
         let mounted = vaultManager.isMounted(vault)
         let alert = NSAlert()
-        alert.messageText = "从列表移除「\(vault.name)」？"
-        alert.informativeText = "只会移除这条记录，加密文件仍保留在：\n\(vault.imagePath)"
+        alert.messageText = "移除保险箱「\(vault.name)」？"
+        alert.informativeText = "保险箱文件会被移到废纸篓（可从废纸篓中恢复）：\n\(vault.imagePath)"
         alert.addButton(withTitle: "移除")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
@@ -1114,6 +1122,15 @@ final class SettingsWindowController: NSWindowController {
                     failure.runModal()
                     return
                 }
+            }
+            do {
+                try VaultService.trashImage(at: vault.imageURL)
+            } catch {
+                let failure = NSAlert()
+                failure.messageText = "无法移除保险箱文件"
+                failure.informativeText = "\(error.localizedDescription)\n请稍后重试，或手动删除：\n\(vault.imagePath)"
+                failure.runModal()
+                return
             }
             store.deleteVault(id: vault.id)
         }
@@ -1574,6 +1591,10 @@ final class SettingsWindowController: NSWindowController {
         if let vaultPage, pages[index] === vaultPage {
             refreshVaultSection()
         }
+        // Sharing: service state and vault availability change outside the page.
+        if let sharePage, pages[index] === sharePage.view {
+            sharePage.refresh()
+        }
         applyFixedWindowSize()
     }
 
@@ -1605,6 +1626,13 @@ final class SettingsWindowController: NSWindowController {
         guard let index = specs.firstIndex(where: { $0.title == "保险箱" }) else { return }
         selectPage(index)
         refreshVaultSection()
+    }
+
+    /// Menu entry: open settings on the 共享 page.
+    func selectShareSection() {
+        guard let index = specs.firstIndex(where: { $0.title == "共享" }) else { return }
+        selectPage(index)
+        sharePage?.refresh()
     }
 
 

@@ -104,8 +104,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.rebuildStatusMenu()
             Task { @MainActor in self.settingsWindow?.refreshVaultSection() }
+            // Locked/unlocked vaults must immediately (dis)appear from the
+            // web listing: the share snapshot re-resolves every vault item.
+            ShareService.shared.vaultStateDidChange()
         }
         vaultManager.start()
+        // LAN sharing: starts the HTTP server when the user left it enabled.
+        ShareService.shared.configure(vaultManager: vaultManager)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(shareServiceChanged),
+            name: .shareServiceChanged, object: nil)
+        Task { @MainActor in await ShareService.shared.startIfNeeded() }
         // Keep-awake: one callback drives both the menu section and the status
         // icon (active state swaps the symbol; timed state counts down).
         keepAwake.onChanged = { [weak self] in
@@ -389,6 +398,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(inputSourceMenuItem())
         menu.addItem(netWatchMenuItem())
         menu.addItem(vaultMenuItem())
+        menu.addItem(shareMenuItem())
 
         if !settingsStore.launchItems.isEmpty {
             let parent = NSMenuItem(title: "快捷启动", action: nil, keyEquivalent: "")
@@ -522,6 +532,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func openVaultSettings() {
         openSettings()
         settingsWindow?.selectVaultSection()
+    }
+
+    // MARK: - LAN sharing
+
+    private func shareMenuItem() -> NSMenuItem {
+        let service = ShareService.shared
+        let parent = NSMenuItem(title: "文件共享", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+
+        let statusText: String
+        if service.isRunning, let address = service.displayAddress {
+            statusText = "\(address) · 访问码 \(service.accessCode)"
+        } else if service.store.isEnabled {
+            statusText = service.lastError ?? "已启用，服务未启动"
+        } else {
+            statusText = "未启用"
+        }
+        let status = NSMenuItem(title: statusText, action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        submenu.addItem(status)
+
+        let toggle = NSMenuItem(title: service.store.isEnabled ? "停止共享" : "启用共享",
+                                action: #selector(toggleShareService), keyEquivalent: "")
+        toggle.target = self
+        submenu.addItem(toggle)
+
+        let settings = NSMenuItem(title: "共享设置…",
+                                  action: #selector(openShareSettings), keyEquivalent: "")
+        settings.target = self
+        submenu.addItem(settings)
+
+        if service.isRunning {
+            let copy = NSMenuItem(title: "复制访问链接",
+                                  action: #selector(copyShareLink), keyEquivalent: "")
+            copy.target = self
+            submenu.addItem(copy)
+        }
+        parent.submenu = submenu
+        return parent
+    }
+
+    @objc private func shareServiceChanged() {
+        rebuildStatusMenu()
+    }
+
+    @objc private func toggleShareService() {
+        let service = ShareService.shared
+        Task { @MainActor in
+            await service.setEnabled(!service.store.isEnabled)
+            self.rebuildStatusMenu()
+        }
+    }
+
+    @objc private func openShareSettings() {
+        openSettings()
+        settingsWindow?.selectShareSection()
+    }
+
+    @objc private func copyShareLink() {
+        guard let link = ShareService.shared.accessLink else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(link, forType: .string)
     }
 
     private func presentVaultUnlock(_ vault: Vault) {

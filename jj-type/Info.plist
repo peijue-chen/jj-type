@@ -22,6 +22,8 @@
 	     terminal here" silently failed on every click. -->
 	<key>NSAppleEventsUsageDescription</key>
 	<string>JJType 需要控制 Finder 以读取当前文件夹（在终端中打开），以及控制 System Events 以执行重启 / 关机 / 注销。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>JJType 的文件共享需要访问本地网络，让同一 Wi-Fi 下的手机或电脑扫码后读取你分享的文件。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

@@ -414,6 +414,13 @@ final class VaultCreateSheet: NSWindowController, NSWindowDelegate {
             return
         }
         let imageURL = directory.appendingPathComponent(name + ".sparsebundle")
+        // Refuse a name collision up front. Without this the create call throws
+        // `.alreadyExists` and the catch below removes the image — deleting a
+        // PRE-EXISTING vault (another record, or a backup) in the process.
+        guard !FileManager.default.fileExists(atPath: imageURL.path) else {
+            showError(VaultError.alreadyExists.localizedDescription)
+            return
+        }
 
         isWorking = true
         setControlsEnabled(false)
@@ -453,7 +460,8 @@ final class VaultCreateSheet: NSWindowController, NSWindowDelegate {
                 }
                 self.window?.close()
             } catch {
-                // Safe: the path was verified absent before hdiutil ran.
+                // The name was verified absent before hdiutil ran, so anything
+                // here is a partial image from this attempt.
                 try? FileManager.default.removeItem(at: imageURL)
                 self.statusLabel.isHidden = true
                 self.isWorking = false
@@ -688,6 +696,13 @@ final class VaultEditSheet: NSWindowController, NSWindowDelegate {
         let nameChanged = newName != target.name
         let destinationURL = target.imageURL.deletingLastPathComponent()
             .appendingPathComponent(newName + ".sparsebundle")
+        // Check the new name BEFORE attaching: the volume label is renamed
+        // during the verification attach, which would otherwise persist even
+        // though the image itself never moves.
+        if nameChanged, FileManager.default.fileExists(atPath: destinationURL.path) {
+            showError(VaultError.alreadyExists.localizedDescription)
+            return
+        }
 
         isWorking = true
         setControlsEnabled(false)
@@ -809,7 +824,16 @@ enum VaultActions {
                 alert.addButton(withTitle: "强制卸载")
                 alert.addButton(withTitle: "取消")
                 if alert.runModal() == .alertFirstButtonReturn {
-                    try? await manager.lock(vault, force: true)
+                    do {
+                        try await manager.lock(vault, force: true)
+                    } catch {
+                        // A silently swallowed force-failure leaves the vault
+                        // mounted while the menu already looks "locked".
+                        let failure = NSAlert()
+                        failure.messageText = "强制卸载失败"
+                        failure.informativeText = error.localizedDescription
+                        failure.runModal()
+                    }
                 }
             } catch {
                 let alert = NSAlert()

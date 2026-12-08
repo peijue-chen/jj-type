@@ -1,0 +1,1486 @@
+//
+//  ShareWebAssets.swift
+//  jj-type
+//
+//  The guest-facing web page served at "/". Embedded as one string on purpose:
+//  the project uses a file-system-synchronized Xcode group, and a Swift
+//  literal cannot fall out of the app bundle.
+//
+//  Features: access-code lock screen, shared roots, folder browsing,
+//  image lightbox, a custom video/audio player (play-pause, seek, time,
+//  long-press 2× speed, playlist prev/next, fullscreen), download and
+//  delete-for-COPY-only confirmations. All dynamic text goes through
+//  textContent — the only innerHTML uses are static icon strings.
+//
+
+import Foundation
+
+nonisolated enum ShareWebAssets {
+    static let page: String = #"""
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d12">
+<title>JJType 共享</title>
+<style>
+  :root {
+    --bg: #0a0c11;
+    --panel: #141821;
+    --panel-2: #1b2130;
+    --line: rgba(255,255,255,.08);
+    --text: #eef1f7;
+    --muted: #8b93a7;
+    --accent: #7c5cff;
+    --accent-2: #4fc3f7;
+    --danger: #ff5d6c;
+    --ok: #3ddc97;
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; }
+  /* No manual zoom: pinch and double-tap zoom would break the full-bleed
+     player layouts (and the 2x long-press gesture). Scrolling stays. */
+  body { touch-action: pan-x pan-y; }
+  body {
+    min-height: 100vh;
+    background:
+      radial-gradient(1200px 800px at 15% -10%, rgba(124,92,255,.18), transparent 60%),
+      radial-gradient(900px 600px at 110% 10%, rgba(79,195,247,.12), transparent 55%),
+      var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+                 "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  body.locked { overflow: hidden; }
+  button { font: inherit; color: inherit; }
+  svg { display: block; }
+
+  .topbar {
+    position: sticky; top: 0; z-index: 20;
+    backdrop-filter: saturate(160%) blur(18px);
+    -webkit-backdrop-filter: saturate(160%) blur(18px);
+    background: rgba(10,12,17,.72);
+    border-bottom: 1px solid var(--line);
+  }
+  .topbar-inner {
+    max-width: 1080px; margin: 0 auto; padding: 14px 20px;
+    padding-top: max(14px, env(safe-area-inset-top));
+    display: flex; align-items: center; gap: 14px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .brand-mark {
+    width: 34px; height: 34px; border-radius: 10px; flex: 0 0 auto;
+    background: linear-gradient(145deg, #4b33d9, #8b6bff 60%, #b39bff);
+    display: grid; place-items: center;
+    font-weight: 800; font-size: 15px; letter-spacing: .5px;
+    box-shadow: 0 6px 18px rgba(124,92,255,.35);
+  }
+  .brand-title { font-weight: 700; font-size: 16px; line-height: 1.15; }
+  .brand-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .spacer { flex: 1; }
+  .icon-btn {
+    width: 36px; height: 36px; border-radius: 10px; border: 1px solid var(--line);
+    background: rgba(255,255,255,.04); display: grid; place-items: center;
+    cursor: pointer; transition: background .15s, transform .1s;
+  }
+  .icon-btn:hover { background: rgba(255,255,255,.1); }
+  .icon-btn:active { transform: scale(.94); }
+  .icon-btn svg { width: 18px; height: 18px; }
+  .back-btn {
+    display: flex; align-items: center; gap: 6px; padding: 8px 12px;
+    border-radius: 10px; border: 1px solid var(--line);
+    background: rgba(255,255,255,.04); cursor: pointer; font-size: 13px;
+  }
+  .back-btn:hover { background: rgba(255,255,255,.1); }
+
+  main { max-width: 1080px; margin: 0 auto; padding: 22px 20px 60px; }
+  .crumbs {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 4px;
+    margin: 4px 0 18px; font-size: 13px; color: var(--muted);
+  }
+  .crumbs .crumb {
+    border: 0; background: transparent; padding: 4px 6px; border-radius: 7px;
+    cursor: pointer; color: var(--muted); max-width: 220px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .crumbs .crumb:hover { color: var(--text); background: rgba(255,255,255,.06); }
+  .crumbs .crumb.current { color: var(--text); cursor: default; }
+  .crumbs .crumb.current:hover { background: transparent; }
+  .crumbs .sep { opacity: .4; }
+
+  .hero { margin: 8px 0 20px; }
+  .hero h1 { margin: 0 0 6px; font-size: 24px; letter-spacing: -.3px; }
+  .hero p { margin: 0; color: var(--muted); font-size: 12.5px; }
+
+  .section { margin-bottom: 26px; }
+  .section-head {
+    display: flex; align-items: center; gap: 10px; margin: 0 0 12px;
+  }
+  .section-head h2 { margin: 0; font-size: 15px; letter-spacing: -.1px; }
+  .section-head .muted { font-size: 12px; color: var(--muted); }
+  .section-head .open-btn {
+    margin-left: auto; border: 1px solid var(--line); background: rgba(255,255,255,.04);
+    color: var(--muted); font-size: 12px; padding: 5px 10px; border-radius: 8px;
+    cursor: pointer; transition: color .15s, border-color .15s;
+  }
+  .section-head .open-btn:hover { color: var(--text); border-color: rgba(124,92,255,.5); }
+  .section-empty {
+    border: 1px dashed var(--line); border-radius: 12px; padding: 18px;
+    color: var(--muted); font-size: 12.5px; text-align: center;
+  }
+
+  .grid {
+    display: grid; gap: 14px;
+    grid-template-columns: repeat(auto-fill, minmax(216px, 1fr));
+  }
+  .card {
+    position: relative; text-align: left; border: 1px solid var(--line);
+    background: linear-gradient(180deg, rgba(255,255,255,.035), rgba(255,255,255,.012));
+    border-radius: var(--radius); padding: 10px; cursor: pointer;
+    transition: transform .16s ease, border-color .16s, background .16s, box-shadow .16s;
+    min-width: 0; box-shadow: 0 10px 30px rgba(0,0,0,.18);
+  }
+  .card:hover { transform: translateY(-2px); border-color: rgba(124,92,255,.45);
+    background: linear-gradient(180deg, rgba(124,92,255,.10), rgba(255,255,255,.015));
+    box-shadow: 0 16px 40px rgba(0,0,0,.32); }
+  .card.disabled { opacity: .55; cursor: not-allowed; }
+  .card.disabled:hover { transform: none; border-color: var(--line); }
+  .thumb {
+    position: relative; aspect-ratio: 16 / 10; border-radius: 10px;
+    display: flex; align-items: center; justify-content: center;
+    overflow: hidden; background: #171b25;
+  }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .thumb svg { width: 42%; height: 42%; opacity: .92; }
+  .t-folder { background: linear-gradient(140deg, #24304a, #1a2233); color: #7fb3ff; }
+  .t-image { background: linear-gradient(140deg, #2c2344, #1c2536); color: #b8a6ff; }
+  .t-video { background: linear-gradient(140deg, #291f3d, #16232f); color: #f08bb4; }
+  .t-audio { background: linear-gradient(140deg, #12303a, #14202b); color: #5fe3c0; }
+  .t-pdf { background: linear-gradient(140deg, #3a2029, #241a22); color: #ff9fab; }
+  .t-archive { background: linear-gradient(140deg, #33280f, #221d12); color: #ffce6b; }
+  .t-text { background: linear-gradient(140deg, #1d2b3a, #171f2b); color: #8fd3ff; }
+  .t-file { background: linear-gradient(140deg, #242a36, #191d26); color: #aab6cf; }
+
+  .card-body { padding: 10px 4px 2px; min-width: 0; }
+  .card-name {
+    font-size: 13.5px; font-weight: 600; line-height: 1.35;
+    overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical; word-break: break-all;
+  }
+  .card-meta { display: flex; align-items: center; gap: 8px; margin-top: 7px;
+    font-size: 11px; color: var(--muted); flex-wrap: wrap; }
+  .chip { padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 600;
+    letter-spacing: .2px; }
+  .chip-copy { background: rgba(61,220,151,.14); color: var(--ok); }
+  .chip-link { background: rgba(79,195,247,.14); color: var(--accent-2); }
+  .chip-ro { background: rgba(255,255,255,.07); color: var(--muted); }
+  .chip-folder { background: rgba(124,92,255,.16); color: #c4b5ff; }
+  .warn { margin-top: 7px; font-size: 11px; color: #ffb86b; }
+  .muted { color: var(--muted); }
+
+  .card-actions {
+    position: absolute; top: 16px; right: 16px; display: flex; gap: 6px;
+    opacity: 0; transition: opacity .15s;
+  }
+  .card:hover .card-actions, .card:focus-within .card-actions { opacity: 1; }
+  .mini-btn {
+    width: 30px; height: 30px; border-radius: 8px; border: 1px solid rgba(255,255,255,.14);
+    background: rgba(10,12,17,.72); backdrop-filter: blur(6px);
+    display: grid; place-items: center; cursor: pointer;
+  }
+  .mini-btn:hover { background: rgba(30,34,46,.9); }
+  .mini-btn svg { width: 15px; height: 15px; }
+  .mini-btn.danger:hover { color: var(--danger); border-color: rgba(255,93,108,.5); }
+
+  .empty {
+    text-align: center; color: var(--muted); padding: 60px 20px;
+    border: 1px dashed var(--line); border-radius: var(--radius);
+  }
+  .empty svg { width: 46px; height: 46px; margin: 0 auto 12px; opacity: .5; }
+  .loading { text-align: center; color: var(--muted); padding: 50px 0; font-size: 13px; }
+  .spinner {
+    width: 22px; height: 22px; margin: 0 auto 12px; border-radius: 50%;
+    border: 2px solid rgba(255,255,255,.12); border-top-color: var(--accent);
+    animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .buffering {
+    position: absolute; inset: 0; z-index: 2; display: grid; place-items: center;
+    background: rgba(0,0,0,.28); pointer-events: none;
+  }
+  .buffering.hidden { display: none; }
+  .buffering .spinner { width: 28px; height: 28px; margin: 0; border-width: 3px; }
+  footer {
+    max-width: 1080px; margin: 0 auto; padding: 0 20px 40px;
+    font-size: 11px; color: rgba(255,255,255,.32); text-align: center;
+  }
+
+  /* Lock screen */
+  .lock {
+    min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    padding: 24px;
+  }
+  .lock-card {
+    width: 100%; max-width: 360px; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 20px; padding: 28px;
+    box-shadow: 0 30px 80px rgba(0,0,0,.45);
+  }
+  .lock-card .brand { margin-bottom: 22px; }
+  .lock-title { font-size: 19px; font-weight: 700; margin: 0 0 6px; }
+  .lock-sub { font-size: 12.5px; color: var(--muted); line-height: 1.55; margin: 0 0 18px; }
+  .code-input {
+    width: 100%; padding: 13px 14px; font-size: 20px; letter-spacing: 6px;
+    text-align: center; font-weight: 700; text-transform: uppercase;
+    color: var(--text); background: #0d1017; border: 1px solid var(--line);
+    border-radius: 12px; outline: none; font-family: ui-monospace, Menlo, monospace;
+  }
+  .code-input:focus { border-color: rgba(124,92,255,.7); box-shadow: 0 0 0 3px rgba(124,92,255,.18); }
+  .primary {
+    width: 100%; margin-top: 12px; padding: 12px; border: 0; border-radius: 12px;
+    background: linear-gradient(135deg, #6a48ff, #8f6bff); color: #fff;
+    font-weight: 700; font-size: 14px; cursor: pointer;
+  }
+  .primary:disabled { opacity: .6; cursor: default; }
+  .lock-error { color: var(--danger); font-size: 12px; margin-top: 10px; min-height: 16px; }
+
+  /* Overlays */
+  .overlay {
+    position: fixed; inset: 0; z-index: 60; display: flex;
+    flex-direction: column; background: rgba(5,6,9,.96);
+    backdrop-filter: blur(10px);
+  }
+  .overlay.hidden { display: none; }
+  /* Long-press on the player backdrop is the 2x gesture; iOS must not answer
+     it with a text selection, the selection box or the magnifier. */
+  #player {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* Lightbox */
+  .lb-top {
+    display: flex; align-items: center; gap: 12px; padding: 14px 18px;
+    padding-top: max(14px, env(safe-area-inset-top));
+  }
+  .lb-title { font-size: 13px; font-weight: 600; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .lb-actions { display: flex; gap: 8px; }
+  .lb-img {
+    flex: 1; min-height: 0; width: auto; max-width: calc(100% - 140px);
+    margin: 0 auto; object-fit: contain; border-radius: 8px;
+  }
+  .nav {
+    position: absolute; top: 50%; transform: translateY(-50%);
+    width: 44px; height: 60px; border-radius: 12px; border: 1px solid var(--line);
+    background: rgba(20,24,33,.8); cursor: pointer; display: grid; place-items: center;
+  }
+  .nav svg { width: 22px; height: 22px; }
+  .nav.prev { left: 18px; }
+  .nav.next { right: 18px; }
+  .nav:disabled { opacity: .25; cursor: default; }
+  .lb-count { text-align: center; font-size: 11px; color: var(--muted);
+    padding: 12px 0 max(14px, env(safe-area-inset-bottom)); }
+
+  /* Player */
+  .player-shell {
+    flex: 1; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; width: 100%; height: 100%;
+  }
+  .stage {
+    position: relative; width: min(1100px, 100%); max-height: 100%;
+    display: flex; align-items: center; justify-content: center;
+    background: #000;
+  }
+  #player-video {
+    width: 100%; max-height: 86vh; object-fit: contain; background: #000;
+    -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
+  }
+  .stage { touch-action: manipulation; }
+  .thumb video {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: cover; display: block; opacity: 0; transition: opacity .2s;
+  }
+  .thumb video.ready { opacity: 1; }
+  .audio-cover {
+    width: 100%; height: 78vh; max-height: 640px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 18px;
+    background:
+      radial-gradient(500px 300px at 50% 20%, rgba(79,195,247,.18), transparent 60%),
+      linear-gradient(160deg, #10141d, #0a0c11);
+  }
+  .audio-art {
+    width: 132px; height: 132px; border-radius: 30px; display: grid; place-items: center;
+    background: linear-gradient(145deg, #123640, #1b2233);
+    color: #5fe3c0; font-size: 54px; box-shadow: 0 20px 60px rgba(0,0,0,.5);
+    animation: pulse 3s ease-in-out infinite;
+  }
+  @keyframes pulse { 50% { transform: scale(1.04); } }
+  .audio-name { font-size: 15px; font-weight: 600; max-width: 80%;
+    text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .player-head {
+    position: absolute; top: 0; left: 0; right: 0; z-index: 3;
+    display: flex; align-items: center; gap: 10px; padding: 14px 16px;
+    padding-top: max(14px, env(safe-area-inset-top));
+    background: linear-gradient(180deg, rgba(0,0,0,.72), transparent);
+    transition: opacity .25s;
+  }
+  .player-title { flex: 1; font-size: 13px; font-weight: 600;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .player-actions { display: flex; gap: 8px; }
+  .big-play {
+    position: absolute; z-index: 2; inset: 0; margin: auto;
+    width: 74px; height: 74px; border-radius: 50%; border: 0;
+    background: rgba(15,18,26,.66); backdrop-filter: blur(8px);
+    color: #fff; display: grid; place-items: center; cursor: pointer;
+    transition: opacity .2s, transform .15s;
+  }
+  .big-play svg { width: 30px; height: 30px; margin-left: 3px; }
+  .big-play:active { transform: scale(.92); }
+  .big-play.playing { opacity: 0; pointer-events: none; }
+  .speed-chip {
+    position: absolute; z-index: 4; top: 64px; right: 18px;
+    background: rgba(124,92,255,.92); color: #fff; font-size: 12px;
+    font-weight: 700; padding: 6px 12px; border-radius: 999px;
+    box-shadow: 0 8px 24px rgba(124,92,255,.5);
+  }
+  .speed-chip.hidden, .audio-cover.hidden, #player-video.hidden { display: none; }
+  .player-controls {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 3;
+    display: flex; align-items: center; gap: 10px;
+    padding: 34px 16px max(14px, env(safe-area-inset-bottom));
+    background: linear-gradient(0deg, rgba(0,0,0,.82), transparent);
+    transition: opacity .25s, transform .25s;
+  }
+  .player-shell.ui-hidden .player-controls,
+  .player-shell.ui-hidden .player-head { opacity: 0; pointer-events: none; }
+  .player-shell.ui-hidden .player-head { transform: translateY(-6px); }
+  .player-shell.ui-hidden .player-controls { transform: translateY(8px); }
+  .pc-btn {
+    width: 36px; height: 36px; border-radius: 50%; border: 0; flex: 0 0 auto;
+    background: rgba(255,255,255,.10); display: grid; place-items: center;
+    cursor: pointer;
+  }
+  .pc-btn:hover { background: rgba(255,255,255,.2); }
+  .pc-btn:disabled { opacity: .28; cursor: default; }
+  .pc-btn svg { width: 17px; height: 17px; }
+  .time { font-size: 11px; color: rgba(255,255,255,.8); min-width: 42px;
+    text-align: center; font-variant-numeric: tabular-nums; }
+  .seek {
+    flex: 1; height: 24px; appearance: none; -webkit-appearance: none;
+    background: transparent; cursor: pointer;
+  }
+  .seek::-webkit-slider-runnable-track {
+    height: 4px; border-radius: 2px;
+    background: linear-gradient(90deg, var(--accent) var(--progress,0%), rgba(255,255,255,.22) var(--progress,0%));
+  }
+  .seek::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 14px; height: 14px; border-radius: 50%;
+    background: #fff; margin-top: -5px; box-shadow: 0 2px 8px rgba(0,0,0,.5);
+  }
+  .seek::-moz-range-track { height: 4px; border-radius: 2px; background: rgba(255,255,255,.22); }
+  .seek::-moz-range-progress { height: 4px; border-radius: 2px; background: var(--accent); }
+  .seek::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radius: 50%; background: #fff; }
+
+  /* Confirm modal */
+  .modal {
+    position: fixed; inset: 0; z-index: 90; display: flex;
+    align-items: center; justify-content: center; padding: 24px;
+    background: rgba(4,5,8,.6); backdrop-filter: blur(6px);
+  }
+  .modal.hidden { display: none; }
+  .modal-card {
+    width: 100%; max-width: 340px; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 16px; padding: 20px;
+    box-shadow: 0 30px 80px rgba(0,0,0,.5);
+  }
+  .modal-title { font-size: 16px; font-weight: 700; margin-bottom: 8px; }
+  .modal-text { font-size: 12.5px; color: var(--muted); line-height: 1.6;
+    word-break: break-all; }
+  .modal-actions { display: flex; gap: 10px; margin-top: 18px; }
+  .modal-actions button { flex: 1; padding: 10px; border-radius: 10px;
+    border: 1px solid var(--line); background: rgba(255,255,255,.05);
+    cursor: pointer; font-size: 13px; }
+  .modal-actions .danger { background: var(--danger); border-color: transparent;
+    color: #fff; font-weight: 700; }
+
+  /* Toast */
+  #toast {
+    position: fixed; left: 50%; bottom: max(28px, env(safe-area-inset-bottom));
+    transform: translate(-50%, 20px); z-index: 120; max-width: calc(100% - 40px);
+    background: rgba(24,28,38,.96); border: 1px solid var(--line);
+    color: var(--text); font-size: 12.5px; padding: 10px 16px; border-radius: 12px;
+    opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s;
+    box-shadow: 0 12px 40px rgba(0,0,0,.45); text-align: center;
+  }
+  #toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+  @media (max-width: 620px) {
+    main { padding: 16px 14px 48px; }
+    .grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+    .card-actions { opacity: 1; }
+    .thumb { aspect-ratio: 4 / 3; }
+    .lb-img { max-width: calc(100% - 24px); }
+    .nav { width: 36px; height: 52px; }
+    .nav.prev { left: 8px; } .nav.next { right: 8px; }
+    .player-controls { gap: 6px; padding-left: 10px; padding-right: 10px; }
+    .time { min-width: 36px; font-size: 10px; }
+    .topbar-inner { padding: 12px 14px; }
+  }
+</style>
+</head>
+<body>
+<main id="app"></main>
+<footer id="page-footer" hidden>共享由 JJType 在本机提供 · 仅在当前局域网内可访问</footer>
+
+<div class="overlay hidden" id="lightbox">
+  <div class="lb-top">
+    <div class="lb-title" id="lb-title"></div>
+    <div class="lb-actions">
+      <button class="icon-btn" id="lb-dl" title="下载"></button>
+      <button class="icon-btn" id="lb-del" title="删除"></button>
+      <button class="icon-btn" id="lb-close" title="关闭"></button>
+    </div>
+  </div>
+  <img class="lb-img" id="lb-img" alt="">
+  <button class="nav prev" id="lb-prev" title="上一张"></button>
+  <button class="nav next" id="lb-next" title="下一张"></button>
+  <div class="lb-count" id="lb-count"></div>
+</div>
+
+<div class="overlay hidden" id="player">
+  <div class="player-shell" id="player-shell">
+    <div class="stage" id="player-stage">
+      <video id="player-video" playsinline preload="auto"></video>
+      <div class="buffering hidden" id="player-buffering"><div class="spinner"></div></div>
+      <div class="audio-cover hidden" id="audio-cover">
+        <div class="audio-art">♪</div>
+        <div class="audio-name" id="audio-name"></div>
+      </div>
+      <div class="player-head">
+        <div class="player-title" id="player-title"></div>
+        <div class="player-actions">
+          <button class="icon-btn" id="player-dl" title="下载"></button>
+          <button class="icon-btn" id="player-del" title="删除"></button>
+          <button class="icon-btn" id="player-close" title="关闭"></button>
+        </div>
+      </div>
+      <button class="big-play" id="player-big" title="播放"></button>
+      <div class="speed-chip hidden" id="speed-chip">2× 快进</div>
+      <div class="player-controls">
+        <button class="pc-btn" id="pc-prev" title="上一个"></button>
+        <button class="pc-btn" id="pc-toggle" title="播放 / 暂停"></button>
+        <span class="time" id="pc-cur">0:00</span>
+        <input class="seek" id="pc-seek" type="range" min="0" max="1000" value="0" step="1">
+        <span class="time" id="pc-dur">0:00</span>
+        <button class="pc-btn" id="pc-next" title="下一个"></button>
+        <button class="pc-btn" id="pc-fs" title="全屏"></button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal hidden" id="modal">
+  <div class="modal-card">
+    <div class="modal-title" id="modal-title"></div>
+    <div class="modal-text" id="modal-text"></div>
+    <div class="modal-actions">
+      <button id="modal-cancel">取消</button>
+      <button id="modal-confirm" class="danger">删除</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+'use strict';
+
+const ICONS = {
+  folder: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 6.5A2.5 2.5 0 0 1 5.5 4h3.4c.6 0 1.2.26 1.66.72l1.1 1.1c.2.2.47.31.75.31h6.09A2.5 2.5 0 0 1 21 8.63v8.87A2.5 2.5 0 0 1 18.5 20h-13A2.5 2.5 0 0 1 3 17.5Z"/></svg>',
+  file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/></svg>',
+  image: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="9" cy="10" r="1.6" fill="currentColor" stroke="none"/><path d="m4.5 18 4.8-5.2 3.3 3.4 2.6-2.6L20 18"/></svg>',
+  video: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m10 9.5 4 2.5-4 2.5Z" fill="currentColor" stroke="none"/></svg>',
+  audio: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V6l10-2v11"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="15" r="2.5"/></svg>',
+  pdf: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/><path d="M8.5 16v-3.5h1.2a1.4 1.4 0 0 1 0 2.8H8.5"/></svg>',
+  archive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3.5" y="4" width="17" height="4.5" rx="1.5"/><path d="M5 8.5V18a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5"/><path d="M10 12h4"/></svg>',
+  text: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/><path d="M8.5 12h7M8.5 15.5h7M8.5 19h4"/></svg>',
+  play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.2c0-.9 1-1.5 1.8-1l9 6.8c.7.5.7 1.5 0 2l-9 6.8c-.8.5-1.8-.1-1.8-1Z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="7" y="5" width="3.6" height="14" rx="1.2"/><rect x="13.4" y="5" width="3.6" height="14" rx="1.2"/></svg>',
+  prev: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M18 5.6v12.8c0 .8-.9 1.3-1.6.9l-9-6.4a1.1 1.1 0 0 1 0-1.8l9-6.4c.7-.4 1.6.1 1.6.9Z"/><rect x="5" y="5" width="2.4" height="14" rx="1.2"/></svg>',
+  next: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="16.6" y="5" width="2.4" height="14" rx="1.2"/><path d="M6 5.6v12.8c0 .8.9 1.3 1.6.9l9-6.4a1.1 1.1 0 0 0 0-1.8l-9-6.4C6.9 4.3 6 4.8 6 5.6Z"/></svg>',
+  fullscreen: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></svg>',
+  download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0 4.5-4.5M12 15l-4.5-4.5"/><path d="M4.5 19.5h15"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 7h15M9.5 7V4.8c0-.4.3-.8.8-.8h3.4c.5 0 .8.4.8.8V7"/><path d="M6.5 7l.8 12.2c0 .4.4.8.8.8h7.8c.4 0 .8-.4.8-.8L17.5 7"/><path d="M10 11v5M14 11v5"/></svg>',
+  close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></svg>',
+  left: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="m14.5 5-7 7 7 7"/></svg>',
+  right: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="m9.5 5 7 7-7 7"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M20 11.5A8 8 0 1 0 18.4 16"/><path d="M20 4.5v7h-7"/></svg>',
+  lock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4.5" y="10" width="15" height="10.5" rx="2.5"/><path d="M8 10V7.5a4 4 0 0 1 8 0V10"/></svg>'
+};
+
+const KIND_ICON = {
+  folder: 'folder', image: 'image', video: 'video', audio: 'audio',
+  pdf: 'pdf', archive: 'archive', text: 'text', file: 'file'
+};
+
+const app = document.getElementById('app');
+const footer = document.getElementById('page-footer');
+const toastEl = document.getElementById('toast');
+const lightbox = document.getElementById('lightbox');
+const player = document.getElementById('player');
+const modal = document.getElementById('modal');
+
+const state = {
+  code: '',
+  view: 'home',
+  items: [],
+  shareFolder: null,
+  shareEntries: [],
+  item: null,
+  path: '',
+  entries: [],
+  images: [],
+  media: [],
+  imageIndex: 0,
+  mediaIndex: 0,
+  lockVisible: false,
+  toastTimer: null
+};
+
+const playerState = {
+  hideTimer: null,
+  longPressTimer: null,
+  longPressed: false
+};
+
+// ---------- basics ----------
+
+function h(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+
+function setIcon(button, name) {
+  button.innerHTML = ICONS[name] || ICONS.file;
+}
+
+function toast(message) {
+  toastEl.textContent = message;
+  toastEl.classList.add('show');
+  clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2400);
+}
+
+function sizeText(bytes) {
+  if (bytes === null || bytes === undefined || bytes <= 0) return '';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) { value /= 1024; index++; }
+  return (index === 0 ? value : value.toFixed(value >= 10 ? 0 : 1)) + ' ' + units[index];
+}
+
+function dateText(seconds) {
+  if (!seconds) return '';
+  const d = new Date(seconds * 1000);
+  const pad = n => String(n).padStart(2, '0');
+  return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+function fmtTime(seconds) {
+  if (!isFinite(seconds) || seconds < 0) seconds = 0;
+  const total = Math.floor(seconds);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return hrs > 0 ? hrs + ':' + pad(mins) + ':' + pad(secs) : mins + ':' + pad(secs);
+}
+
+function apiURL(path) {
+  return path + (path.includes('?') ? '&' : '?') + 'c=' + encodeURIComponent(state.code);
+}
+
+function fileURL(id, path, download, version) {
+  return '/api/file?c=' + encodeURIComponent(state.code)
+    + '&id=' + encodeURIComponent(id)
+    + '&path=' + encodeURIComponent(path)
+    + (version ? '&v=' + Math.round(version) : '')
+    + (download ? '&dl=1' : '');
+}
+
+async function api(path, options) {
+  // Safari reuses a cached GET for the same URL; a refresh after files
+  // changed then looked like a no-op. `cache: 'no-store'` alone is not
+  // reliable on iOS Safari, so GETs also carry a unique query parameter.
+  const method = (options && options.method) || 'GET';
+  let url = apiURL(path);
+  if (method === 'GET') url += (url.includes('?') ? '&' : '?') + '_=' + Date.now();
+  const res = await fetch(url, Object.assign({ cache: 'no-store' }, options || {}));
+  let data = null;
+  try { data = await res.json(); } catch (e) { /* empty body */ }
+  if (res.status === 401) {
+    if (!state.lockVisible) showLock('访问码不正确');
+    throw new Error('unauthorized');
+  }
+  if (!res.ok) {
+    throw new Error((data && data.error) || ('请求失败（' + res.status + '）'));
+  }
+  return data;
+}
+
+function download(id, path, version) {
+  const a = document.createElement('a');
+  a.href = fileURL(id, path, true, version);
+  a.download = path.split('/').pop() || 'file';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+// ---------- access code ----------
+
+function readCode() {
+  const url = new URL(location.href);
+  const fromURL = url.searchParams.get('c');
+  if (fromURL) {
+    sessionStorage.setItem('jjshare.code', fromURL);
+    url.searchParams.delete('c');
+    history.replaceState(null, '', url.pathname + (url.search || '') + url.hash);
+    return fromURL;
+  }
+  return sessionStorage.getItem('jjshare.code') || '';
+}
+
+function showLock(message) {
+  if (state.lockVisible && document.querySelector('.lock-card')) {
+    const err = document.querySelector('.lock-error');
+    if (err && message) err.textContent = message;
+    return;
+  }
+  closeOverlays();
+  state.lockVisible = true;
+  app.replaceChildren();
+  footer.hidden = true;
+
+  const wrap = h('div', 'lock');
+  const card = h('div', 'lock-card');
+  const brand = h('div', 'brand');
+  const mark = h('div', 'brand-mark', 'J');
+  const brandText = h('div');
+  brandText.appendChild(h('div', 'brand-title', 'JJType 共享'));
+  brandText.appendChild(h('div', 'brand-sub', '同一局域网内安全访问'));
+  brand.append(mark, brandText);
+
+  const title = h('h1', 'lock-title', '输入访问码');
+  const sub = h('p', 'lock-sub', '访问码显示在共享者的 JJType 设置里；扫描二维码打开时无需手动输入。');
+  const input = h('input', 'code-input');
+  input.maxLength = 8;
+  input.autocapitalize = 'characters';
+  input.autocomplete = 'off';
+  input.placeholder = '••••••';
+  const button = h('button', 'primary', '进入');
+  const error = h('div', 'lock-error', message || '');
+  card.append(brand, title, sub, input, button, error);
+  wrap.appendChild(card);
+  app.appendChild(wrap);
+
+  async function submit() {
+    const value = input.value.trim().toUpperCase();
+    if (!value) { input.focus(); return; }
+    state.code = value;
+    button.disabled = true;
+    error.textContent = '';
+    try {
+      const data = await api('/api/items');
+      state.items = data.items;
+      state.lockVisible = false;
+      sessionStorage.setItem('jjshare.code', value);
+      renderHome();
+    } catch (e) {
+      if (e.message !== 'unauthorized') error.textContent = e.message;
+    } finally {
+      button.disabled = false;
+    }
+  }
+  button.addEventListener('click', submit);
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
+  setTimeout(() => input.focus(), 60);
+}
+
+// ---------- shell ----------
+
+function topbar(subtitle, showBack) {
+  const bar = h('div', 'topbar');
+  const inner = h('div', 'topbar-inner');
+  if (showBack) {
+    const back = h('button', 'back-btn');
+    back.innerHTML = ICONS.left;
+    back.appendChild(h('span', '', '返回'));
+    back.addEventListener('click', () => {
+      // Walk the browser history so the iPhone back gesture, Safari's back
+      // button and this control all agree on where "back" is.
+      if (history.state && history.state.view === 'folder') {
+        history.back();
+        return;
+      }
+      const segments = state.path.split('/').filter(Boolean);
+      if (segments.length <= 1) openItem(state.item.id, '', true);
+      else openItem(state.item.id, segments.slice(0, -1).join('/'), true);
+    });
+    inner.appendChild(back);
+  } else {
+    const brand = h('div', 'brand');
+    const mark = h('div', 'brand-mark', 'J');
+    const text = h('div');
+    text.appendChild(h('div', 'brand-title', '局域网共享'));
+    text.appendChild(h('div', 'brand-sub', subtitle || '来自 JJType'));
+    brand.append(mark, text);
+    inner.appendChild(brand);
+  }
+  inner.appendChild(h('div', 'spacer'));
+  const refresh = h('button', 'icon-btn');
+  setIcon(refresh, 'refresh');
+  refresh.title = '刷新';
+  refresh.addEventListener('click', () => {
+    if (state.view === 'folder' && state.item) openItem(state.item.id, state.path, false);
+    else loadHome(false);
+  });
+  inner.appendChild(refresh);
+  bar.appendChild(inner);
+  return bar;
+}
+
+function footerNote() {
+  footer.hidden = false;
+  return footer;
+}
+
+function showLoading(label) {
+  app.replaceChildren(topbar('', false));
+  const box = h('div', 'loading');
+  box.appendChild(h('div', 'spinner'));
+  box.appendChild(h('span', '', label || '加载中…'));
+  app.appendChild(box);
+}
+
+// ---------- home ----------
+
+async function loadHome(pushHistory = false) {
+  showLoading();
+  state.view = 'home';
+  try {
+    const data = await api('/api/items');
+    // A shared file that no longer exists simply disappears: a dead card
+    // with a reason is noise. Locked vaults are NOT missing and stay listed.
+    state.items = (data.items || []).filter(item => !item.missing);
+    state.item = null;
+    state.path = '';
+    state.entries = [];
+    state.shareFolder = state.items.find(item => item.isShareFolder) || null;
+    state.shareEntries = [];
+    if (state.shareFolder && state.shareFolder.available) {
+      // The share location is live: list it on the home page so files the
+      // owner drops into that folder show up without opening anything.
+      try {
+        const listing = await api('/api/list?id='
+          + encodeURIComponent(state.shareFolder.id) + '&path=');
+        state.shareEntries = listing.entries || [];
+      } catch (e) {
+        if (e.message === 'unauthorized') return;
+      }
+    }
+    renderHome();
+    if (pushHistory) history.pushState({ view: 'home' }, '');
+    else if (!history.state) history.replaceState({ view: 'home' }, '');
+  } catch (e) {
+    if (e.message === 'unauthorized') return;
+    showError(e.message);
+  }
+}
+
+function renderHome() {
+  closeOverlays();
+  state.lockVisible = false;
+  app.replaceChildren();
+  app.appendChild(topbar('当前局域网'));
+  const share = state.shareFolder;
+  const folderShown = Boolean(share && share.available);
+  const listed = state.items.filter(item => !(folderShown && item.id === share.id));
+  if (!folderShown && !listed.length) {
+    const empty = h('div', 'empty');
+    empty.innerHTML = ICONS.folder;
+    empty.appendChild(h('div', '', '还没有共享内容'));
+    empty.appendChild(h('div', 'muted', '共享者可以在 JJType → 设置 → 共享 中添加文件或文件夹'));
+    app.appendChild(empty);
+    footerNote();
+    return;
+  }
+  const total = (folderShown ? state.shareEntries.length : 0) + listed.length;
+  const hero = h('div', 'hero');
+  hero.appendChild(h('h1', '', '共享内容'));
+  hero.appendChild(h('p', '', total + ' 项 · 同一局域网内可访问'));
+  app.appendChild(hero);
+
+  if (folderShown) {
+    const section = h('div', 'section');
+    const head = h('div', 'section-head');
+    head.appendChild(h('h2', '', share.name || '共享文件夹'));
+    head.appendChild(h('span', 'muted', state.shareEntries.length + ' 项 · 实时同步'));
+    const open = h('button', 'open-btn', '打开文件夹');
+    open.addEventListener('click', () => openItem(share.id, ''));
+    head.appendChild(open);
+    section.appendChild(head);
+    if (state.shareEntries.length) {
+      const grid = h('div', 'grid');
+      for (const entry of state.shareEntries) {
+        grid.appendChild(fileCard(entry, share, state.shareEntries));
+      }
+      section.appendChild(grid);
+    } else {
+      section.appendChild(h('div', 'section-empty',
+        '这个文件夹还是空的：往共享位置里放入文件后，点右上角刷新即可看到'));
+    }
+    app.appendChild(section);
+  }
+
+  if (listed.length) {
+    if (folderShown) {
+      const head = h('div', 'section-head');
+      head.appendChild(h('h2', '', '其他共享'));
+      head.appendChild(h('span', 'muted', listed.length + ' 项'));
+      const section = h('div', 'section');
+      section.appendChild(head);
+      const grid = h('div', 'grid');
+      for (const item of listed) grid.appendChild(itemCard(item));
+      section.appendChild(grid);
+      app.appendChild(section);
+    } else {
+      const grid = h('div', 'grid');
+      for (const item of listed) grid.appendChild(itemCard(item));
+      app.appendChild(grid);
+    }
+  }
+  footerNote();
+}
+
+function itemCard(item) {
+  const card = h('button', 'card' + (item.available ? '' : ' disabled'));
+  card.type = 'button';
+  const thumb = h('div', 'thumb ' + (item.isFolder ? 't-folder' : 't-file'));
+  thumb.innerHTML = item.isFolder ? ICONS.folder : ICONS.file;
+  const body = h('div', 'card-body');
+  body.appendChild(h('div', 'card-name', item.name));
+  const meta = h('div', 'card-meta');
+  if (item.isShareFolder) {
+    meta.appendChild(h('span', 'chip chip-folder', '共享文件夹'));
+  } else {
+    meta.appendChild(h('span', 'chip ' + (item.mode === 'copy' ? 'chip-copy' : 'chip-link'),
+                       item.mode === 'copy' ? '复制' : '链接'));
+  }
+  const size = sizeText(item.size);
+  if (size) meta.appendChild(h('span', '', size));
+  body.appendChild(meta);
+  if (!item.available) body.appendChild(h('div', 'warn', item.reason || '暂时不可用'));
+  card.append(thumb, body);
+  card.addEventListener('click', () => {
+    if (!item.available) { toast(item.reason || '暂时不可用'); return; }
+    if (item.isFolder) openItem(item.id, '');
+    else openSingleFile(item);
+  });
+  return card;
+}
+
+/** A shared root that is a single FILE is shown as a listing-less card; open
+ *  it directly in the matching viewer (image/video/audio) or download. */
+function openSingleFile(item) {
+  const fake = {
+    name: item.name,
+    path: '',
+    isFolder: false,
+    kind: kindFromName(item.name),
+    size: item.size,
+    // Single-file roots have no listing timestamp; a per-open stamp still
+    // keeps Safari from showing a stale cached copy.
+    modified: Math.floor(Date.now() / 1000)
+  };
+  // A single-file share is a ROOT: its entry lives at path "" and the server
+  // never allows deleting a root, so hide the delete affordances.
+  state.item = Object.assign({}, item, { deletable: false });
+  state.path = '';
+  state.entries = [fake];
+  state.images = fake.kind === 'image' ? [fake] : [];
+  state.media = (fake.kind === 'video' || fake.kind === 'audio') ? [fake] : [];
+  if (fake.kind === 'image') openLightbox(0);
+  else if (fake.kind === 'video' || fake.kind === 'audio') openPlayer(0);
+  else download(item.id, fake.path);
+}
+
+function kindFromName(name) {
+  const ext = (name.split('.').pop() || '').toLowerCase();
+  if (['jpg','jpeg','png','gif','webp','heic','heif','bmp','tif','tiff','avif'].includes(ext)) return 'image';
+  if (['mp4','m4v','mov','webm','mkv','avi','mpeg','mpg','3gp'].includes(ext)) return 'video';
+  if (['mp3','m4a','aac','wav','aif','aiff','flac','ogg','opus'].includes(ext)) return 'audio';
+  if (ext === 'pdf') return 'pdf';
+  if (['txt','md','log','json','xml','csv','html'].includes(ext)) return 'text';
+  if (['zip','rar','7z','tar','gz'].includes(ext)) return 'archive';
+  return 'file';
+}
+
+// ---------- browser ----------
+
+async function openItem(id, path, pushHistory = true) {
+  closeOverlays();
+  const item = state.items.find(entry => entry.id === id);
+  if (!item) return;
+  state.item = item;
+  state.path = path || '';
+  showLoading();
+  try {
+    const data = await api('/api/list?id=' + encodeURIComponent(id)
+      + '&path=' + encodeURIComponent(path || ''));
+    state.entries = data.entries || [];
+    state.path = data.path || '';
+    state.images = state.entries.filter(entry => entry.kind === 'image' && !entry.isFolder);
+    state.media = state.entries.filter(entry => (entry.kind === 'video' || entry.kind === 'audio') && !entry.isFolder);
+    state.view = 'folder';
+    renderBrowser();
+    if (pushHistory) {
+      history.pushState({ view: 'folder', id: id, path: state.path }, '');
+    } else if (!history.state || history.state.view !== 'folder') {
+      history.replaceState({ view: 'folder', id: id, path: state.path }, '');
+    }
+  } catch (e) {
+    if (e.message === 'unauthorized') return;
+    if (path) { openItem(id, '', false); return; }
+    showError(e.message);
+  }
+}
+
+function renderBrowser() {
+  app.replaceChildren();
+  app.appendChild(topbar('文件夹浏览', true));
+  const crumbs = h('div', 'crumbs');
+  const rootCrumb = h('button', 'crumb', state.item.name);
+  rootCrumb.addEventListener('click', () => openItem(state.item.id, ''));
+  crumbs.appendChild(rootCrumb);
+  const segments = state.path.split('/').filter(Boolean);
+  let accumulated = '';
+  segments.forEach((segment, index) => {
+    accumulated = accumulated ? accumulated + '/' + segment : segment;
+    const acc = accumulated;
+    crumbs.appendChild(h('span', 'sep', '/'));
+    const isLast = index === segments.length - 1;
+    const crumb = h('button', 'crumb' + (isLast ? ' current' : ''), segment);
+    if (!isLast) crumb.addEventListener('click', () => openItem(state.item.id, acc));
+    crumbs.appendChild(crumb);
+  });
+  app.appendChild(crumbs);
+
+  if (!state.entries.length) {
+    const empty = h('div', 'empty');
+    empty.innerHTML = ICONS.folder;
+    empty.appendChild(h('div', '', '这个文件夹是空的'));
+    app.appendChild(empty);
+    footerNote();
+    return;
+  }
+  const grid = h('div', 'grid');
+  for (const entry of state.entries) grid.appendChild(fileCard(entry, state.item, state.entries));
+  app.appendChild(grid);
+  footerNote();
+}
+
+/** Opens a listing entry in the right viewer. `owner` is the shared root the
+ *  entry belongs to (a folder card in the browser, or the share folder on the
+ *  home page); `entries` is the surrounding list, used for media playlists. */
+function activateEntry(owner, entries, entry) {
+  if (entry.isFolder) { openItem(owner.id, entry.path); return; }
+  if (entry.kind === 'image') {
+    // Keep state.path: a delete or refresh after closing the viewer must
+    // return to the folder the entry came from, not the shared root.
+    state.item = owner;
+    state.images = entries.filter(e => e.kind === 'image' && !e.isFolder);
+    openLightbox(state.images.indexOf(entry));
+    return;
+  }
+  if (entry.kind === 'video' || entry.kind === 'audio') {
+    state.item = owner;
+    state.media = entries.filter(e => (e.kind === 'video' || e.kind === 'audio') && !e.isFolder);
+    openPlayer(state.media.indexOf(entry));
+    return;
+  }
+  download(owner.id, entry.path, entry.modified);
+}
+
+function fileCard(entry, owner, entries) {
+  const item = owner || state.item;
+  const card = h('div', 'card');
+  const kind = entry.isFolder ? 'folder' : (entry.kind || 'file');
+  const thumb = h('div', 'thumb t-' + kind);
+  if (kind === 'image') {
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.alt = '';
+    img.src = fileURL(item.id, entry.path, false, entry.modified);
+    img.addEventListener('error', () => { img.remove(); thumb.innerHTML = ICONS.image; });
+    thumb.appendChild(img);
+  } else if (kind === 'video') {
+    // Seek a hair into the stream for a real poster frame (falls back to the
+    // icon when the codec has no decodable frame on this device).
+    thumb.innerHTML = ICONS.video;
+    const preview = document.createElement('video');
+    preview.muted = true;
+    preview.playsInline = true;
+    preview.preload = 'metadata';
+    preview.src = fileURL(item.id, entry.path, false, entry.modified) + '#t=0.1';
+    preview.addEventListener('loadeddata', () => preview.classList.add('ready'));
+    thumb.appendChild(preview);
+  } else {
+    thumb.innerHTML = ICONS[KIND_ICON[kind] || 'file'];
+  }
+  const body = h('div', 'card-body');
+  body.appendChild(h('div', 'card-name', entry.name));
+  const meta = h('div', 'card-meta');
+  if (!entry.isFolder) {
+    const size = sizeText(entry.size);
+    if (size) meta.appendChild(h('span', '', size));
+    if (entry.kind === 'video' || entry.kind === 'audio') meta.appendChild(h('span', 'chip chip-link', '可播放'));
+  }
+  const date = dateText(entry.modified);
+  if (date) meta.appendChild(h('span', '', date));
+  body.appendChild(meta);
+  card.append(thumb, body);
+
+  const actions = h('div', 'card-actions');
+  if (!entry.isFolder) {
+    const dl = h('button', 'mini-btn');
+    setIcon(dl, 'download');
+    dl.title = '下载';
+    dl.addEventListener('click', e => { e.stopPropagation(); download(item.id, entry.path, entry.modified); });
+    actions.appendChild(dl);
+  }
+  if (item && item.deletable) {
+    const del = h('button', 'mini-btn danger');
+    setIcon(del, 'trash');
+    del.title = '删除';
+    del.addEventListener('click', e => { e.stopPropagation(); deleteEntry(entry, item); });
+    actions.appendChild(del);
+  }
+  if (actions.childElementCount) card.appendChild(actions);
+
+  card.addEventListener('click', () => activateEntry(item, entries, entry));
+  return card;
+}
+
+// A target that vanished since the listing was drawn: no confirmation needed,
+// pressing delete just makes it disappear. 400 is what the API answers for a
+// path that no longer resolves to an existing file/folder.
+async function entryExists(entry, owner) {
+  const url = entry.isFolder
+    ? apiURL('/api/list?id=' + encodeURIComponent(owner.id)
+        + '&path=' + encodeURIComponent(entry.path)) + '&_=' + Date.now()
+    : fileURL(owner.id, entry.path, false);
+  try {
+    const res = await fetch(url, { method: entry.isFolder ? 'GET' : 'HEAD',
+                                   cache: 'no-store' });
+    return res.status !== 400 && res.status !== 404 && res.status !== 410;
+  } catch (e) {
+    return true;
+  }
+}
+
+async function deleteEntry(entry, owner) {
+  const item = owner || state.item;
+  const exists = await entryExists(entry, item);
+  if (exists) {
+    const ok = await confirmDialog('删除这个' + (entry.isFolder ? '文件夹' : '文件') + '？',
+      '“' + entry.name + '”会从共享副本中删除并移入 JJType 的共享废纸篓，原文件不受影响。');
+    if (!ok) return;
+  }
+  try {
+    await api('/api/delete?id=' + encodeURIComponent(item.id)
+      + '&path=' + encodeURIComponent(entry.path), { method: 'DELETE' });
+    toast(exists ? '已删除' : '文件已不存在');
+    closeOverlays();
+    if (state.view === 'folder' && state.item && state.item.id === item.id) {
+      openItem(item.id, state.path, false);
+    } else {
+      loadHome(false);
+    }
+  } catch (e) {
+    if (e.message !== 'unauthorized') toast(e.message);
+  }
+}
+
+// ---------- image lightbox ----------
+
+function openLightbox(index) {
+  if (!state.images.length) return;
+  state.imageIndex = Math.max(0, index);
+  lightbox.classList.remove('hidden');
+  document.body.classList.add('locked');
+  renderLightbox();
+}
+
+function renderLightbox() {
+  const entry = state.images[state.imageIndex];
+  if (!entry) { closeOverlays(); return; }
+  const img = document.getElementById('lb-img');
+  img.src = fileURL(state.item.id, entry.path, false, entry.modified);
+  document.getElementById('lb-title').textContent = entry.name;
+  document.getElementById('lb-count').textContent =
+    (state.imageIndex + 1) + ' / ' + state.images.length + ' · ' + sizeText(entry.size);
+  document.getElementById('lb-prev').disabled = state.imageIndex <= 0;
+  document.getElementById('lb-next').disabled = state.imageIndex >= state.images.length - 1;
+  document.getElementById('lb-del').style.display = state.item.deletable ? '' : 'none';
+}
+
+function lightboxStep(delta) {
+  const next = state.imageIndex + delta;
+  if (next < 0 || next >= state.images.length) return;
+  state.imageIndex = next;
+  renderLightbox();
+}
+
+// ---------- media player ----------
+
+function openPlayer(index) {
+  if (!state.media.length) return;
+  state.mediaIndex = Math.max(0, index);
+  player.classList.remove('hidden');
+  document.body.classList.add('locked');
+  loadMedia();
+}
+
+function loadMedia() {
+  const video = document.getElementById('player-video');
+  const entry = state.media[state.mediaIndex];
+  if (!entry) { closeOverlays(); return; }
+  const isAudio = entry.kind === 'audio';
+  video.pause();
+  video.removeAttribute('src');
+  video.load();
+  video.playbackRate = 1;
+  document.getElementById('speed-chip').classList.add('hidden');
+  video.src = fileURL(state.item.id, entry.path, false, entry.modified);
+  // Show the spinner immediately: on a phone the first Range round-trip is
+  // visible, and a silent black frame read as "the player is broken".
+  setBuffering(true);
+  video.classList.toggle('hidden', isAudio);
+  document.getElementById('audio-cover').classList.toggle('hidden', !isAudio);
+  document.getElementById('audio-name').textContent = entry.name;
+  document.getElementById('player-title').textContent =
+    entry.name + (state.media.length > 1 ? '   ·   ' + (state.mediaIndex + 1) + ' / ' + state.media.length : '');
+  document.getElementById('player-del').style.display = state.item.deletable ? '' : 'none';
+  document.getElementById('pc-prev').disabled = state.mediaIndex <= 0;
+  document.getElementById('pc-next').disabled = state.mediaIndex >= state.media.length - 1;
+  updateProgress();
+  updatePlayIcon(false);
+  showControls();
+  video.play().catch(() => { /* autoplay may be blocked; user can tap */ });
+}
+
+function mediaStep(delta) {
+  const next = state.mediaIndex + delta;
+  if (next < 0 || next >= state.media.length) return;
+  state.mediaIndex = next;
+  loadMedia();
+}
+
+function updateProgress() {
+  const video = document.getElementById('player-video');
+  const seek = document.getElementById('pc-seek');
+  const duration = isFinite(video.duration) ? video.duration : 0;
+  const current = isFinite(video.currentTime) ? video.currentTime : 0;
+  const ratio = duration > 0 ? Math.min(1, current / duration) : 0;
+  if (!seek.matches(':active')) seek.value = String(Math.round(ratio * 1000));
+  seek.style.setProperty('--progress', (ratio * 100) + '%');
+  document.getElementById('pc-cur').textContent = fmtTime(current);
+  document.getElementById('pc-dur').textContent = fmtTime(duration);
+}
+
+function updatePlayIcon(isPlaying) {
+  const big = document.getElementById('player-big');
+  setIcon(big, isPlaying ? 'pause' : 'play');
+  big.classList.toggle('playing', isPlaying);
+  setIcon(document.getElementById('pc-toggle'), isPlaying ? 'pause' : 'play');
+}
+
+function setBuffering(show) {
+  document.getElementById('player-buffering').classList.toggle('hidden', !show);
+}
+
+function togglePlay() {
+  const video = document.getElementById('player-video');
+  if (video.paused) {
+    video.play().catch(() => {});
+  } else {
+    video.pause();
+  }
+}
+
+function showControls() {
+  const shell = document.getElementById('player-shell');
+  shell.classList.remove('ui-hidden');
+  clearTimeout(playerState.hideTimer);
+  const video = document.getElementById('player-video');
+  if (!video.paused) {
+    playerState.hideTimer = setTimeout(() => {
+      shell.classList.add('ui-hidden');
+    }, 2600);
+  }
+}
+
+function endLongPress() {
+  if (playerState.longPressTimer) {
+    clearTimeout(playerState.longPressTimer);
+    playerState.longPressTimer = null;
+  }
+  const video = document.getElementById('player-video');
+  if (video.playbackRate !== 1) {
+    video.playbackRate = 1;
+    document.getElementById('speed-chip').classList.add('hidden');
+  }
+}
+
+function toggleFullscreen() {
+  const video = document.getElementById('player-video');
+  const shell = document.getElementById('player-shell');
+  if (document.fullscreenElement) { document.exitFullscreen(); return; }
+  if (document.webkitFullscreenElement) { document.webkitExitFullscreen(); return; }
+  // Element fullscreen first: it keeps OUR overlay (and therefore the
+  // long-press 2x gesture) alive. Modern iPhone Safari supports it too —
+  // there the whole page is fullscreened, which also hides the status bar.
+  const request = shell.requestFullscreen || shell.webkitRequestFullscreen;
+  if (request) {
+    const useNative = () => {
+      if (!video.classList.contains('hidden') && video.webkitEnterFullscreen) {
+        video.webkitEnterFullscreen();
+      }
+    };
+    try {
+      const result = request.call(shell);
+      if (result && result.catch) result.catch(useNative);
+      return;
+    } catch (e) {
+      useNative();
+      return;
+    }
+  }
+  // No element API at all: the native video fullscreen is the only way to
+  // hide browser chrome (the system player owns the surface there).
+  if (!video.classList.contains('hidden') && video.webkitEnterFullscreen) {
+    video.webkitEnterFullscreen();
+  }
+}
+
+// ---------- confirm modal ----------
+
+let modalResolver = null;
+
+function confirmDialog(title, text) {
+  document.getElementById('modal-title').textContent = title;
+  document.getElementById('modal-text').textContent = text;
+  modal.classList.remove('hidden');
+  return new Promise(resolve => { modalResolver = resolve; });
+}
+
+function closeModal(value) {
+  modal.classList.add('hidden');
+  if (modalResolver) {
+    const resolve = modalResolver;
+    modalResolver = null;
+    resolve(value);
+  }
+}
+
+// ---------- overlays ----------
+
+function closeOverlays() {
+  closeModal(false);
+  if (!lightbox.classList.contains('hidden')) {
+    lightbox.classList.add('hidden');
+    document.getElementById('lb-img').removeAttribute('src');
+  }
+  if (!player.classList.contains('hidden')) {
+    const video = document.getElementById('player-video');
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    endLongPress();
+    setBuffering(false);
+    player.classList.add('hidden');
+  }
+  document.body.classList.remove('locked');
+}
+
+function showError(message) {
+  app.replaceChildren(topbar('', false));
+  const empty = h('div', 'empty');
+  empty.innerHTML = ICONS.file;
+  empty.appendChild(h('div', '', '加载失败'));
+  empty.appendChild(h('div', 'muted', message || '请稍后再试'));
+  app.appendChild(empty);
+}
+
+// ---------- wiring ----------
+
+function wireUI() {
+  setIcon(document.getElementById('lb-dl'), 'download');
+  setIcon(document.getElementById('lb-del'), 'trash');
+  setIcon(document.getElementById('lb-close'), 'close');
+  setIcon(document.getElementById('lb-prev'), 'left');
+  setIcon(document.getElementById('lb-next'), 'right');
+  setIcon(document.getElementById('player-dl'), 'download');
+  setIcon(document.getElementById('player-del'), 'trash');
+  setIcon(document.getElementById('player-close'), 'close');
+  setIcon(document.getElementById('pc-prev'), 'prev');
+  setIcon(document.getElementById('pc-next'), 'next');
+  setIcon(document.getElementById('pc-fs'), 'fullscreen');
+  setIcon(document.getElementById('pc-toggle'), 'play');
+  setIcon(document.getElementById('player-big'), 'play');
+
+  document.getElementById('lb-close').addEventListener('click', closeOverlays);
+  document.getElementById('lb-prev').addEventListener('click', () => lightboxStep(-1));
+  document.getElementById('lb-next').addEventListener('click', () => lightboxStep(1));
+  document.getElementById('lb-dl').addEventListener('click', () => {
+    const entry = state.images[state.imageIndex];
+    if (entry) download(state.item.id, entry.path, entry.modified);
+  });
+  document.getElementById('lb-del').addEventListener('click', () => {
+    const entry = state.images[state.imageIndex];
+    if (entry) deleteEntry(entry);
+  });
+  document.getElementById('lb-img').addEventListener('click', closeOverlays);
+
+  document.getElementById('player-close').addEventListener('click', closeOverlays);
+  document.getElementById('player-dl').addEventListener('click', () => {
+    const entry = state.media[state.mediaIndex];
+    if (entry) download(state.item.id, entry.path, entry.modified);
+  });
+  document.getElementById('player-del').addEventListener('click', () => {
+    const entry = state.media[state.mediaIndex];
+    if (entry) deleteEntry(entry);
+  });
+  document.getElementById('pc-prev').addEventListener('click', () => mediaStep(-1));
+  document.getElementById('pc-next').addEventListener('click', () => mediaStep(1));
+  document.getElementById('pc-toggle').addEventListener('click', togglePlay);
+  document.getElementById('player-big').addEventListener('click', togglePlay);
+  document.getElementById('pc-fs').addEventListener('click', toggleFullscreen);
+
+  const seek = document.getElementById('pc-seek');
+  seek.addEventListener('input', () => {
+    const video = document.getElementById('player-video');
+    if (!isFinite(video.duration) || video.duration <= 0) return;
+    const ratio = Number(seek.value) / 1000;
+    seek.style.setProperty('--progress', (ratio * 100) + '%');
+    video.currentTime = ratio * video.duration;
+  });
+
+  const video = document.getElementById('player-video');
+  video.addEventListener('timeupdate', updateProgress);
+  video.addEventListener('durationchange', updateProgress);
+  video.addEventListener('play', () => { updatePlayIcon(true); showControls(); });
+  video.addEventListener('pause', () => { updatePlayIcon(false); showControls(); });
+  video.addEventListener('ended', () => {
+    if (state.mediaIndex < state.media.length - 1) {
+      state.mediaIndex += 1;
+      loadMedia();
+    } else {
+      updatePlayIcon(false);
+      showControls();
+    }
+  });
+  ['loadeddata', 'canplay', 'playing'].forEach(name => {
+    video.addEventListener(name, () => setBuffering(false));
+  });
+  video.addEventListener('waiting', () => { setBuffering(true); showControls(); });
+  video.addEventListener('error', () => setBuffering(false));
+
+  // Long press = 2× speed, like a phone gallery. Listen on the WHOLE overlay
+  // (not only the <video>): the letterboxed black bands belong to the player
+  // background, and pressing there must speed up too.
+  player.addEventListener('contextmenu', event => event.preventDefault());
+  player.addEventListener('pointerdown', event => {
+    if (event.target.closest('button, input, .player-controls, .player-head')) return;
+    playerState.longPressed = false;
+    clearTimeout(playerState.longPressTimer);
+    playerState.longPressTimer = setTimeout(() => {
+      playerState.longPressed = true;
+      video.playbackRate = 2;
+      document.getElementById('speed-chip').classList.remove('hidden');
+      if (video.paused) video.play().catch(() => {});
+      showControls();
+    }, 550);
+  });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach(name => {
+    player.addEventListener(name, endLongPress);
+  });
+  video.addEventListener('click', () => {
+    if (playerState.longPressed) { playerState.longPressed = false; return; }
+    togglePlay();
+  });
+  player.addEventListener('pointermove', showControls);
+  player.addEventListener('touchstart', showControls, { passive: true });
+
+  document.getElementById('modal-cancel').addEventListener('click', () => closeModal(false));
+  document.getElementById('modal-confirm').addEventListener('click', () => closeModal(true));
+  modal.addEventListener('click', event => { if (event.target === modal) closeModal(false); });
+
+  document.addEventListener('keydown', event => {
+    if (!modal.classList.contains('hidden')) {
+      if (event.key === 'Escape') closeModal(false);
+      return;
+    }
+    if (!player.classList.contains('hidden')) {
+      if (event.key === 'Escape') { closeOverlays(); return; }
+      if (event.key === ' ') { event.preventDefault(); togglePlay(); return; }
+      if (event.key === 'ArrowRight') { video.currentTime += 5; showControls(); return; }
+      if (event.key === 'ArrowLeft') { video.currentTime -= 5; showControls(); return; }
+      if (event.key.toLowerCase() === 'f') { toggleFullscreen(); return; }
+      return;
+    }
+    if (!lightbox.classList.contains('hidden')) {
+      if (event.key === 'Escape') closeOverlays();
+      if (event.key === 'ArrowRight') lightboxStep(1);
+      if (event.key === 'ArrowLeft') lightboxStep(-1);
+    }
+  });
+
+  // Browser / swipe back walks the folder history instead of leaving the page.
+  window.addEventListener('popstate', event => {
+    const nav = event.state;
+    if (!nav || nav.view === 'home') { loadHome(false); return; }
+    openItem(nav.id, nav.path, false);
+  });
+
+  // iOS Safari still fires its pinch-zoom gesture events even with
+  // touch-action set; swallow them so the page is never manually scaled.
+  ['gesturestart', 'gesturechange', 'gestureend'].forEach(name => {
+    document.addEventListener(name, event => event.preventDefault(), { passive: false });
+  });
+}
+
+// ---------- boot ----------
+
+wireUI();
+state.code = readCode();
+if (state.code) {
+  loadHome();
+} else {
+  showLock('');
+}
+</script>
+</body>
+</html>
+"""#
+}
