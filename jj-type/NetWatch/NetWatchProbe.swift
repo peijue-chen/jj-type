@@ -85,8 +85,30 @@ nonisolated enum Connectivity: Equatable {
     }
 }
 
-nonisolated enum NetWatchProbe {
+/// Last known "which network is this machine on" label, shown as one line in
+/// every webhook message.
+///
+/// Refreshed by `probeConnectivity` (always off the main actor, it spawns
+/// `networksetup` processes) and only READ when a message is rendered — the
+/// rendering itself may happen on the main actor and must stay instant.
+nonisolated enum NetWatchNetworkLabel {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var value = "未知"
 
+    static var cached: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    static func commit(_ newValue: String) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+}
+
+nonisolated enum NetWatchProbe {
     // MARK: - Command runner
 
     /// Runs a command with a hard timeout. Output is small for every command
@@ -259,6 +281,7 @@ nonisolated enum NetWatchProbe {
         // the gateway ping is bound to the interface.
         let interfaces = activeInterfaces()
         if interfaces.isEmpty {
+            NetWatchNetworkLabel.commit("无连接")
             return .noLink(reason: "no active interface")
         }
         var linkDetail = "no reachable interface"
@@ -285,8 +308,12 @@ nonisolated enum NetWatchProbe {
             }
         }
         guard let interface = linkedInterface else {
+            NetWatchNetworkLabel.commit("无连接")
             return .noLink(reason: linkDetail)
         }
+        // Cached for the webhook text: rendering a message may happen on the
+        // main actor, and this lookup spawns `networksetup` processes.
+        NetWatchNetworkLabel.commit(networkLabel(interface: interface))
 
         // Layer 2: the real question — can we actually open an overseas site?
         // Deliberately NOT bound to the interface: this one has to go through
@@ -467,6 +494,58 @@ nonisolated enum NetWatchProbe {
         guard let range = text.range(of: "Current Wi-Fi Network:") else { return nil }
         let ssid = text[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
         return ssid.isEmpty ? nil : ssid
+    }
+
+    // MARK: - Current network name
+
+    /// Human-readable name of the network the machine is USING, for webhook
+    /// text: the Wi-Fi SSID, or for a wired link the macOS network-service name
+    /// ("USB 10/100/1000 LAN" — what System Settings → Network shows, the
+    /// closest thing a wired connection has to a network name).
+    static func networkLabel(interface: String?) -> String {
+        guard let interface else { return "无连接" }
+        if let ssid = currentWiFiSSID(interface: interface), !ssid.isEmpty {
+            return "Wi-Fi「\(ssid)」"
+        }
+        if let service = networkServiceName(forInterface: interface), !service.isEmpty {
+            return "\(service)（\(interface)）"
+        }
+        return interface
+    }
+
+    /// Service name for a device from `networksetup -listnetworkserviceorder`,
+    /// e.g. "USB 10/100/1000 LAN". Entries look like:
+    ///
+    ///     (1) Wi-Fi
+    ///     (Hardware Port: Wi-Fi, Device: en0)
+    ///
+    /// A disabled service is prefixed with `* (1) …`. Only numbered lines start
+    /// a service; `(Hardware Port: …)` lines must not be mistaken for one
+    /// (both start with "(").
+    static func networkServiceName(forInterface interface: String) -> String? {
+        let result = run("/usr/sbin/networksetup", ["-listnetworkserviceorder"])
+        var pendingName: String?
+        for line in result.stdout.components(separatedBy: .newlines) {
+            var trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.hasPrefix("*") {
+                trimmed = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+            }
+            if trimmed.hasPrefix("("), trimmed.count > 2,
+               let close = trimmed.firstIndex(of: ")"),
+               trimmed[trimmed.index(after: trimmed.startIndex)].isNumber {
+                let name = trimmed[trimmed.index(after: close)...].trimmingCharacters(in: .whitespaces)
+                pendingName = name.isEmpty ? nil : name
+                continue
+            }
+            if let name = pendingName, let deviceRange = trimmed.range(of: "Device:") {
+                // Exact device match: "Device: en1" must not swallow "en10".
+                let device = trimmed[deviceRange.upperBound...]
+                    .trimmingCharacters(in: CharacterSet(charactersIn: ") ").union(.whitespaces))
+                if device == interface { return name }
+            }
+        }
+        return nil
     }
 
     static func wifiPowerOn(interface: String) -> Bool {

@@ -44,7 +44,8 @@ All under `jj-type/NetWatch/`:
 ```
 timer tick → probe (interface-bound) → connectivity verdict →
   .overseasOK  → reset outage/VPN timers → maybe heartbeat
-  .localOnly   → count VPN-down timer → if exceeded → restart VPN
+  .localOnly   → count VPN-down timer → if exceeded → (backup Wi-Fi pre-check →)
+                  restart VPN
   .noLink      → count outage timer → if exceeded → switch Wi-Fi →
                   wait → if still down → cooldown →
                   if back → recover (VPN + app + webhook)
@@ -59,7 +60,7 @@ One `NSTimer` on the main actor fires every `checkInterval` (default 30 s). Bloc
 | Verdict | Detection | Action |
 |---|---|---|
 | `.noLink` | No interface with an active link, or gateway ping fails AND the interface-bound domestic probe fails | Switch to backup Wi-Fi immediately |
-| `.localOnly(domestic:, overseas:)` | Domestic URL (default `https://www.baidu.com/`) answers but the overseas URL fails, and no captive portal is behind it | Do NOT switch Wi-Fi — the physical link is fine; restart VPN instead |
+| `.localOnly(domestic:, overseas:)` | Domestic URL (default `https://www.baidu.com/`) answers but the overseas URL fails, and no captive portal is behind it | If a backup Wi-Fi is configured and the machine is on a DIFFERENT Wi-Fi, join the backup network first, then restart VPN; otherwise restart VPN only |
 | `.captivePortal(host:)` | Domestic answers, overseas does not, AND Apple's connectivity page (interface-bound) returns something other than `Success` | Nothing automatic: no VPN restart, no switch, no heartbeat. Shows 「需要网页登录」 until the user signs in, then the recovery notice reports how long the portal blocked the network |
 | `.overseasOK(detail:)` | Overseas URL answers 2xx/3xx | Healthy; no action |
 
@@ -78,6 +79,7 @@ One `NSTimer` on the main actor fires every `checkInterval` (default 30 s). Bloc
 
 When `.localOnly` persists past the VPN grace threshold, the watchdog:
 
+0. **Backup-network pre-check (1.20.0)**: if a backup Wi-Fi is configured and the machine is currently associated with a DIFFERENT Wi-Fi, join the backup network first — some networks block the VPN server itself, so a restart there can never connect. A wired connection or no association leaves the network untouched. After the join, the overseas link is probed once: if it already answers, the VPN is NOT restarted (`kind .vpnRestored`, "已切换到备用 Wi-Fi「…」，国外链接已可访问，未重启 VPN"). A failed join is logged and the restart still runs on the current network (old behaviour as the fallback).
 1. **Quit**: sends `--quit` to OpenVPN Connect's GUI process with a 15 s timeout; upgrades to `SIGKILL` if the GUI hangs.
 2. **Purge**: finds all processes whose executable resides under the VPN app bundle (`<app>/Contents/`), not just matching the bundle name — prevents killing unrelated processes whose command line contains the bundle path.
 3. **Relaunch**: opens the full bundle path (not `open -a <name>` which silently fails).
@@ -121,6 +123,12 @@ Both paths use `NetWatchWebhook.deliver`, so a notice that cannot be POSTed (fre
 ## Offline queue
 
 `NetWatchWebhook` maintains a thread-safe in-memory queue (`NSLock`-guarded, max 50 entries) that persists to `~/Library/Application Support/JJType/NetWatchQueue.json`. Messages accumulate while the network is down and are flushed in order on the next successful probe. Heartbeat messages bypass the queue (use `send` not `deliver`).
+
+## Message format
+
+Every message is a plain-text log entry: `[JJType 网络守护] <kind>` / 时间 / 主机 / **网络** / 原因 / 结果 / 详情, closed by a separator. The 网络 line names the network actually in use: the Wi-Fi SSID (`Wi-Fi「…」`), or for a wired link the macOS network service name (`USB 10/100/1000 LAN（en7）`), falling back to the bare interface; `无连接` when nothing is linked.
+
+The label is cached (`NetWatchNetworkLabel`, lock-guarded) and refreshed by `probeConnectivity` on its detached probe task — rendering a message may happen on the main actor and must never spawn `networksetup`. A message that ends up in the offline queue keeps the label it was rendered with, i.e. the network as it was when the incident happened.
 
 ## Keychain isolation
 

@@ -23,6 +23,15 @@ final class ResultPanelController: NSObject {
     private let correctedLabel = NSTextField(wrappingLabelWithString: "")
     private let translationCaption = NSTextField(labelWithString: "翻译")
     private let translationLabel = NSTextField(wrappingLabelWithString: "")
+    /// Result text lives in a capped viewport instead of a per-line limit: a
+    /// long translation used to be clipped by `maximumNumberOfLines` mid-text
+    /// with no way to read the rest ("最底下一行被挡住"). The label keeps its
+    /// full height as the scroll view's document view.
+    private let correctedScroll = NSScrollView()
+    private let translationScroll = NSScrollView()
+    private var correctedHeightConstraint: NSLayoutConstraint?
+    private var translationHeightConstraint: NSLayoutConstraint?
+    private static let maxBlockHeight: CGFloat = 240
     private let replaceButton = NSButton(title: "替换原文", target: nil, action: nil)
     private let copyButton = NSButton(title: "复制", target: nil, action: nil)
     private let closeButton = NSButton(title: "关闭", target: nil, action: nil)
@@ -126,14 +135,19 @@ final class ResultPanelController: NSObject {
 
     private func applyStreamPreview() {
         guard !lastStreamPreview.isEmpty else { return }
+        // `setState` hides the translation block outside the result state, so
+        // it must run BEFORE the preview is shown — the reverse order left the
+        // streamed text invisible while the request was still running.
+        setState(.loading)
         correctedLabel.stringValue = ""
         correctedCaption.isHidden = true
         correctedLabel.isHidden = true
+        correctedScroll.isHidden = true
         translationCaption.stringValue = "翻译中…"
         translationLabel.stringValue = lastStreamPreview
         translationCaption.isHidden = false
         translationLabel.isHidden = false
-        setState(.loading)
+        translationScroll.isHidden = false
         refit()
     }
 
@@ -167,6 +181,7 @@ final class ResultPanelController: NSObject {
         replaceButton.toolTip = replaceEnabled ? nil : "需要辅助功能权限才能替换原文"
         correctedCaption.isHidden = !hasCorrected
         correctedLabel.isHidden = !hasCorrected
+        correctedScroll.isHidden = !hasCorrected
         // Auto-copy (B3): the corrected text (or translation when no correction)
         // lands on the pasteboard immediately so the user can paste right away.
         if let text = replaceText, !text.isEmpty {
@@ -270,8 +285,22 @@ final class ResultPanelController: NSObject {
             label.font = .systemFont(ofSize: 13)
             label.isSelectable = true
             label.lineBreakMode = .byWordWrapping
-            label.preferredMaxLayoutWidth = panelWidth - 48
-            label.maximumNumberOfLines = 8
+            label.preferredMaxLayoutWidth = panelWidth - 32
+            // Unbounded: the scroll viewport below enforces the visual cap and
+            // keeps everything past it reachable.
+            label.maximumNumberOfLines = 0
+            label.translatesAutoresizingMaskIntoConstraints = true
+            label.autoresizingMask = []
+        }
+        for (scroll, label) in [(correctedScroll, correctedLabel),
+                                (translationScroll, translationLabel)] {
+            scroll.borderType = .noBorder
+            scroll.drawsBackground = false
+            scroll.hasVerticalScroller = true
+            scroll.autohidesScrollers = true
+            scroll.verticalScrollElasticity = .none
+            scroll.translatesAutoresizingMaskIntoConstraints = false
+            scroll.documentView = label
         }
 
         configureActionButton(replaceButton, action: #selector(replaceClicked))
@@ -321,13 +350,24 @@ final class ResultPanelController: NSObject {
         sourceRow.widthAnchor.constraint(lessThanOrEqualToConstant: panelWidth - 32)
             .isActive = true
 
+        let blockHeight = correctedScroll.heightAnchor.constraint(equalToConstant: 0)
+        let translationBlockHeight = translationScroll.heightAnchor.constraint(equalToConstant: 0)
+        correctedHeightConstraint = blockHeight
+        translationHeightConstraint = translationBlockHeight
+        NSLayoutConstraint.activate([
+            correctedScroll.widthAnchor.constraint(equalToConstant: panelWidth - 32),
+            translationScroll.widthAnchor.constraint(equalToConstant: panelWidth - 32),
+            blockHeight,
+            translationBlockHeight,
+        ])
+
         stack.addArrangedSubview(loadingRow)
         stack.addArrangedSubview(sourceRow)
         stack.addArrangedSubview(errorLabel)
         stack.addArrangedSubview(correctedCaption)
-        stack.addArrangedSubview(correctedLabel)
+        stack.addArrangedSubview(correctedScroll)
         stack.addArrangedSubview(translationCaption)
-        stack.addArrangedSubview(translationLabel)
+        stack.addArrangedSubview(translationScroll)
         stack.addArrangedSubview(actionsRow)
         stack.addArrangedSubview(buttonsRow)
     }
@@ -386,8 +426,10 @@ final class ResultPanelController: NSObject {
         errorLabel.isHidden = state != .error
         correctedCaption.isHidden = state != .result || correctedLabel.stringValue.isEmpty
         correctedLabel.isHidden = state != .result || correctedLabel.stringValue.isEmpty
+        correctedScroll.isHidden = correctedLabel.isHidden
         translationCaption.isHidden = state != .result
         translationLabel.isHidden = state != .result
+        translationScroll.isHidden = translationLabel.isHidden
         // Chips stay visible in loading AND result states (only errors hide
         // them) — the panel must show its action options immediately.
         actionsRow.isHidden = state == .error
@@ -395,8 +437,10 @@ final class ResultPanelController: NSObject {
     }
 
     private func refit() {
+        updateResultBlocks()
         panel.setContentSize(NSSize(width: panelWidth, height: stack.fittingSize.height))
         panel.contentView?.needsLayout = true
+        scrollResultBlocksToTop()
         // The origin stays fixed while the height grows: re-clamp vertically
         // so a tall result (arriving after the panel was positioned) never
         // crosses the top of the screen.
@@ -408,6 +452,32 @@ final class ResultPanelController: NSObject {
             if origin.y != panel.frame.origin.y {
                 panel.setFrameOrigin(origin)
             }
+        }
+    }
+
+    /// Sizes each result block: the label (document view) gets its FULL text
+    /// height so everything is scrollable, while the viewport is capped so a
+    /// long translation never grows the panel off-screen.
+    private func updateResultBlocks() {
+        updateBlock(label: correctedLabel, constraint: correctedHeightConstraint)
+        updateBlock(label: translationLabel, constraint: translationHeightConstraint)
+    }
+
+    private func updateBlock(label: NSTextField, constraint: NSLayoutConstraint?) {
+        let width = panelWidth - 32
+        label.preferredMaxLayoutWidth = width
+        let contentHeight = label.stringValue.isEmpty
+            ? 0 : ceil(label.intrinsicContentSize.height)
+        constraint?.constant = min(contentHeight, Self.maxBlockHeight)
+        label.frame = NSRect(x: 0, y: 0, width: width, height: contentHeight)
+    }
+
+    /// New content always reads from its first line (the labels are flipped,
+    /// so zero is the top).
+    private func scrollResultBlocksToTop() {
+        for scroll in [correctedScroll, translationScroll] {
+            scroll.contentView.scroll(to: .zero)
+            scroll.reflectScrolledClipView(scroll.contentView)
         }
     }
 

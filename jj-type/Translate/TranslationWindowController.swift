@@ -6,7 +6,8 @@
 //  captured selection is pre-filled (with a visible source note) and translated
 //  immediately; with no selection the window opens focused on the RETAINED
 //  previous input/result for re-reading or retyping. Reused, never re-created.
-//  Esc / click-outside dismiss.
+//  Esc / ⌘W / ⌘Q dismiss — clicking another app does NOT close it (the window
+//  is a normal window the user can leave open while working elsewhere).
 //
 
 import AppKit
@@ -90,7 +91,6 @@ final class TranslationWindowController: NSWindowController {
     /// the user typed the text) — shown so the capture source stays visible.
     private var prefillCount: Int?
     private var statusFadeWorkItem: DispatchWorkItem?
-    private var outsideMonitors: [Any] = []
 
     convenience init() {
         let content = TranslationContentView(frame: NSRect(x: 0, y: 0, width: 420, height: 380))
@@ -141,14 +141,13 @@ final class TranslationWindowController: NSWindowController {
                                                object: window, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.saveFrame() }
         }
-        // Monitor pairing hardening (It11 #1 mode-ii): the titlebar close button
-        // bypasses dismissWindow — observe willClose so monitors never leak.
+        // The titlebar close button bypasses dismissWindow — observe willClose
+        // so the status fade and speech state never leak past a closed window.
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
                                                object: window, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.statusFadeWorkItem?.cancel()
                 self?.statusFadeWorkItem = nil
-                self?.removeOutsideMonitors()
                 self?.saveFrame()
                 // The window is the only stop control — never leave a voice
                 // talking to a closed window.
@@ -166,7 +165,6 @@ final class TranslationWindowController: NSWindowController {
         setStatus("", color: .secondaryLabelColor, fades: false)
         setSpinner(false)
         window?.orderFrontRegardless()
-        installOutsideMonitors()
     }
 
     /// No-selection path (It10 #4): bring to front and focus the input for
@@ -179,7 +177,6 @@ final class TranslationWindowController: NSWindowController {
         window?.makeFirstResponder(inputTextView)
         let end = (inputTextView.string as NSString).length
         inputTextView.setSelectedRange(NSRange(location: end, length: 0))
-        installOutsideMonitors()
     }
 
     /// Pre-fills the captured text and translates immediately (overwrites).
@@ -187,7 +184,6 @@ final class TranslationWindowController: NSWindowController {
         inputTextView.string = text
         prefillCount = text.count
         window?.orderFrontRegardless()
-        installOutsideMonitors()
         // Programmatic writes bypass the text-view delegate.
         updateInputPhonetic(debounced: false)
         refreshSpeakButtons()
@@ -330,11 +326,10 @@ final class TranslationWindowController: NSWindowController {
         window?.makeFirstResponder(inputTextView)
     }
 
-    /// Single dismissal path (Esc / ⌘W / ⌘Q + outside-click).
+    /// Single dismissal path (Esc / ⌘W / ⌘Q or the titlebar close button).
     func dismissWindow() {
         statusFadeWorkItem?.cancel()
         statusFadeWorkItem = nil
-        removeOutsideMonitors()
         saveFrame()
         SpeechService.shared.stop()
         window?.orderOut(nil)
@@ -687,32 +682,6 @@ final class TranslationWindowController: NSWindowController {
         } else {
             spinner.stopAnimation(nil)
             spinner.isHidden = true
-        }
-    }
-
-    /// Click-outside dismissal (mouseDown outside the window frame only, so
-    /// text editing inside is never fought).
-    private func installOutsideMonitors() {
-        guard outsideMonitors.isEmpty else { return }
-        let global = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            MainActor.assumeIsolated { self?.handleOutsideClick(event) }
-        }
-        let local = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            MainActor.assumeIsolated { self?.handleOutsideClick(event) }
-            return event
-        }
-        outsideMonitors = [global, local].compactMap { $0 }
-    }
-
-    private func removeOutsideMonitors() {
-        outsideMonitors.forEach { NSEvent.removeMonitor($0) }
-        outsideMonitors = []
-    }
-
-    private func handleOutsideClick(_ event: NSEvent) {
-        guard let window else { return }
-        if !window.frame.contains(NSEvent.mouseLocation) {
-            dismissWindow()
         }
     }
 }

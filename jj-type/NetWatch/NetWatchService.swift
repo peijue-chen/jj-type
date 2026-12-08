@@ -1138,6 +1138,48 @@ final class NetWatchService {
         guard !isRestartingVPN else { return }
         isRestartingVPN = true
         defer { isRestartingVPN = false }
+
+        // Some networks block the VPN server itself (hotel / office / filtered
+        // Wi-Fi): restarting OpenVPN there can NEVER connect. When a backup
+        // Wi-Fi is configured and the machine is on a DIFFERENT Wi-Fi, join the
+        // backup network FIRST, then restart the VPN (user rule: 先判断当前是不是
+        // 备用网络，不是就先连备用网络，再打开 OpenVPN).
+        let backup = await ensureOnBackupNetwork(config: config)
+        guard self.config.enabled else {
+            NetWatchLog.note("vpn restart aborted: watchdog disabled")
+            return
+        }
+        if case .moved = backup {
+            // The backup network may already provide the road abroad (or the
+            // join repaired a half-broken link). The overseas link is the
+            // ground truth — no need to churn the VPN app in that case.
+            let overseas = await Task.detached {
+                NetWatchProbe.httpProbe(url: config.overseasProbeURL)
+            }.value
+            guard self.config.enabled else {
+                NetWatchLog.note("vpn restart aborted after switch: watchdog disabled")
+                return
+            }
+            if overseas.reachable {
+                let downSeconds = vpnDownStart.map { Int(Date().timeIntervalSince($0)) } ?? 0
+                vpnDownStart = nil
+                vpnRestartBackoffUntil = nil
+                vpnRestartFailures = 0
+                phase = .healthy
+                lastError = nil
+                NetWatchLog.note("backup network already reaches overseas, vpn restart skipped")
+                publishStatus()
+                if config.notifyOnSuccess {
+                    await notify(config: config, message: NetWatchMessage(
+                        kind: .vpnRestored,
+                        reason: "国外链接连续 \(max(downSeconds, config.vpnGraceSeconds)) 秒打不开（国内正常）",
+                        result: "已切换到备用 Wi-Fi「\(config.backupSSID)」，国外链接已可访问，未重启 VPN",
+                        detail: overseas.summary))
+                }
+                return
+            }
+        }
+
         phase = .recovering
         publishStatus()
         NetWatchLog.note("vpn restart start (hardFirst=\(hardFirst))")
@@ -1187,15 +1229,26 @@ final class NetWatchService {
         NetWatchLog.note("vpn restart \(ok ? "succeeded" : "failed")")
         publishStatus()
         if ok ? config.notifyOnSuccess : config.notifyOnFailure {
+            // Name the network move when one happened: "VPN 自己好了" and
+            // "先换到备用网络才好了" are different diagnoses for the user.
+            let prefix: String
+            switch backup {
+            case .moved:
+                prefix = "已先切换到备用 Wi-Fi「\(config.backupSSID)」，"
+            case .failed:
+                prefix = "未能切换到备用 Wi-Fi「\(config.backupSSID)」，"
+            case .alreadyOn, .skipped:
+                prefix = ""
+            }
             let result: String
             if ok {
-                result = hardFirst
+                result = prefix + (hardFirst
                     ? "已强制结束 OpenVPN Connect 进程并重新启动，隧道已恢复"
-                    : "已重启 OpenVPN Connect 并重新建立隧道"
+                    : "已重启 OpenVPN Connect 并重新建立隧道")
             } else if outcome.domestic {
-                result = "多次强制重启后 VPN 仍未连上，但国内网络正常，请手动检查 VPN 账号或服务器"
+                result = prefix + "多次强制重启后 VPN 仍未连上，但国内网络正常，请手动检查 VPN 账号或服务器"
             } else {
-                result = "多次重启后 VPN 仍未连上，且国内网络也不可用"
+                result = prefix + "多次重启后 VPN 仍未连上，且国内网络也不可用"
             }
             await notify(config: config, message: NetWatchMessage(
                 kind: ok ? .vpnRestored : .vpnFailed,
@@ -1208,6 +1261,75 @@ final class NetWatchService {
     private func notify(config: NetWatchConfig, message: NetWatchMessage) async {
         guard config.webhookEnabled, !config.webhookURL.isEmpty else { return }
         await NetWatchWebhook.deliver(urlString: config.webhookURL, message: message)
+    }
+
+    /// How the backup-network pre-check ended (see `ensureOnBackupNetwork`).
+    private enum BackupNetworkOutcome {
+        /// No backup configured, or the machine is not on Wi-Fi at all.
+        case skipped
+        /// Already associated with the backup Wi-Fi.
+        case alreadyOn
+        /// Joined the backup Wi-Fi on this attempt.
+        case moved
+        /// A different Wi-Fi was associated but the join failed; the VPN
+        /// restart still runs on the current network (old behaviour).
+        case failed
+    }
+
+    /// Pre-flight for the VPN restart: is the machine on the backup network?
+    ///
+    /// 「VPN 断开但国内正常」used to just restart OpenVPN. But some networks
+    /// block the VPN server itself (hotel / office / filtered Wi-Fi), so a
+    /// restart there can never connect — the rule is「先判断当前是不是备用
+    /// 网络，不是就先连备用网络，再打开 OpenVPN」.
+    ///
+    /// Only a DIFFERENT, currently-associated Wi-Fi triggers a join. A wired
+    /// connection or no association at all leaves the network alone: joining a
+    /// Wi-Fi would not take over the default route, and churning the radio for
+    /// nothing is worse than a plain VPN restart.
+    private func ensureOnBackupNetwork(config: NetWatchConfig) async -> BackupNetworkOutcome {
+        guard !config.backupSSID.isEmpty else { return .skipped }
+        guard !isSwitching else { return .skipped }
+
+        let interface = config.wifiInterface.isEmpty
+            ? NetWatchProbe.detectWiFiInterface()
+            : config.wifiInterface
+        let current = await Task.detached {
+            NetWatchProbe.currentWiFiSSID(interface: interface)
+        }.value
+
+        guard let current else {
+            NetWatchLog.note("vpn pre-check: no Wi-Fi associated, network untouched")
+            return .skipped
+        }
+        if current == config.backupSSID {
+            NetWatchLog.note("vpn pre-check: already on backup ssid=\(current)")
+            return .alreadyOn
+        }
+
+        isSwitching = true
+        defer { isSwitching = false }
+        phase = .switching
+        publishStatus()
+        NetWatchLog.note("vpn pre-check: on \(current), joining backup ssid=\(config.backupSSID)")
+
+        let password = KeychainStore.loadWiFiPassword(ssid: config.backupSSID) ?? ""
+        let joined = await Task.detached {
+            NetWatchProbe.joinWiFi(interface: interface,
+                                   ssid: config.backupSSID,
+                                   password: password,
+                                   keepPoweredOn: true)
+        }.value
+
+        guard joined else {
+            lastError = "无法连接备用 Wi-Fi \(config.backupSSID)"
+            NetWatchLog.note("vpn pre-check: join backup failed (still on \(current))")
+            return .failed
+        }
+        lastSwitch = Date()
+        lastError = nil
+        NetWatchLog.note("vpn pre-check: switched \(current) → \(config.backupSSID)")
+        return .moved
     }
 
     /// Immediate "network is back" notice for an incident that never reached

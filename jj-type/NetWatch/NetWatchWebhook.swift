@@ -43,11 +43,16 @@ nonisolated struct NetWatchMessage {
     }
 
     /// Plain-text body, deliberately formatted as a log entry.
+    ///
+    /// The network line is the label cached by the last probe (SSID for Wi-Fi,
+    /// service name for wired), so it costs nothing here — and for a queued
+    /// message it records the network as it was when the incident happened.
     var text: String {
         var lines: [String] = []
         lines.append("[JJType 网络守护] \(kind.rawValue)")
         lines.append("时间：\(NetWatchMessage.timestamp.string(from: at))")
         lines.append("主机：\(NetWatchMessage.hostName)")
+        lines.append("网络：\(NetWatchNetworkLabel.cached)")
         lines.append("原因：\(reason)")
         lines.append("结果：\(result)")
         if let detail, !detail.isEmpty {

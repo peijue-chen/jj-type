@@ -216,7 +216,7 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
             "① 先看物理链路（有网卡、网关能 ping 通；网关禁 ping 时用绑定该网卡的国内请求确认）。链路不通时不发任何请求，"
             + "直接走「备用网络 → OpenVPN」。\n"
             + "② 再打开**国外链接**：能打开就说明出国的路是通的，判定健康。\n"
-            + "③ 国外打不开时，才进一步测**国内链接**：国内通 → 只重启 OpenVPN，不动网络；国内也不通 → 判定断网，切备用网络。\n"
+            + "③ 国外打不开时，才进一步测**国内链接**：国内通 → 若是别的 Wi-Fi 而备用网络已配置，先切到备用网络，再重启 OpenVPN；国内也不通 → 判定断网，切备用网络。\n"
             + "「通」的标准是返回 **2xx / 3xx**（200、204、301、302 都算）；403 被封锁、5xx 网关故障、连接失败或超时都算不通。\n"
             + "另外会抽查一次 Apple 的连通性页面：如果它能连上却把内容换成了登录页，判定为「需要网页登录」（酒店 / 机场 Wi-Fi），"
             + "此时不会重启 VPN、也不会切备用网络 —— 这类网络只能手动登录。"))
@@ -272,6 +272,10 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
 
         card.content.addArrangedSubview(fieldExplanation("断开阈值",
             "VPN 连续断开多久才去重启它。默认 120 秒。设短了会在 VPN 自己重连的过程中被强行打断；设长了则恢复更慢。"))
+        card.content.addArrangedSubview(fieldExplanation("备用网络前置",
+            "重启 OpenVPN 前先确认当前是否连在**备用 Wi-Fi** 上：连的是别的 Wi-Fi（而备用 Wi-Fi 已配置）时，先切到备用网络再重启 OpenVPN —— "
+            + "有些网络连 VPN 服务器本身都连不上，在原网络上重启多少次都不会成功。"
+            + "有线网络或未连 Wi-Fi 时不动网络；切到备用网络后如果国外链接已可直接访问，就不再重启 VPN。"))
         card.content.addArrangedSubview(fieldExplanation("连接方式",
             "OpenVPN Connect 没有命令行「连接」指令，所以这里是先退出 App，再用完整路径重新启动，靠它开机/启动即自动连接的特性建立隧道，最多等待 60 秒。"))
         return card
@@ -350,7 +354,9 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         webhookResultLabel.widthAnchor.constraint(equalToConstant: Self.cardContentWidth - 2).isActive = true
         card.content.addArrangedSubview(webhookResultLabel)
 
-        card.content.addArrangedSubview(hint("通知格式：标题 / 时间 / 主机 / 原因 / 结果 / 详情，末尾带分隔线，方便在群里按条阅读。断网期间通知会进入本地队列，网络恢复后自动补发。"))
+        card.content.addArrangedSubview(hint("通知格式：标题 / 时间 / 主机 / 网络 / 原因 / 结果 / 详情，末尾带分隔线，方便在群里按条阅读。"
+            + "「网络」是发送时实际使用的网络名：Wi-Fi 显示 SSID，有线显示系统网络服务名（如「USB 10/100/1000 LAN」）。"
+            + "断网期间通知会进入本地队列，网络恢复后自动补发。"))
         card.content.addArrangedSubview(fieldExplanation("恢复通知",
             "任何一次中断结束（断链自行恢复、切到备用网络、或 VPN 自己重新连上）都会在探测到恢复的**那一次检查**里立刻发一条「网络已恢复」，"
             + "不等 VPN 重启 / App 启动完成 —— 那一步较慢，之前正是它把恢复通知拖到了网络已经可用之后。"
