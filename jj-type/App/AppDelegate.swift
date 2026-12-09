@@ -383,6 +383,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                      action: #selector(openLauncherMenu), keyEquivalent: "").target = self
         menu.addItem(withTitle: "截图  \(settingsStore.captureHotkey.displayText)",
                      action: #selector(startCapture), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "滚动截图",
+                     action: #selector(startScrollingCapture), keyEquivalent: "").target = self
         menu.addItem(withTitle: "取色  \(settingsStore.colorPickerHotkey.displayText)",
                      action: #selector(openColorPicker), keyEquivalent: "").target = self
         menu.addItem(withTitle: "剪贴板历史  \(settingsStore.clipboardHotkey.displayText)",
@@ -1561,17 +1563,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Screenshot
 
     /// ⌘⇧2 flow: permission gate → freeze screens → selection overlay.
-    private func runCaptureFlow() {
+    /// `scrollingArmed` makes the committed selection start scrolling capture
+    /// straight away (menu 「滚动截图」).
+    private func runCaptureFlow(scrollingArmed: Bool = false) {
         guard ScreenCapturePermission.isGranted else {
             ScreenCapturePermission.request()
             ScreenCaptureGuideWindowController.shared.showIfNeeded(force: true)
             return
         }
-        Task { await captureOverlay.begin() }
+        Task { await captureOverlay.begin(scrollingArmed: scrollingArmed) }
     }
 
     @objc private func startCapture() {
         runCaptureFlow()
+    }
+
+    @objc private func startScrollingCapture() {
+        runCaptureFlow(scrollingArmed: true)
     }
 
     /// The overlay already closed; only the disk write is left. `alsoCopied` is

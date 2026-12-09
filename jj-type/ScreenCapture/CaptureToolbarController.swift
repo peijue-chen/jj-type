@@ -23,6 +23,9 @@ final class CaptureToolbarController {
         case recognize
         case pin
         case qr
+        /// Scrolling capture: hide the overlay, stitch the region while the user
+        /// scrolls the app underneath.
+        case scrolling
         /// Screenshot → vision model: explain what is on screen.
         case aiExplain
         /// Screenshot → vision model: turn a table into Markdown.
@@ -230,6 +233,9 @@ final class CaptureToolbarController {
         toolRow.addArrangedSubview(makeIconButton(symbol: "tablecells",
                                                   tooltip: "提取表格 — 把截图里的表格转成 Markdown",
                                                   action: #selector(aiTableClicked)))
+        toolRow.addArrangedSubview(makeIconButton(symbol: "scroll",
+                                                  tooltip: "滚动截图 — 滚动页面自动拼接长图",
+                                                  action: #selector(scrollingClicked)))
         toolRow.addArrangedSubview(makeIconButton(symbol: "pin",
                                                   tooltip: "钉住 — 贴到屏幕上常驻",
                                                   action: #selector(pinClicked)))
@@ -582,6 +588,10 @@ final class CaptureToolbarController {
 
     @objc private func aiTableClicked() {
         onAction?(.aiTable)
+    }
+
+    @objc private func scrollingClicked() {
+        onAction?(.scrolling)
     }
 
     @objc private func closeClicked() {

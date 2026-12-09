@@ -10,4 +10,5 @@ xcuserdata/
 .DS_Store
 mode.json
 build-debug
+.build-debug
 .codebuddy

@@ -20,7 +20,12 @@ nonisolated enum CleanerLog {
         return directory.appendingPathComponent("cleaner.log")
     }()
 
-    private static let formatter = ISO8601DateFormatter()
+    // Beijing time, not the ISO8601 default UTC ("Z").
+    private static let formatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        return formatter
+    }()
 
     static func note(_ message: String) {
         NSLog("[JJType][Cleaner] %@", message)

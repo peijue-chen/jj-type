@@ -91,7 +91,12 @@ enum FinderTerminal {
         return directory.appendingPathComponent("finder-terminal.log")
     }()
 
-    private static let logFormatter = ISO8601DateFormatter()
+    // Beijing time, not the ISO8601 default UTC ("Z").
+    private static let logFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        return formatter
+    }()
 
     /// Append one diagnostic line; rotates (truncates) above 256 KB so the
     /// file can never grow without bound.

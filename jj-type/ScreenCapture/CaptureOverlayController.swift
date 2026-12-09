@@ -32,6 +32,11 @@ final class CaptureOverlayController {
     private var overlayWindows: [CaptureOverlayWindow] = []
     private var toolbar: CaptureToolbarController?
     private var previousApp: NSRunningApplication?
+    /// Menu 「滚动截图」: the next committed selection starts scrolling capture
+    /// immediately instead of showing the annotation toolbar.
+    private var scrollingArmed = false
+    /// Active scrolling session; outlives the overlay teardown on purpose.
+    private var scrollingCapture: ScrollingCaptureController?
 
     // MARK: - Annotation state (authoritative, shared by every overlay)
 
@@ -48,9 +53,15 @@ final class CaptureOverlayController {
 
     // MARK: - Session lifecycle
 
-    func begin() async {
+    func begin(scrollingArmed: Bool = false) async {
         guard !isActive else { return }
+        // A fresh capture supersedes a scrolling session still in progress.
+        if let scrollingCapture {
+            scrollingCapture.abort()
+            self.scrollingCapture = nil
+        }
         isActive = true
+        self.scrollingArmed = scrollingArmed
         previousApp = NSWorkspace.shared.frontmostApplication
 
         let targets = NSScreen.screens.compactMap(Self.target(for:))
@@ -85,6 +96,9 @@ final class CaptureOverlayController {
         let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? 0
         windows = WindowHitTester.snapshot(primaryMaxY: primaryMaxY)
         presentOverlays()
+        if scrollingArmed {
+            CaptureToast.shared.show("滚动截图：框选要滚动的内容区域", symbol: "scroll", duration: 2.2)
+        }
     }
 
     func cancel() {
@@ -134,6 +148,11 @@ final class CaptureOverlayController {
     /// A drag finished: float the toolbar next to the selection.
     func selectionCommitted() {
         guard let selection, selection.width >= 3, selection.height >= 3 else { return }
+        if scrollingArmed {
+            scrollingArmed = false
+            confirm(.scrolling)
+            return
+        }
         showToolbar(anchor: selection)
     }
 
@@ -141,6 +160,12 @@ final class CaptureOverlayController {
         guard let currentSelection = selection else { return }
         if action == .close {
             cancel()
+            return
+        }
+        // Scrolling capture does not use the frozen frame: it re-samples the
+        // live region after the overlay is gone.
+        if action == .scrolling {
+            startScrollingCapture(selection: currentSelection)
             return
         }
 
@@ -208,7 +233,73 @@ final class CaptureOverlayController {
             }
         case .close:
             break
+        case .scrolling:
+            // Handled above, before the selection is cropped.
+            break
         }
+    }
+
+    // MARK: - Scrolling capture
+
+    /// Clips the selection to one display, tears the overlay down (the user
+    /// must be able to scroll the app underneath) and hands the region to
+    /// ScrollingCaptureController. Output follows the double-click path: copy
+    /// to the pasteboard and save to disk, reported by one toast.
+    private func startScrollingCapture(selection: CGRect) {
+        let standardized = selection.standardized
+        guard let display = Self.bestDisplay(for: standardized, in: displays) else {
+            CaptureToast.shared.show("选区不在任何显示器上", symbol: "exclamationmark.circle", duration: 2)
+            return
+        }
+        let clamped = standardized.integral.intersection(display.screenFrame)
+        guard clamped.width >= 32, clamped.height >= 32 else {
+            CaptureToast.shared.show("选区太小，无法滚动截图（至少 32×32）",
+                                     symbol: "exclamationmark.circle", duration: 2.2)
+            return
+        }
+        if clamped != standardized {
+            CaptureToast.shared.show("滚动截图仅支持单屏区域，已裁剪到所在显示器",
+                                     symbol: "info.circle", duration: 2.4)
+        }
+
+        let displayID = display.displayID
+        let displayFrame = display.screenFrame
+        // teardown() reactivates the app that was frontmost before the overlay,
+        // so the user's scrolling reaches the content immediately.
+        teardown()
+
+        let controller = ScrollingCaptureController()
+        controller.onFinish = { [weak self] image, pointSize in
+            guard let self else { return }
+            self.scrollingCapture = nil
+            CaptureExporter.copyToPasteboard(image, pointSize: pointSize)
+            self.onFinish?(image, true)
+        }
+        controller.onCancel = { [weak self] in
+            self?.scrollingCapture = nil
+        }
+        controller.onError = { [weak self] message in
+            guard let self else { return }
+            self.scrollingCapture = nil
+            self.presentAlert(title: "滚动截图失败", message: message)
+        }
+        scrollingCapture = controller
+        controller.start(displayID: displayID, displayFrame: displayFrame, selection: clamped)
+    }
+
+    /// The display whose overlap with the selection is largest.
+    private static func bestDisplay(for selection: CGRect,
+                                    in displays: [CapturedDisplay]) -> CapturedDisplay? {
+        var best: (display: CapturedDisplay, area: CGFloat)?
+        for display in displays {
+            let overlap = display.screenFrame.intersection(selection)
+            guard !overlap.isNull else { continue }
+            let area = overlap.width * overlap.height
+            if area > (best?.area ?? 0) {
+                best = (display, area)
+            }
+        }
+        return best?.display
     }
 
     // MARK: - Annotations
@@ -446,6 +537,7 @@ final class CaptureOverlayController {
         windows.removeAll()
         selection = nil
         isActive = false
+        scrollingArmed = false
         resetAnnotations()
 
         // Hand focus back so the user keeps typing where they were.

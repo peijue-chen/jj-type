@@ -20,7 +20,13 @@ enum DiagnosticLog {
         return directory.appendingPathComponent("ai.log")
     }()
 
-    private static let formatter = ISO8601DateFormatter()
+    // Logs are read by the user, so stamp them in Beijing time — the default
+    // ISO8601 formatter emits UTC ("Z") and looked 8 hours off.
+    private static let formatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        return formatter
+    }()
 
     /// NSLog is kept for Xcode runs; the file line is the durable trace.
     static func note(_ message: String) {
