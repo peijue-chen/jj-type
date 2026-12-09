@@ -53,6 +53,10 @@ final class SettingsWindowController: NSWindowController {
                  symbol: "camera.viewfinder",
                  colors: [NSColor(red: 0.88, green: 0.20, blue: 0.52, alpha: 1),
                           NSColor(red: 0.95, green: 0.42, blue: 0.70, alpha: 1)]),
+        PageSpec(title: "录屏", subtitle: "区域录制、画质与 GIF 导出",
+                 symbol: "record.circle",
+                 colors: [NSColor(red: 0.90, green: 0.22, blue: 0.24, alpha: 1),
+                          NSColor(red: 0.98, green: 0.45, blue: 0.40, alpha: 1)]),
         PageSpec(title: "划词动作", subtitle: "选中文字后的动作条与 AI 快捷动作",
                  symbol: "textformat",
                  colors: [NSColor(red: 0.05, green: 0.62, blue: 0.58, alpha: 1),
@@ -136,6 +140,7 @@ final class SettingsWindowController: NSWindowController {
     private var translateRecorder: HotkeyRecorderView?
     private var correctRecorder: HotkeyRecorderView?
     private var captureRecorder: HotkeyRecorderView?
+    private var recordingRecorder: HotkeyRecorderView?
     private var launcherRecorder: HotkeyRecorderView?
     private var clipboardRecorder: HotkeyRecorderView?
     private var colorPickerRecorder: HotkeyRecorderView?
@@ -169,6 +174,11 @@ final class SettingsWindowController: NSWindowController {
 
     private let captureDirectoryLabel = NSTextField(labelWithString: "")
     private let captureFormatPopup = NSPopUpButton()
+
+    // MARK: - Recording page
+
+    private weak var recordingPage: NSStackView?
+    private let recordingDirectoryLabel = NSTextField(labelWithString: "")
 
     // MARK: - Tools page (划词动作)
 
@@ -237,6 +247,7 @@ final class SettingsWindowController: NSWindowController {
         sharePage = share
         pages = [makeGeneralPage(), makeProvidersPage(), makeHotkeyPage(),
                  makeLaunchPage(), makeTerminalPage(), makeCapturePage(),
+                 makeRecordingPage(),
                  makeToolsPage(), makeInputSourcePage(), netWatch.view, makeVaultPage(),
                  share.view]
         reloadTable()
@@ -693,6 +704,7 @@ final class SettingsWindowController: NSWindowController {
             ("纠正 + 翻译", store.correctHotkey, .correctAndTranslate),
             ("划词动作条", store.selectionBarHotkey, .selectionBar),
             ("截图", store.captureHotkey, .capture),
+            ("录屏", store.recordingHotkey, .recording),
             ("启动器", store.launcherHotkey, .launcher),
             ("剪贴板历史", store.clipboardHotkey, .clipboardHistory),
             ("取色", store.colorPickerHotkey, .colorPicker),
@@ -717,6 +729,7 @@ final class SettingsWindowController: NSWindowController {
             case .translate: translateRecorder = recorder
             case .correctAndTranslate: correctRecorder = recorder
             case .capture: captureRecorder = recorder
+            case .recording: recordingRecorder = recorder
             case .launcher: launcherRecorder = recorder
             case .clipboardHistory: clipboardRecorder = recorder
             case .colorPicker: colorPickerRecorder = recorder
@@ -908,6 +921,217 @@ final class SettingsWindowController: NSWindowController {
             makeHint("截图需要「屏幕录制」权限；首次授权后需重启 JJType 才会生效。"))
 
         return makePage([card])
+    }
+
+    // MARK: - Page 6: screen recording (quality / GIF export)
+
+    private static let recordingFrameRates = [24, 30, 60]
+    private static let gifFrameRates = [10, 15, 20]
+    private static let gifWidths = [480, 640, 960, 1280, 0]
+    private static let gifTargetSizes = [0, 2, 5, 10]
+
+    private func makeRecordingPage() -> NSStackView {
+        recordingDirectoryLabel.font = Theme.body()
+        recordingDirectoryLabel.textColor = .secondaryLabelColor
+        recordingDirectoryLabel.lineBreakMode = .byTruncatingMiddle
+        recordingDirectoryLabel.stringValue = store.recordingSaveDirectory.path
+        pinFieldWidth(recordingDirectoryLabel, width: 220)
+
+        let chooseDirectoryButton = Theme.button("选择…", symbol: "folder")
+        chooseDirectoryButton.target = self
+        chooseDirectoryButton.action = #selector(chooseRecordingDirectory)
+        let resetDirectoryButton = Theme.button("恢复默认")
+        resetDirectoryButton.target = self
+        resetDirectoryButton.action = #selector(resetRecordingDirectory)
+        let directoryRow = NSStackView(views: [recordingDirectoryLabel,
+                                               chooseDirectoryButton,
+                                               resetDirectoryButton])
+        directoryRow.orientation = .horizontal
+        directoryRow.spacing = 8
+        directoryRow.alignment = .centerY
+
+        let qualityPopup = NSPopUpButton()
+        qualityPopup.addItems(withTitles: RecordingQuality.allCases.map {
+            $0 == .medium ? "中（推荐）" : $0.displayName
+        })
+        if let index = RecordingQuality.allCases.firstIndex(of: store.recordingQuality) {
+            qualityPopup.selectItem(at: index)
+        }
+        qualityPopup.target = self
+        qualityPopup.action = #selector(recordingQualityChanged(_:))
+        pinFieldWidth(qualityPopup, width: 200)
+
+        let codecPopup = NSPopUpButton()
+        codecPopup.addItems(withTitles: RecordingCodec.allCases.map { $0.displayName })
+        if let index = RecordingCodec.allCases.firstIndex(of: store.recordingCodec) {
+            codecPopup.selectItem(at: index)
+        }
+        codecPopup.target = self
+        codecPopup.action = #selector(recordingCodecChanged(_:))
+        pinFieldWidth(codecPopup, width: 240)
+
+        let frameRatePopup = NSPopUpButton()
+        frameRatePopup.addItems(withTitles: Self.recordingFrameRates.map {
+            $0 == 30 ? "\($0) 帧/秒（推荐）" : "\($0) 帧/秒"
+        })
+        if let index = Self.recordingFrameRates.firstIndex(of: store.recordingFrameRate) {
+            frameRatePopup.selectItem(at: index)
+        }
+        frameRatePopup.target = self
+        frameRatePopup.action = #selector(recordingFrameRateChanged(_:))
+        pinFieldWidth(frameRatePopup, width: 200)
+
+        let cursorToggle = NSButton(checkboxWithTitle: "显示鼠标指针",
+                                    target: self, action: #selector(recordingCursorToggled(_:)))
+        cursorToggle.state = store.recordingShowsCursor ? .on : .off
+        let revealToggle = NSButton(checkboxWithTitle: "完成后在 Finder 中显示",
+                                    target: self, action: #selector(recordingRevealToggled(_:)))
+        revealToggle.state = store.recordingRevealInFinder ? .on : .off
+        let ownWindowsToggle = NSButton(checkboxWithTitle: "包含 JJType 自己的窗口",
+                                        target: self, action: #selector(recordingOwnWindowsToggled(_:)))
+        ownWindowsToggle.state = store.recordingIncludeOwnWindows ? .on : .off
+
+        let formGrid = makeFormGrid([
+            ("保存目录", directoryRow),
+            ("编码", codecPopup),
+            ("画质", qualityPopup),
+            ("帧率", frameRatePopup),
+            ("鼠标指针", cursorToggle),
+            ("录制内容", ownWindowsToggle),
+            ("完成后", revealToggle),
+        ])
+
+        let outputCard = Theme.card()
+        outputCard.content.addArrangedSubview(makeSectionHeader("输出设置"))
+        outputCard.content.addArrangedSubview(formGrid)
+        outputCard.content.addArrangedSubview(makeHint(
+            "推荐编码「高效（HEVC）」+ 画质「中」+ 30 帧：文字清晰、体积最小；HEVC 在旧版播放器上可能打不开，"
+            + "需要发给任何人时选「兼容（H.264）」。默认保存到截图目录，也可以单独指定；点「恢复默认」跟随截图目录。"
+            + "录制需要「屏幕录制」权限；本版本不录制声音。默认会从画面中排除整个 JJType，勾选「包含 JJType 自己的窗口」后，除了录屏边框和悬浮条，置顶图片、翻译面板等窗口都会录入，适合演示。」"))
+
+        let gifFPSPopup = NSPopUpButton()
+        gifFPSPopup.addItems(withTitles: Self.gifFrameRates.map {
+            $0 == 15 ? "\($0) 帧/秒（推荐）" : "\($0) 帧/秒"
+        })
+        if let index = Self.gifFrameRates.firstIndex(of: store.gifFrameRate) {
+            gifFPSPopup.selectItem(at: index)
+        }
+        gifFPSPopup.target = self
+        gifFPSPopup.action = #selector(gifFrameRateChanged(_:))
+        pinFieldWidth(gifFPSPopup, width: 200)
+
+        let gifWidthPopup = NSPopUpButton()
+        gifWidthPopup.addItems(withTitles: Self.gifWidths.map {
+            switch $0 {
+            case 0: return "原始宽度"
+            case 960: return "960 px（推荐）"
+            default: return "\($0) px"
+            }
+        })
+        if let index = Self.gifWidths.firstIndex(of: store.gifMaxWidth) {
+            gifWidthPopup.selectItem(at: index)
+        }
+        gifWidthPopup.target = self
+        gifWidthPopup.action = #selector(gifMaxWidthChanged(_:))
+        pinFieldWidth(gifWidthPopup, width: 200)
+
+        let gifTargetPopup = NSPopUpButton()
+        gifTargetPopup.addItems(withTitles: Self.gifTargetSizes.map {
+            $0 == 0 ? "自动（尽量小）" : "\($0) MB"
+        })
+        if let index = Self.gifTargetSizes.firstIndex(of: store.gifTargetMB) {
+            gifTargetPopup.selectItem(at: index)
+        }
+        gifTargetPopup.target = self
+        gifTargetPopup.action = #selector(gifTargetChanged(_:))
+        pinFieldWidth(gifTargetPopup, width: 200)
+
+        let gifGrid = makeFormGrid([
+            ("帧率", gifFPSPopup),
+            ("最大宽度", gifWidthPopup),
+            ("目标体积", gifTargetPopup),
+        ])
+
+        let gifCard = Theme.card()
+        gifCard.content.addArrangedSubview(makeSectionHeader("GIF 输出设置"))
+        gifCard.content.addArrangedSubview(gifGrid)
+        gifCard.content.addArrangedSubview(makeHint(
+            "推荐 15 帧/秒 + 960 px + 自动：宽度过小是 GIF 发糊的主要原因，960 px 能保住界面文字；「自动」按这个设置导出，"
+            + "体积超过源 MP4（最低 300 KB、最高 2 MB）才逐档降到 12 帧/800 px、10 帧/640 px… 最低 8 帧/360 px；所以 GIF 通常不会大过它的 MP4。"
+            + "导出使用共享色板 + 帧间差分，只写变化的区域，画面静止时几乎不增加体积。"))
+
+        let page = makePage([outputCard, gifCard])
+        recordingPage = page
+        return page
+    }
+
+    private func refreshRecordingSection() {
+        recordingDirectoryLabel.stringValue = store.recordingSaveDirectory.path
+    }
+
+    @objc private func chooseRecordingDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = store.recordingSaveDirectory
+        panel.prompt = "选择"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        store.recordingDirectory = url
+        refreshRecordingSection()
+    }
+
+    @objc private func resetRecordingDirectory() {
+        store.recordingDirectory = nil
+        refreshRecordingSection()
+    }
+
+    @objc private func recordingQualityChanged(_ sender: NSPopUpButton) {
+        let index = sender.indexOfSelectedItem
+        guard RecordingQuality.allCases.indices.contains(index) else { return }
+        store.recordingQuality = RecordingQuality.allCases[index]
+    }
+
+    @objc private func recordingCodecChanged(_ sender: NSPopUpButton) {
+        let index = sender.indexOfSelectedItem
+        guard RecordingCodec.allCases.indices.contains(index) else { return }
+        store.recordingCodec = RecordingCodec.allCases[index]
+    }
+
+    @objc private func recordingFrameRateChanged(_ sender: NSPopUpButton) {
+        let index = sender.indexOfSelectedItem
+        guard Self.recordingFrameRates.indices.contains(index) else { return }
+        store.recordingFrameRate = Self.recordingFrameRates[index]
+    }
+
+    @objc private func recordingCursorToggled(_ sender: NSButton) {
+        store.recordingShowsCursor = sender.state == .on
+    }
+
+    @objc private func recordingRevealToggled(_ sender: NSButton) {
+        store.recordingRevealInFinder = sender.state == .on
+    }
+
+    @objc private func recordingOwnWindowsToggled(_ sender: NSButton) {
+        store.recordingIncludeOwnWindows = sender.state == .on
+    }
+
+    @objc private func gifFrameRateChanged(_ sender: NSPopUpButton) {
+        let index = sender.indexOfSelectedItem
+        guard Self.gifFrameRates.indices.contains(index) else { return }
+        store.gifFrameRate = Self.gifFrameRates[index]
+    }
+
+    @objc private func gifMaxWidthChanged(_ sender: NSPopUpButton) {
+        let index = sender.indexOfSelectedItem
+        guard Self.gifWidths.indices.contains(index) else { return }
+        store.gifMaxWidth = Self.gifWidths[index]
+    }
+
+    @objc private func gifTargetChanged(_ sender: NSPopUpButton) {
+        let index = sender.indexOfSelectedItem
+        guard Self.gifTargetSizes.indices.contains(index) else { return }
+        store.gifTargetMB = Self.gifTargetSizes[index]
     }
 
     // MARK: - Page 10: 保险箱
@@ -1590,6 +1814,10 @@ final class SettingsWindowController: NSWindowController {
             netWatchPage.refresh()
             netWatchPage.pageDidShow()
         }
+        // The user may have changed the screenshot folder on the 截图 page.
+        if let recordingPage, pages[index] === recordingPage {
+            refreshRecordingSection()
+        }
         // Vaults: mount state may have changed while another page was shown.
         if let vaultPage, pages[index] === vaultPage {
             refreshVaultSection()
@@ -2036,6 +2264,7 @@ final class SettingsWindowController: NSWindowController {
         case .translate: return store.translateHotkey
         case .correctAndTranslate: return store.correctHotkey
         case .capture: return store.captureHotkey
+        case .recording: return store.recordingHotkey
         case .launcher: return store.launcherHotkey
         case .clipboardHistory: return store.clipboardHotkey
         case .colorPicker: return store.colorPickerHotkey
@@ -2056,6 +2285,7 @@ final class SettingsWindowController: NSWindowController {
         case .translate: store.translateHotkey = hotkey
         case .correctAndTranslate: store.correctHotkey = hotkey
         case .capture: store.captureHotkey = hotkey
+        case .recording: store.recordingHotkey = hotkey
         case .launcher:
             store.launcherHotkey = hotkey
             launchHintLabel?.stringValue = Self.launchHintText(launcherHotkey: hotkey)
@@ -2087,6 +2317,7 @@ final class SettingsWindowController: NSWindowController {
         case .translate: return translateRecorder
         case .correctAndTranslate: return correctRecorder
         case .capture: return captureRecorder
+        case .recording: return recordingRecorder
         case .launcher: return launcherRecorder
         case .clipboardHistory: return clipboardRecorder
         case .colorPicker: return colorPickerRecorder

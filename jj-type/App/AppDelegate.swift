@@ -207,6 +207,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkeyManager.onSelectionBar = { [weak self] in
             MainActor.assumeIsolated { self?.runSelectionBarFlow() }
         }
+        hotkeyManager.onRecording = { [weak self] in
+            MainActor.assumeIsolated { self?.toggleRecording() }
+        }
         hotkeyManager.onLaunchItem = { [weak self] slot in
             MainActor.assumeIsolated { self?.openLaunchItem(slot: slot) }
         }
@@ -219,6 +222,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         captureOverlay.onAIVision = { [weak self] image, task in
             MainActor.assumeIsolated { self?.runScreenshotVision(image, task: task) }
+        }
+        // Recording settings are read at record time; the overlay never owns
+        // the store.
+        let recordingStore = settingsStore
+        captureOverlay.recordingConfigurationProvider = {
+            recordingStore.recordingConfiguration
+        }
+        captureOverlay.onRecordingFinish = { [weak self] url, mode in
+            self?.handleRecordingFinished(url, mode: mode)
+        }
+        captureOverlay.onRecordingError = { message in
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "录屏失败"
+            alert.informativeText = message
+            alert.runModal()
+        }
+        captureOverlay.onRecordingWarning = { message in
+            CaptureToast.shared.show(message,
+                                     symbol: "exclamationmark.triangle", duration: 3)
+        }
+        // The status menu title flips between 录屏 / 停止录屏.
+        captureOverlay.onRecordingStateChanged = { [weak self] in
+            self?.rebuildStatusMenu()
         }
 
         // Pinned images save through their right-click menu, to the same place.
@@ -291,6 +318,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Carbon hotkeys are released with the process; nothing to clean up manually.
         // caffeinate children are NOT killed with their parent — stop them here.
         keepAwake.shutdown()
+        // A recording in progress must be finalized before the writer's process
+        // goes away, or the file is left truncated.
+        captureOverlay.shutdownRecordingForQuit()
         // Mounted vaults stay mounted after the process dies; eject them while
         // we still can (the system only unmounts at logout).
         vaultManager.shutdownOnQuit()
@@ -385,6 +415,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                      action: #selector(startCapture), keyEquivalent: "").target = self
         menu.addItem(withTitle: "滚动截图",
                      action: #selector(startScrollingCapture), keyEquivalent: "").target = self
+        menu.addItem(withTitle: captureOverlay.isRecordingActive
+                     ? "停止录屏"
+                     : "录屏  \(settingsStore.recordingHotkey.displayText)",
+                     action: #selector(toggleRecording), keyEquivalent: "").target = self
         menu.addItem(withTitle: "取色  \(settingsStore.colorPickerHotkey.displayText)",
                      action: #selector(openColorPicker), keyEquivalent: "").target = self
         menu.addItem(withTitle: "剪贴板历史  \(settingsStore.clipboardHotkey.displayText)",
@@ -1563,15 +1597,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Screenshot
 
     /// ⌘⇧2 flow: permission gate → freeze screens → selection overlay.
-    /// `scrollingArmed` makes the committed selection start scrolling capture
-    /// straight away (menu 「滚动截图」).
-    private func runCaptureFlow(scrollingArmed: Bool = false) {
+    /// `scrollingArmed` / `recordingArmed` make the committed selection start
+    /// that action straight away (menu 「滚动截图」 / 「录屏」).
+    private func runCaptureFlow(scrollingArmed: Bool = false, recordingArmed: Bool = false) {
         guard ScreenCapturePermission.isGranted else {
             ScreenCapturePermission.request()
             ScreenCaptureGuideWindowController.shared.showIfNeeded(force: true)
             return
         }
-        Task { await captureOverlay.begin(scrollingArmed: scrollingArmed) }
+        Task { await captureOverlay.begin(scrollingArmed: scrollingArmed,
+                                          recordingArmed: recordingArmed) }
     }
 
     @objc private func startCapture() {
@@ -1580,6 +1615,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func startScrollingCapture() {
         runCaptureFlow(scrollingArmed: true)
+    }
+
+    /// Menu / ⌥R: start a recording, or stop the one in progress.
+    @objc private func toggleRecording() {
+        if captureOverlay.isRecordingActive {
+            captureOverlay.stopRecording()
+        } else {
+            runCaptureFlow(recordingArmed: true)
+        }
     }
 
     /// The overlay already closed; only the disk write is left. `alsoCopied` is
@@ -1608,6 +1652,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ? "图片已在剪贴板，写入文件时出错：\(reason)"
                     : reason
                 alert.runModal()
+            }
+        }
+    }
+
+    // MARK: - Screen recording
+
+    /// The MP4 is already on disk; report it, export the GIF when the HUD asked
+    /// for one, and trash the intermediate MP4 for GIF-only exports.
+    private func handleRecordingFinished(_ url: URL, mode: RecordingExportMode) {
+        if mode == .mp4 {
+            let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            let sizeText = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+            CaptureToast.shared.show("录屏已保存 · \(url.lastPathComponent)（\(sizeText)）",
+                                     symbol: "record.circle")
+            if settingsStore.recordingRevealInFinder {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+            return
+        }
+
+        let gifURL = url.deletingPathExtension().appendingPathExtension("gif")
+        let options = settingsStore.gifOptions
+        let reveal = settingsStore.recordingRevealInFinder
+        Task { [url, gifURL, mode, options, reveal] in
+            do {
+                let result = try await GifExporter.export(videoURL: url,
+                                                          outputURL: gifURL,
+                                                          options: options)
+                if mode == .gif {
+                    // GIF was the only requested output.
+                    try? FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                }
+                let gifSize = ByteCountFormatter.string(fromByteCount: Int64(result.byteCount),
+                                                        countStyle: .file)
+                let suffix = result.wasCompressed ? "（已自动压缩）" : ""
+                let message: String
+                switch mode {
+                case .gif:
+                    message = "GIF 已导出 · \(gifURL.lastPathComponent)（\(gifSize)\(suffix)）"
+                case .both:
+                    message = "MP4 与 GIF 已导出 · \(gifURL.lastPathComponent)（\(gifSize)\(suffix)）"
+                case .mp4:
+                    message = ""
+                }
+                CaptureToast.shared.show(message, symbol: "photo.on.rectangle")
+                if reveal {
+                    NSWorkspace.shared.activateFileViewerSelecting(mode == .both ? [url, gifURL] : [gifURL])
+                }
+            } catch {
+                let reason = (error as? LocalizedError)?.errorDescription
+                    ?? error.localizedDescription
+                CaptureToast.shared.show("GIF 导出失败：\(reason)（MP4 已保留）",
+                                         symbol: "exclamationmark.triangle", duration: 3.2)
+                if reveal {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                }
             }
         }
     }
@@ -1812,6 +1912,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             HotkeyManager.HotkeyID.devTool.rawValue: settingsStore.devToolHotkey,
             HotkeyManager.HotkeyID.cleaner.rawValue: settingsStore.cleanerHotkey,
             HotkeyManager.HotkeyID.selectionBar.rawValue: settingsStore.selectionBarHotkey,
+            HotkeyManager.HotkeyID.recording.rawValue: settingsStore.recordingHotkey,
             HotkeyManager.HotkeyID.windowLeft.rawValue: settingsStore.windowLeftHotkey,
             HotkeyManager.HotkeyID.windowRight.rawValue: settingsStore.windowRightHotkey,
             HotkeyManager.HotkeyID.windowMaximize.rawValue: settingsStore.windowMaximizeHotkey,
@@ -1829,6 +1930,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             HotkeyManager.HotkeyID.devTool.rawValue: "开发工具",
             HotkeyManager.HotkeyID.cleaner.rawValue: "清理",
             HotkeyManager.HotkeyID.selectionBar.rawValue: "划词动作条",
+            HotkeyManager.HotkeyID.recording.rawValue: "录屏",
             HotkeyManager.HotkeyID.windowLeft.rawValue: "窗口左半屏",
             HotkeyManager.HotkeyID.windowRight.rawValue: "窗口右半屏",
             HotkeyManager.HotkeyID.windowMaximize.rawValue: "窗口最大化",

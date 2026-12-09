@@ -83,8 +83,12 @@ nonisolated enum ScreenCaptureService {
     /// - Parameter includingOwnWindowIDs: windows of our own app that must still
     ///   be photographed — the pinned screenshots, which float above the capture
     ///   overlay. Everything else of ours (status menu, panels) stays excluded.
+    /// - Parameter includingAllOwnWindows: recording with 「包含 JJType 窗口」
+    ///   photographs our windows too, so the frozen selection frame matches what
+    ///   the recording will contain instead of making them vanish under the dim.
     static func captureAllDisplays(_ targets: [DisplayTarget],
-                                   includingOwnWindowIDs: Set<CGWindowID> = []) async throws -> [CapturedDisplay] {
+                                   includingOwnWindowIDs: Set<CGWindowID> = [],
+                                   includingAllOwnWindows: Bool = false) async throws -> [CapturedDisplay] {
         guard !targets.isEmpty else { throw ScreenCaptureError.noDisplays }
 
         let content: SCShareableContent
@@ -107,8 +111,12 @@ nonisolated enum ScreenCaptureService {
                         throw ScreenCaptureError.displayMismatch(target.displayID)
                     }
                     // Never photograph ourselves (status menu, result panel),
-                    // except the pins the user explicitly keeps on screen.
-                    let ownApps = box.content.applications.filter { $0.processID == ownPID }
+                    // except the pins the user explicitly keeps on screen —
+                    // unless this recapture exists to match a recording that
+                    // includes our windows.
+                    let ownApps = includingAllOwnWindows
+                        ? []
+                        : box.content.applications.filter { $0.processID == ownPID }
                     let pinned = pinnedWindowIDs.isEmpty
                         ? []
                         : box.content.windows.filter { pinnedWindowIDs.contains($0.windowID) }

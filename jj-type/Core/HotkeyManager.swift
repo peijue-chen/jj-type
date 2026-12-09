@@ -34,6 +34,9 @@ struct Hotkey: Codable, Equatable {
     /// chips when the automatic bar is switched off (or in apps whose AX tree
     /// exposes no selected text).
     static let defaultSelectionBar = Hotkey(keyCode: UInt32(kVK_ANSI_S), modifierFlags: NSEvent.ModifierFlags.option.rawValue)
+    /// Screen recording ("record"): ⌥R — starts the capture flow; pressing it
+    /// again while recording stops and saves.
+    static let defaultRecording = Hotkey(keyCode: UInt32(kVK_ANSI_R), modifierFlags: NSEvent.ModifierFlags.option.rawValue)
 
     // Window tiling: ⌃⌥ + arrow, the Rectangle/Magnet convention. macOS ships
     // these combos free (Mission Control uses ⌃↑/↓ alone).
@@ -131,6 +134,7 @@ final class HotkeyManager {
         case windowCenter = 13
         case windowNextDisplay = 14
         case cleaner = 15
+        case recording = 16
     }
 
     /// Dynamic ids (launch items) start here so they can never collide with the
@@ -150,6 +154,7 @@ final class HotkeyManager {
     var onDevTool: (() -> Void)?
     var onCleaner: (() -> Void)?
     var onSelectionBar: (() -> Void)?
+    var onRecording: (() -> Void)?
     /// Window tiling fires with the action itself — one callback, five ids.
     var onWindowAction: ((WindowAction) -> Void)?
     /// Fires with the launch item's own hotkey slot (see `launchItemSlotRange`).
@@ -251,6 +256,8 @@ final class HotkeyManager {
                     onCleaner?()
                 case .selectionBar:
                     onSelectionBar?()
+                case .recording:
+                    onRecording?()
                 case .windowLeft:
                     onWindowAction?(.leftHalf)
                 case .windowRight:

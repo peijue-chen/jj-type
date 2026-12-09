@@ -35,8 +35,34 @@ final class CaptureOverlayController {
     /// Menu 「滚动截图」: the next committed selection starts scrolling capture
     /// immediately instead of showing the annotation toolbar.
     private var scrollingArmed = false
+    /// Menu / hotkey 录屏: same idea, but the committed selection starts a
+    /// recording.
+    private var recordingArmed = false
     /// Active scrolling session; outlives the overlay teardown on purpose.
     private var scrollingCapture: ScrollingCaptureController?
+    /// Active recording session; also outlives the overlay teardown.
+    private var recordingCapture: RecordingCaptureController?
+    /// Resolves the recording options + output directory at record time (the
+    /// overlay must not own the settings store).
+    var recordingConfigurationProvider: (() -> RecordingConfiguration)?
+    /// Recording outcome — AppDelegate owns toasts, reveal and the GIF export.
+    var onRecordingFinish: ((URL, RecordingExportMode) -> Void)?
+    var onRecordingCancel: (() -> Void)?
+    var onRecordingError: ((String) -> Void)?
+    var onRecordingWarning: ((String) -> Void)?
+    var onRecordingStateChanged: (() -> Void)?
+
+    var isRecordingActive: Bool { recordingCapture?.isRunning ?? false }
+
+    func stopRecording() {
+        recordingCapture?.requestFinish()
+    }
+
+    /// App termination: finalize the MP4 so a recording in progress is never
+    /// left truncated.
+    func shutdownRecordingForQuit() {
+        recordingCapture?.shutdownForQuit()
+    }
 
     // MARK: - Annotation state (authoritative, shared by every overlay)
 
@@ -53,15 +79,21 @@ final class CaptureOverlayController {
 
     // MARK: - Session lifecycle
 
-    func begin(scrollingArmed: Bool = false) async {
+    func begin(scrollingArmed: Bool = false, recordingArmed: Bool = false) async {
         guard !isActive else { return }
-        // A fresh capture supersedes a scrolling session still in progress.
+        // A fresh capture supersedes a scrolling / recording session still in
+        // progress.
         if let scrollingCapture {
             scrollingCapture.abort()
             self.scrollingCapture = nil
         }
+        if let recordingCapture {
+            recordingCapture.abort()
+            self.recordingCapture = nil
+        }
         isActive = true
         self.scrollingArmed = scrollingArmed
+        self.recordingArmed = recordingArmed
         previousApp = NSWorkspace.shared.frontmostApplication
 
         let targets = NSScreen.screens.compactMap(Self.target(for:))
@@ -77,9 +109,16 @@ final class CaptureOverlayController {
         let pinnedWindowIDs = PinWindowController.onScreenWindowNumbers
 
         let captured: [CapturedDisplay]
+        // When the upcoming recording includes JJType's own windows, the frozen
+        // frame must show them too — otherwise they vanish under the dim while
+        // the user is drawing the region and pop back in once recording starts.
+        let includeOwnOnFreeze = recordingArmed
+            && (recordingConfigurationProvider?().options.includeOwnWindows ?? false)
         do {
-            captured = try await ScreenCaptureService.captureAllDisplays(targets,
-                                                                        includingOwnWindowIDs: pinnedWindowIDs)
+            captured = try await ScreenCaptureService.captureAllDisplays(
+                targets,
+                includingOwnWindowIDs: pinnedWindowIDs,
+                includingAllOwnWindows: includeOwnOnFreeze)
         } catch {
             finishWithError(Self.message(for: error))
             // "Granted but not relaunched yet" lands here: point at the guide.
@@ -98,6 +137,10 @@ final class CaptureOverlayController {
         presentOverlays()
         if scrollingArmed {
             CaptureToast.shared.show("滚动截图：框选要滚动的内容区域", symbol: "scroll", duration: 2.2)
+        }
+        if recordingArmed {
+            CaptureToast.shared.show("录屏：框选要录制的区域（无声音）",
+                                     symbol: "record.circle", duration: 2.2)
         }
     }
 
@@ -148,6 +191,11 @@ final class CaptureOverlayController {
     /// A drag finished: float the toolbar next to the selection.
     func selectionCommitted() {
         guard let selection, selection.width >= 3, selection.height >= 3 else { return }
+        if recordingArmed {
+            recordingArmed = false
+            confirm(.record)
+            return
+        }
         if scrollingArmed {
             scrollingArmed = false
             confirm(.scrolling)
@@ -166,6 +214,11 @@ final class CaptureOverlayController {
         // live region after the overlay is gone.
         if action == .scrolling {
             startScrollingCapture(selection: currentSelection)
+            return
+        }
+        // Recording is the same: the live region is captured by SCStream.
+        if action == .record {
+            startRecording(selection: currentSelection)
             return
         }
 
@@ -236,6 +289,9 @@ final class CaptureOverlayController {
         case .scrolling:
             // Handled above, before the selection is cropped.
             break
+        case .record:
+            // Handled above, before the selection is cropped.
+            break
         }
     }
 
@@ -285,6 +341,67 @@ final class CaptureOverlayController {
         }
         scrollingCapture = controller
         controller.start(displayID: displayID, displayFrame: displayFrame, selection: clamped)
+    }
+
+    // MARK: - Recording
+
+    /// Same shape as the scrolling path: clip to one display, tear the overlay
+    /// down (the recorded app must receive input) and hand the region to
+    /// RecordingCaptureController.
+    private func startRecording(selection: CGRect) {
+        let standardized = selection.standardized
+        guard let display = Self.bestDisplay(for: standardized, in: displays) else {
+            CaptureToast.shared.show("选区不在任何显示器上", symbol: "exclamationmark.circle", duration: 2)
+            return
+        }
+        let clamped = standardized.integral.intersection(display.screenFrame)
+        guard clamped.width >= 32, clamped.height >= 32 else {
+            CaptureToast.shared.show("选区太小，无法录屏（至少 32×32）",
+                                     symbol: "exclamationmark.circle", duration: 2.2)
+            return
+        }
+        guard let configuration = recordingConfigurationProvider?() else {
+            CaptureToast.shared.show("录屏配置不可用，请在设置中重试",
+                                     symbol: "exclamationmark.circle", duration: 2.4)
+            return
+        }
+        if clamped != standardized {
+            CaptureToast.shared.show("录屏仅支持单屏区域，已裁剪到所在显示器",
+                                     symbol: "info.circle", duration: 2.4)
+        }
+
+        let displayID = display.displayID
+        let displayFrame = display.screenFrame
+        // teardown() reactivates the app that was frontmost before the overlay,
+        // so the recording starts on the content the user selected.
+        teardown()
+
+        let controller = RecordingCaptureController()
+        controller.onFinish = { [weak self] url, mode, notify in
+            guard let self else { return }
+            self.recordingCapture = nil
+            if notify { self.onRecordingFinish?(url, mode) }
+        }
+        controller.onCancel = { [weak self] in
+            self?.recordingCapture = nil
+            self?.onRecordingCancel?()
+        }
+        controller.onError = { [weak self] message in
+            guard let self else { return }
+            self.recordingCapture = nil
+            self.onRecordingError?(message)
+        }
+        controller.onWarning = { [weak self] message in
+            self?.onRecordingWarning?(message)
+        }
+        controller.onStateChanged = { [weak self] in
+            self?.onRecordingStateChanged?()
+        }
+        recordingCapture = controller
+        controller.start(displayID: displayID,
+                         displayFrame: displayFrame,
+                         selection: clamped,
+                         configuration: configuration)
     }
 
     /// The display whose overlap with the selection is largest.
@@ -538,6 +655,7 @@ final class CaptureOverlayController {
         selection = nil
         isActive = false
         scrollingArmed = false
+        recordingArmed = false
         resetAnnotations()
 
         // Hand focus back so the user keeps typing where they were.

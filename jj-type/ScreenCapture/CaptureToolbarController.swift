@@ -26,6 +26,8 @@ final class CaptureToolbarController {
         /// Scrolling capture: hide the overlay, stitch the region while the user
         /// scrolls the app underneath.
         case scrolling
+        /// Screen recording: hide the overlay, record the region to MP4.
+        case record
         /// Screenshot → vision model: explain what is on screen.
         case aiExplain
         /// Screenshot → vision model: turn a table into Markdown.
@@ -236,6 +238,9 @@ final class CaptureToolbarController {
         toolRow.addArrangedSubview(makeIconButton(symbol: "scroll",
                                                   tooltip: "滚动截图 — 滚动页面自动拼接长图",
                                                   action: #selector(scrollingClicked)))
+        toolRow.addArrangedSubview(makeIconButton(symbol: "record.circle",
+                                                  tooltip: "录屏 — 录制选区为视频（无声音）",
+                                                  action: #selector(recordClicked)))
         toolRow.addArrangedSubview(makeIconButton(symbol: "pin",
                                                   tooltip: "钉住 — 贴到屏幕上常驻",
                                                   action: #selector(pinClicked)))
@@ -592,6 +597,10 @@ final class CaptureToolbarController {
 
     @objc private func scrollingClicked() {
         onAction?(.scrolling)
+    }
+
+    @objc private func recordClicked() {
+        onAction?(.record)
     }
 
     @objc private func closeClicked() {

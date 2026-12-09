@@ -45,9 +45,20 @@ final class SettingsStore {
         static let hotkeyWindowMaximize = "jjtype.hotkey.windowMaximize"
         static let hotkeyWindowCenter = "jjtype.hotkey.windowCenter"
         static let hotkeyWindowNextDisplay = "jjtype.hotkey.windowNextDisplay"
+        static let hotkeyRecording = "jjtype.hotkey.recording"
         static let colorHistory = "jjtype.colorPicker.history"
         static let captureSaveDirectory = "jjtype.capture.saveDirectory"
         static let captureFormat = "jjtype.capture.format"
+        static let recordingFrameRate = "jjtype.recording.frameRate"
+        static let recordingQuality = "jjtype.recording.quality"
+        static let recordingCodec = "jjtype.recording.codec"
+        static let recordingShowsCursor = "jjtype.recording.showsCursor"
+        static let recordingRevealInFinder = "jjtype.recording.reveal"
+        static let recordingIncludeOwnWindows = "jjtype.recording.includeOwnWindows"
+        static let recordingDirectory = "jjtype.recording.directory"
+        static let gifFrameRate = "jjtype.recording.gif.frameRate"
+        static let gifMaxWidth = "jjtype.recording.gif.maxWidth"
+        static let gifTargetMB = "jjtype.recording.gif.targetMB"
         static let accessibilityGuided = "jjtype.guided.accessibility"
         static let launchItems = "jjtype.launchItems"
         static let preferredTerminal = "jjtype.terminal.preferred"
@@ -260,6 +271,12 @@ final class SettingsStore {
         set { saveHotkey(newValue, forKey: Key.hotkeySelectionBar); onHotkeyChanged?() }
     }
 
+    /// ⌥R — starts a recording; pressed again while recording, stops and saves.
+    var recordingHotkey: Hotkey {
+        get { hotkey(forKey: Key.hotkeyRecording) ?? .defaultRecording }
+        set { saveHotkey(newValue, forKey: Key.hotkeyRecording); onHotkeyChanged?() }
+    }
+
     // MARK: - Window tiling hotkeys
 
     var windowLeftHotkey: Hotkey {
@@ -331,6 +348,126 @@ final class SettingsStore {
         let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
         return pictures.appendingPathComponent("JJType", isDirectory: true)
+    }
+
+    // MARK: - Screen recording settings
+
+    /// 24 / 30 / 60, default 30.
+    var recordingFrameRate: Int {
+        get {
+            let value = defaults.integer(forKey: Key.recordingFrameRate)
+            return [24, 30, 60].contains(value) ? value : 30
+        }
+        set { defaults.set(newValue, forKey: Key.recordingFrameRate) }
+    }
+
+    var recordingQuality: RecordingQuality {
+        get {
+            guard let raw = defaults.string(forKey: Key.recordingQuality),
+                  let quality = RecordingQuality(rawValue: raw) else { return .medium }
+            return quality
+        }
+        set { defaults.set(newValue.rawValue, forKey: Key.recordingQuality) }
+    }
+
+    /// HEVC by default: same sharpness at a noticeably smaller file.
+    var recordingCodec: RecordingCodec {
+        get {
+            guard let raw = defaults.string(forKey: Key.recordingCodec),
+                  let codec = RecordingCodec(rawValue: raw) else { return .hevc }
+            return codec
+        }
+        set { defaults.set(newValue.rawValue, forKey: Key.recordingCodec) }
+    }
+
+    /// Recording the pointer is the market default and what users expect when
+    /// demonstrating a workflow.
+    var recordingShowsCursor: Bool {
+        get {
+            defaults.object(forKey: Key.recordingShowsCursor) == nil
+                ? true
+                : defaults.bool(forKey: Key.recordingShowsCursor)
+        }
+        set { defaults.set(newValue, forKey: Key.recordingShowsCursor) }
+    }
+
+    var recordingRevealInFinder: Bool {
+        get { defaults.bool(forKey: Key.recordingRevealInFinder) }
+        set { defaults.set(newValue, forKey: Key.recordingRevealInFinder) }
+    }
+
+    /// Off: the whole process is excluded from the recording. On: only the
+    /// recording border and HUD are excluded, so JJType's own windows can be
+    /// demonstrated inside the video.
+    var recordingIncludeOwnWindows: Bool {
+        get { defaults.bool(forKey: Key.recordingIncludeOwnWindows) }
+        set { defaults.set(newValue, forKey: Key.recordingIncludeOwnWindows) }
+    }
+
+    /// A dedicated recording folder; nil follows the screenshot directory.
+    var recordingDirectory: URL? {
+        get {
+            guard let path = defaults.string(forKey: Key.recordingDirectory) else { return nil }
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        set {
+            if let newValue {
+                defaults.set(newValue.path, forKey: Key.recordingDirectory)
+            } else {
+                defaults.removeObject(forKey: Key.recordingDirectory)
+            }
+        }
+    }
+
+    var recordingSaveDirectory: URL { recordingDirectory ?? captureSaveDirectory }
+
+    var gifFrameRate: Int {
+        get {
+            let value = defaults.integer(forKey: Key.gifFrameRate)
+            return [10, 15, 20].contains(value) ? value : 15
+        }
+        set { defaults.set(newValue, forKey: Key.gifFrameRate) }
+    }
+
+    /// 0 = keep the recording's own width. 960 is the recommended cap: at 640
+    /// px UI text alone visibly softens, and the delta encoder keeps the extra
+    /// pixels far cheaper than a naive GIF encoder would.
+    var gifMaxWidth: Int {
+        get {
+            guard defaults.object(forKey: Key.gifMaxWidth) != nil else { return 960 }
+            let value = defaults.integer(forKey: Key.gifMaxWidth)
+            return [0, 480, 640, 960, 1280].contains(value) ? value : 960
+        }
+        set { defaults.set(newValue, forKey: Key.gifMaxWidth) }
+    }
+
+    /// 0 = 自动：不设体积目标，压到质量下限（8 帧/秒、360 px）为止。
+    var gifTargetMB: Int {
+        get {
+            guard defaults.object(forKey: Key.gifTargetMB) != nil else { return 0 }
+            let value = defaults.integer(forKey: Key.gifTargetMB)
+            return [0, 2, 5, 10].contains(value) ? value : 0
+        }
+        set { defaults.set(newValue, forKey: Key.gifTargetMB) }
+    }
+
+    var recordingOptions: RecordingOptions {
+        RecordingOptions(frameRate: recordingFrameRate,
+                         quality: recordingQuality,
+                         codec: recordingCodec,
+                         showsCursor: recordingShowsCursor,
+                         includeOwnWindows: recordingIncludeOwnWindows)
+    }
+
+    var recordingConfiguration: RecordingConfiguration {
+        RecordingConfiguration(options: recordingOptions,
+                               directory: recordingSaveDirectory)
+    }
+
+    var gifOptions: GifExporter.Options {
+        GifExporter.Options(framesPerSecond: gifFrameRate,
+                            maxWidth: gifMaxWidth,
+                            targetBytes: gifTargetMB * 1_000_000)
     }
 
     // MARK: - Providers
