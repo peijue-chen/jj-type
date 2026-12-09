@@ -24,6 +24,11 @@
 	<string>JJType 需要控制 Finder 以读取当前文件夹（在终端中打开），以及控制 System Events 以执行重启 / 关机 / 注销。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>JJType 的文件共享需要访问本地网络，让同一 Wi-Fi 下的手机或电脑扫码后读取你分享的文件。</string>
+	<!-- Location is requested ONLY so the system reveals the Wi-Fi SSID
+	     (macOS 14.4+ redacts it without the grant). No location data is read,
+	     stored or transmitted. -->
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>JJType 的网络守护需要读取当前 Wi-Fi 名称（SSID）：用于在 Cliq 通知中显示当前网络，以及判断是否已连接备用 Wi-Fi。仅读取 Wi-Fi 名称，不获取、不记录、不上传你的位置。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

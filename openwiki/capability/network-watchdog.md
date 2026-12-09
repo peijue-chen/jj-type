@@ -128,7 +128,18 @@ Both paths use `NetWatchWebhook.deliver`, so a notice that cannot be POSTed (fre
 
 Every message is a plain-text log entry: `[JJType 网络守护] <kind>` / 时间 / 主机 / **网络** / 原因 / 结果 / 详情, closed by a separator. The 网络 line names the network actually in use: the Wi-Fi SSID (`Wi-Fi「…」`), or for a wired link the macOS network service name (`USB 10/100/1000 LAN（en7）`), falling back to the bare interface; `无连接` when nothing is linked.
 
+"Actually in use" means the system's **primary interface** (`scutil show State:/Network/Global/IPv4` → `PrimaryInterface`), NOT whichever `en*` answered its gateway ping first — with Ethernet and Wi-Fi both connected those are different devices, and the line used to claim Wi-Fi while the machine was really routing over en7. When the primary is a `utun*` (system VPN), the first *enabled* service in `networksetup -listnetworkserviceorder` order with a live address wins. `networkServices()` parses that order once into name + device + disabled.
+
 The label is cached (`NetWatchNetworkLabel`, lock-guarded) and refreshed by `probeConnectivity` on its detached probe task — rendering a message may happen on the main actor and must never spawn `networksetup`. A message that ends up in the offline queue keeps the label it was rendered with, i.e. the network as it was when the incident happened.
+
+## Wi-Fi SSID needs the Location grant
+
+Since macOS 14.4 the system **redacts SSIDs** for processes without Location authorization: `networksetup -getairportnetwork` answers "You are not associated with an AirPort network" on a connected radio, and `system_profiler` shows `<redacted>`. The watchdog therefore reads the SSID through CoreWLAN (`CWWiFiClient.shared().interface(withName:)?.ssid()`, `networksetup` as fallback), and `Info.plist` carries `NSLocationWhenInUseUsageDescription`. `LocationPermission` (CoreLocation wrapper) surfaces the grant:
+
+- automatically requested the first time the 网络守护 settings page is shown (`NetWatchSettingsPage.pageDidShow()` — NOT from `refresh()`, which also runs on every 30 s status tick),
+- a status row + button in the 备用 Wi-Fi card covering 未授权 / 已拒绝（跳转系统设置）/ 已授权.
+
+Without the grant the watchdog degrades safely: the webhook shows `Wi-Fi（en0）` instead of a name, the VPN pre-check logs "SSID unreadable" and skips the switch, and `joinWiFi` cannot verify the association. No location data is ever read, stored or transmitted.
 
 ## Keychain isolation
 
@@ -149,6 +160,7 @@ Wi-Fi passwords live in a **separate Keychain service** (`com.aigens.jj-type.net
 - **Missing selected app** in the dropdown is preserved and labelled "(未找到)" rather than silently cleared.
 - **The 启用 checkbox follows the service** — the menu bar can toggle the watchdog while the page is not visible, and a stale checkbox would be written back by the next save (silently re-enabling it). Every other field stays page-owned so an in-progress edit is never overwritten.
 - **If the watchdog turns Wi-Fi on to switch, and the switch fails**, Wi-Fi is restored to its previous state (prevents idle radio drain on a machine that normally uses wired ethernet).
+- **The location prompt is raised from `pageDidShow()`**, called by `SettingsWindowController.selectPage` next to `refresh()` — never from `refresh()` itself, because status notifications re-run that every 30 s and would re-trigger the prompt (and the log noise) on every tick.
 
 ## Dependencies on other systems
 

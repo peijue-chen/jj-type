@@ -14,6 +14,7 @@
 //     VPN state comes from `scutil --nc status` (with a utun fallback).
 //
 
+import CoreWLAN
 import Foundation
 
 nonisolated struct CommandResult {
@@ -92,8 +93,17 @@ nonisolated enum Connectivity: Equatable {
 /// `networksetup` processes) and only READ when a message is rendered — the
 /// rendering itself may happen on the main actor and must stay instant.
 nonisolated enum NetWatchNetworkLabel {
+    static let unknownPlaceholder = "未知"
+
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var value = "未知"
+    nonisolated(unsafe) private static var value = unknownPlaceholder
+
+    /// True once a probe (or a test send) has resolved the label.
+    static var isResolved: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value != unknownPlaceholder
+    }
 
     static var cached: String {
         lock.lock()
@@ -109,11 +119,19 @@ nonisolated enum NetWatchNetworkLabel {
 }
 
 nonisolated enum NetWatchProbe {
+    /// Serializes `CWWiFiClient` queries — the probe runs on a detached task
+    /// while the settings page can query from its own.
+    private static let wifiClientLock = NSLock()
+
     // MARK: - Command runner
 
     /// Runs a command with a hard timeout. Output is small for every command
     /// used here, so reading the pipes after termination cannot deadlock.
-    static func run(_ path: String, _ args: [String], timeout: TimeInterval = 10) -> CommandResult {
+    ///
+    /// `input` feeds stdin (used by the interactive `scutil` session). The
+    /// payload is written and closed BEFORE the process starts, so the child
+    /// reads EOF-terminated data and a fast exit can never raise SIGPIPE.
+    static func run(_ path: String, _ args: [String], timeout: TimeInterval = 10, input: String? = nil) -> CommandResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = args
@@ -121,6 +139,12 @@ nonisolated enum NetWatchProbe {
         let errPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = errPipe
+        if let input {
+            let inPipe = Pipe()
+            inPipe.fileHandleForWriting.write(Data(input.utf8))
+            try? inPipe.fileHandleForWriting.close()
+            process.standardInput = inPipe
+        }
 
         let semaphore = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in semaphore.signal() }
@@ -312,8 +336,11 @@ nonisolated enum NetWatchProbe {
             return .noLink(reason: linkDetail)
         }
         // Cached for the webhook text: rendering a message may happen on the
-        // main actor, and this lookup spawns `networksetup` processes.
-        NetWatchNetworkLabel.commit(networkLabel(interface: interface))
+        // main actor, and this lookup spawns `networksetup` / `scutil`
+        // processes. The label names the PRIMARY interface, not `interface`
+        // (the first one whose gateway answered): with Ethernet and Wi-Fi both
+        // connected those are often different devices.
+        NetWatchNetworkLabel.commit(currentNetworkLabel())
 
         // Layer 2: the real question — can we actually open an overseas site?
         // Deliberately NOT bound to the interface: this one has to go through
@@ -488,7 +515,23 @@ nonisolated enum NetWatchProbe {
 
     // MARK: - Wi-Fi actions
 
+    /// Current SSID, or nil when not associated / not readable.
+    ///
+    /// CoreWLAN is asked first: it is the documented API and answers as soon
+    /// as the app holds the Location grant. `networksetup` is only the
+    /// fallback — since macOS 14.4 the system redacts SSIDs for processes
+    /// without that grant and it answers "You are not associated with an
+    /// AirPort network" on a perfectly connected radio, which used to read as
+    /// "no Wi-Fi".
     static func currentWiFiSSID(interface: String) -> String? {
+        // Serialized: the 30 s probe tick and the settings-page check button
+        // can reach this at the same time from different threads.
+        wifiClientLock.lock()
+        let wlanSSID = CWWiFiClient.shared().interface(withName: interface)?.ssid()
+        wifiClientLock.unlock()
+        if let wlanSSID, !wlanSSID.isEmpty {
+            return wlanSSID
+        }
         let result = run("/usr/sbin/networksetup", ["-getairportnetwork", interface])
         let text = result.trimmedOut
         guard let range = text.range(of: "Current Wi-Fi Network:") else { return nil }
@@ -498,7 +541,44 @@ nonisolated enum NetWatchProbe {
 
     // MARK: - Current network name
 
-    /// Human-readable name of the network the machine is USING, for webhook
+    /// Label for the webhook「网络」line: names the interface the system is
+    /// actually routing through.
+    ///
+    /// A Mac can be online over BOTH Ethernet and Wi-Fi at once, so "which
+    /// network am I on" is answered by `scutil`'s PrimaryInterface (service
+    /// order + reachable router), never by whichever `en*` shows up first.
+    static func currentNetworkLabel() -> String {
+        networkLabel(interface: primaryNetworkInterface())
+    }
+
+    /// The interface the default route really uses.
+    ///
+    /// `scutil show State:/Network/Global/IPv4` is the same source System
+    /// Settings → Network marks as active. With a system VPN the primary
+    /// becomes `utun*`, which is not a physical network — then the first
+    /// ENABLED service in `networksetup -listnetworkserviceorder` order that
+    /// has a live address wins (service order is the system's priority).
+    static func primaryNetworkInterface() -> String? {
+        let state = run("/usr/sbin/scutil", [], timeout: 5,
+                        input: "show State:/Network/Global/IPv4\n").stdout
+        for line in state.components(separatedBy: .newlines) {
+            let parts = line.split(separator: ":", maxSplits: 1).map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }
+            if parts.count == 2, parts[0] == "PrimaryInterface", parts[1].hasPrefix("en") {
+                return parts[1]
+            }
+        }
+        for service in networkServices()
+        where !service.disabled && service.device.hasPrefix("en") {
+            guard linkIsActive(service.device) else { continue }
+            let address = run("/usr/sbin/ipconfig", ["getifaddr", service.device]).trimmedOut
+            if !address.isEmpty { return service.device }
+        }
+        return activeInterfaces().first
+    }
+
+    /// Human-readable name of the network behind `interface`, for webhook
     /// text: the Wi-Fi SSID, or for a wired link the macOS network-service name
     /// ("USB 10/100/1000 LAN" — what System Settings → Network shows, the
     /// closest thing a wired connection has to a network name).
@@ -513,8 +593,14 @@ nonisolated enum NetWatchProbe {
         return interface
     }
 
-    /// Service name for a device from `networksetup -listnetworkserviceorder`,
-    /// e.g. "USB 10/100/1000 LAN". Entries look like:
+    /// One entry of `networksetup -listnetworkserviceorder`, in service order.
+    struct NetworkService {
+        let name: String
+        let device: String
+        let disabled: Bool
+    }
+
+    /// Parses `networksetup -listnetworkserviceorder`:
     ///
     ///     (1) Wi-Fi
     ///     (Hardware Port: Wi-Fi, Device: en0)
@@ -522,13 +608,17 @@ nonisolated enum NetWatchProbe {
     /// A disabled service is prefixed with `* (1) …`. Only numbered lines start
     /// a service; `(Hardware Port: …)` lines must not be mistaken for one
     /// (both start with "(").
-    static func networkServiceName(forInterface interface: String) -> String? {
+    static func networkServices() -> [NetworkService] {
         let result = run("/usr/sbin/networksetup", ["-listnetworkserviceorder"])
+        var services: [NetworkService] = []
         var pendingName: String?
+        var pendingDisabled = false
         for line in result.stdout.components(separatedBy: .newlines) {
             var trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { continue }
+            var disabled = false
             if trimmed.hasPrefix("*") {
+                disabled = true
                 trimmed = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
             }
             if trimmed.hasPrefix("("), trimmed.count > 2,
@@ -536,16 +626,23 @@ nonisolated enum NetWatchProbe {
                trimmed[trimmed.index(after: trimmed.startIndex)].isNumber {
                 let name = trimmed[trimmed.index(after: close)...].trimmingCharacters(in: .whitespaces)
                 pendingName = name.isEmpty ? nil : name
+                pendingDisabled = disabled
                 continue
             }
             if let name = pendingName, let deviceRange = trimmed.range(of: "Device:") {
                 // Exact device match: "Device: en1" must not swallow "en10".
                 let device = trimmed[deviceRange.upperBound...]
                     .trimmingCharacters(in: CharacterSet(charactersIn: ") ").union(.whitespaces))
-                if device == interface { return name }
+                services.append(NetworkService(name: name, device: device, disabled: pendingDisabled))
+                pendingName = nil
             }
         }
-        return nil
+        return services
+    }
+
+    /// Service name for a device, e.g. "USB 10/100/1000 LAN".
+    static func networkServiceName(forInterface interface: String) -> String? {
+        networkServices().first { $0.device == interface }?.name
     }
 
     static func wifiPowerOn(interface: String) -> Bool {

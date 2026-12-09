@@ -8,6 +8,7 @@
 //
 
 import AppKit
+import CoreLocation
 import UniformTypeIdentifiers
 
 @MainActor
@@ -33,6 +34,8 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
     private let interfaceField = NSTextField()
     private let wifiStatusLabel = NSTextField(wrappingLabelWithString: "")
     private let wifiCheckButton = Theme.button("检测当前 Wi-Fi", symbol: "wifi")
+    private let locationStatusLabel = NSTextField(wrappingLabelWithString: "")
+    private let locationButton = Theme.button("允许读取 Wi-Fi 名称", symbol: "location")
 
     // Detection
     private let intervalField = NSTextField()
@@ -83,6 +86,9 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(statusChanged),
             name: .netWatchStatusChanged, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(locationAuthorizationChanged),
+            name: .locationAuthorizationChanged, object: nil)
     }
 
     deinit {
@@ -174,7 +180,12 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
 
         wifiCheckButton.target = self
         wifiCheckButton.action = #selector(checkWiFi)
-        card.content.addArrangedSubview(wifiCheckButton)
+        locationButton.target = self
+        locationButton.action = #selector(requestLocationAccess)
+        let buttons = NSStackView(views: [wifiCheckButton, locationButton])
+        buttons.orientation = .horizontal
+        buttons.spacing = 8
+        card.content.addArrangedSubview(buttons)
 
         wifiStatusLabel.font = Theme.caption()
         wifiStatusLabel.textColor = .secondaryLabelColor
@@ -182,7 +193,14 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         wifiStatusLabel.widthAnchor.constraint(equalToConstant: Self.cardContentWidth - 2).isActive = true
         card.content.addArrangedSubview(wifiStatusLabel)
 
-        card.content.addArrangedSubview(hint("断网达到阈值后，JJType 会先打开 Wi-Fi（若处于关闭状态），等无线电就绪再连接这个网络。密码只写入钥匙串，不落配置文件。"))
+        locationStatusLabel.font = Theme.caption()
+        locationStatusLabel.textColor = .secondaryLabelColor
+        locationStatusLabel.maximumNumberOfLines = 0
+        locationStatusLabel.widthAnchor.constraint(equalToConstant: Self.cardContentWidth - 2).isActive = true
+        card.content.addArrangedSubview(locationStatusLabel)
+        refreshLocationRow()
+
+        card.content.addArrangedSubview(hint("断网达到阈值后，JJType 会先打开 Wi-Fi（若处于关闭状态），等无线电就绪再连接这个网络。密码只写入钥匙串，不落配置文件。macOS 14.4 起 Wi-Fi 名称属于定位数据，未授权时系统会隐藏名称，只显示「Wi-Fi」。"))
         return card
     }
 
@@ -423,6 +441,15 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         syncEnabledToggle()
         refreshStatus()
         loadAppList()
+    }
+
+    /// Called when the settings window actually SHOWS this page — but never
+    /// from `refresh()`, which also runs on every 30 s status notification.
+    /// Requesting location there would re-trigger (and re-log) the system
+    /// prompt on every probe tick.
+    func pageDidShow() {
+        refreshLocationRow()
+        LocationPermission.shared.request()
     }
 
     /// Keeps the 启用 checkbox in sync with the service.
@@ -676,9 +703,43 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
             guard let self else { return }
             if let ssid {
                 self.wifiStatusLabel.stringValue = "当前 Wi-Fi：\(ssid)"
+            } else if !LocationPermission.shared.isAuthorized {
+                self.wifiStatusLabel.stringValue = "未读到 Wi-Fi 名称：可能未连接 Wi-Fi，或定位权限未授予（系统会隐藏名称；网卡 \(interface)）"
             } else {
                 self.wifiStatusLabel.stringValue = "当前未连接任何 Wi-Fi（网卡 \(interface)）"
             }
+        }
+    }
+
+    @objc private func requestLocationAccess() {
+        if LocationPermission.shared.status == .notDetermined {
+            LocationPermission.shared.request()
+        } else {
+            LocationPermission.shared.openSystemSettings()
+        }
+        refreshLocationRow()
+    }
+
+    @objc private func locationAuthorizationChanged() {
+        refreshLocationRow()
+    }
+
+    /// The status row explains WHY a permission can be involved at all, since
+    /// "JJType wants your location" reads as absurd for a network watchdog.
+    private func refreshLocationRow() {
+        switch LocationPermission.shared.status {
+        case .notDetermined:
+            locationStatusLabel.stringValue = "macOS 需要「定位」权限才会向 App 显示 Wi-Fi 名称。定位数据不会被读取、记录或上传。"
+            locationButton.title = "允许读取 Wi-Fi 名称"
+            locationButton.isEnabled = true
+        case .denied, .restricted:
+            locationStatusLabel.stringValue = "定位权限被拒绝：Wi-Fi 名称不可见（通知里只显示「Wi-Fi」），备用网络判断也会受限。可在 系统设置 → 隐私与安全性 → 定位服务 中重新开启。"
+            locationButton.title = "打开系统设置"
+            locationButton.isEnabled = true
+        default:
+            locationStatusLabel.stringValue = "定位权限已授予：可以读取 Wi-Fi 名称，通知会显示当前 Wi-Fi 的名称。"
+            locationButton.title = "已授权"
+            locationButton.isEnabled = false
         }
     }
 

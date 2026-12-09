@@ -457,6 +457,13 @@ final class NetWatchService {
 
     func sendTestWebhook() async -> Bool {
         guard config.webhookEnabled, !config.webhookURL.isEmpty else { return false }
+        // A watchdog that never probed (just launched / disabled) still has the
+        // placeholder label — resolve it so the test message shows the real
+        // network instead of 「未知」.
+        if !NetWatchNetworkLabel.isResolved {
+            let label = await Task.detached { NetWatchProbe.currentNetworkLabel() }.value
+            NetWatchNetworkLabel.commit(label)
+        }
         let message = NetWatchMessage(
             kind: .test,
             reason: "用户在设置页手动点击了「发送测试通知」",
@@ -1299,7 +1306,10 @@ final class NetWatchService {
         }.value
 
         guard let current else {
-            NetWatchLog.note("vpn pre-check: no Wi-Fi associated, network untouched")
+            // nil also happens when the SSID is merely REDACTED (no location
+            // grant); the switch stays skipped either way — acting on an
+            // unreadable SSID could disconnect a working network.
+            NetWatchLog.note("vpn pre-check: no Wi-Fi SSID readable (not associated or location permission missing), network untouched")
             return .skipped
         }
         if current == config.backupSSID {

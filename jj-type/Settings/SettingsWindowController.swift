@@ -1583,9 +1583,12 @@ final class SettingsWindowController: NSWindowController {
         if inputSourcePage != nil, pages[index] === inputSourcePage {
             refreshInputSourceState()
         }
-        // NetWatch: re-read the live phase and the installed VPN/app lists.
+        // NetWatch: re-read the live phase and the installed VPN/app lists, and
+        // raise the location prompt when it was never answered (the page needs
+        // it for the Wi-Fi name).
         if let netWatchPage, pages[index] === netWatchPage.view {
             netWatchPage.refresh()
+            netWatchPage.pageDidShow()
         }
         // Vaults: mount state may have changed while another page was shown.
         if let vaultPage, pages[index] === vaultPage {
