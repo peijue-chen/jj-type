@@ -458,7 +458,13 @@ final class RecordingHUDController {
     private func layoutPanel() {
         stack.needsLayout = true
         stack.layoutSubtreeIfNeeded()
-        let size = stack.fittingSize
+        var size = stack.fittingSize
+        // NSStackView under-measures the trailing inset for the widest row
+        // (the button row was laid out flush to the panel's right edge), so
+        // size from the rows' own fitting widths plus both insets.
+        let insets = stack.edgeInsets
+        let rowWidth = stack.arrangedSubviews.map { $0.fittingSize.width }.max() ?? 0
+        size.width = max(size.width, rowWidth + insets.left + insets.right)
         panel.setContentSize(size)
         effect.frame = NSRect(origin: .zero, size: size)
         effect.layoutSubtreeIfNeeded()

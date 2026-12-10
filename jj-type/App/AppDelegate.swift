@@ -37,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var qrWindow: QRWindowController?
     private var devToolWindow: DevToolWindowController?
     private var cleanerWindow: CleanerWindowController?
+    private var downloadWindow: DownloadWindowController?
     private var historyPanel: TranslationHistoryPanelController?
     /// Holds the create/unlock sheet while it is on screen.
     private var vaultSheet: NSWindowController?
@@ -128,6 +129,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Clipboard recording runs for the whole session; the panel reads the
         // current entries each time it opens.
         ClipboardHistoryService.shared.start()
+        // Downloads resume in the background: instantiating the manager
+        // restores tasks.json, re-queues tasks left queued by the previous
+        // session and starts its refresh tick. Without this the manager only
+        // came alive when the download window was first opened, so queued
+        // tasks sat untouched after a relaunch.
+        _ = DownloadManager.shared
 
         // Input-source keeper: restores the saved preference and starts the
         // observers. It stays inert unless the target input source is actually
@@ -144,13 +151,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Re-scan when the app is activated: the user may have just installed
         // or enabled the target IME in System Settings. A status change fires
-        // onChanged, which rebuilds the menu.
+        // onChanged, which rebuilds the menu. Async hop, not assumeIsolated —
+        // see InputSourceKeeper.installObserversIfNeeded().
         NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated {
+            Task { @MainActor [weak self] in
                 self?.inputSourceKeeper.refreshStatus()
             }
         }
@@ -209,6 +217,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         hotkeyManager.onRecording = { [weak self] in
             MainActor.assumeIsolated { self?.toggleRecording() }
+        }
+        hotkeyManager.onDownloader = { [weak self] in
+            MainActor.assumeIsolated { self?.toggleDownloaderWindow() }
         }
         hotkeyManager.onLaunchItem = { [weak self] slot in
             MainActor.assumeIsolated { self?.openLaunchItem(slot: slot) }
@@ -427,6 +438,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                      action: #selector(openQRWindow), keyEquivalent: "").target = self
         menu.addItem(withTitle: "开发工具  \(settingsStore.devToolHotkey.displayText)",
                      action: #selector(openDevToolWindow), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "下载器  \(settingsStore.downloaderHotkey.displayText)",
+                     action: #selector(openDownloaderWindow), keyEquivalent: "").target = self
         menu.addItem(withTitle: "清理  \(settingsStore.cleanerHotkey.displayText)",
                      action: #selector(openCleanerWindow), keyEquivalent: "").target = self
         menu.addItem(windowMenuItem())
@@ -1087,6 +1100,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.devToolWindow = nil
         }
         devToolWindow = controller
+        return controller
+    }
+
+    // MARK: - Downloader window
+
+    /// ⌥⇧D toggles like the cleaner: a visible-but-buried window is raised,
+    /// only a focused one closes.
+    private func toggleDownloaderWindow() {
+        if let downloadWindow, downloadWindow.window?.isVisible == true,
+           NSApp.isActive, downloadWindow.window?.isKeyWindow == true {
+            downloadWindow.window?.performClose(nil)
+        } else {
+            downloaderWindowIfNeeded().present()
+        }
+    }
+
+    @objc private func openDownloaderWindow() {
+        downloaderWindowIfNeeded().present()
+    }
+
+    private func downloaderWindowIfNeeded() -> DownloadWindowController {
+        if let downloadWindow { return downloadWindow }
+        let controller = DownloadWindowController()
+        // The window is only a view over DownloadManager — closing it must not
+        // stop transfers, so the controller is dropped but the manager lives on.
+        controller.onClosed = { [weak self] in
+            self?.downloadWindow = nil
+        }
+        downloadWindow = controller
         return controller
     }
 
@@ -1913,6 +1955,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             HotkeyManager.HotkeyID.cleaner.rawValue: settingsStore.cleanerHotkey,
             HotkeyManager.HotkeyID.selectionBar.rawValue: settingsStore.selectionBarHotkey,
             HotkeyManager.HotkeyID.recording.rawValue: settingsStore.recordingHotkey,
+            HotkeyManager.HotkeyID.downloader.rawValue: settingsStore.downloaderHotkey,
             HotkeyManager.HotkeyID.windowLeft.rawValue: settingsStore.windowLeftHotkey,
             HotkeyManager.HotkeyID.windowRight.rawValue: settingsStore.windowRightHotkey,
             HotkeyManager.HotkeyID.windowMaximize.rawValue: settingsStore.windowMaximizeHotkey,
@@ -1931,6 +1974,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             HotkeyManager.HotkeyID.cleaner.rawValue: "清理",
             HotkeyManager.HotkeyID.selectionBar.rawValue: "划词动作条",
             HotkeyManager.HotkeyID.recording.rawValue: "录屏",
+            HotkeyManager.HotkeyID.downloader.rawValue: "下载器",
             HotkeyManager.HotkeyID.windowLeft.rawValue: "窗口左半屏",
             HotkeyManager.HotkeyID.windowRight.rawValue: "窗口右半屏",
             HotkeyManager.HotkeyID.windowMaximize.rawValue: "窗口最大化",

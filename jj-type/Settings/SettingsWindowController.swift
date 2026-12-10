@@ -57,6 +57,10 @@ final class SettingsWindowController: NSWindowController {
                  symbol: "record.circle",
                  colors: [NSColor(red: 0.90, green: 0.22, blue: 0.24, alpha: 1),
                           NSColor(red: 0.98, green: 0.45, blue: 0.40, alpha: 1)]),
+        PageSpec(title: "下载器", subtitle: "保存目录、分段并发与下载限速",
+                 symbol: "arrow.down.circle",
+                 colors: [NSColor(red: 0.30, green: 0.24, blue: 0.88, alpha: 1),
+                          NSColor(red: 0.50, green: 0.38, blue: 0.96, alpha: 1)]),
         PageSpec(title: "划词动作", subtitle: "选中文字后的动作条与 AI 快捷动作",
                  symbol: "textformat",
                  colors: [NSColor(red: 0.05, green: 0.62, blue: 0.58, alpha: 1),
@@ -147,6 +151,7 @@ final class SettingsWindowController: NSWindowController {
     private var qrCodeRecorder: HotkeyRecorderView?
     private var devToolRecorder: HotkeyRecorderView?
     private var cleanerRecorder: HotkeyRecorderView?
+    private var downloaderRecorder: HotkeyRecorderView?
     private var selectionBarRecorder: HotkeyRecorderView?
 
     // MARK: - Launch page
@@ -174,6 +179,17 @@ final class SettingsWindowController: NSWindowController {
 
     private let captureDirectoryLabel = NSTextField(labelWithString: "")
     private let captureFormatPopup = NSPopUpButton()
+
+    // MARK: - Downloader page
+
+    private let downloaderDirectoryLabel = NSTextField(labelWithString: "")
+    private let downloaderConnectionsPopup = NSPopUpButton()
+    private let downloaderActivePopup = NSPopUpButton()
+    private let downloaderSpeedPopup = NSPopUpButton()
+    private static let downloadSpeedChoices: [(kb: Int, title: String)] = [
+        (0, "不限速"), (512, "512 KB/s"), (1024, "1 MB/s"), (2048, "2 MB/s"),
+        (5120, "5 MB/s"), (10240, "10 MB/s"), (20480, "20 MB/s"),
+    ]
 
     // MARK: - Recording page
 
@@ -248,6 +264,7 @@ final class SettingsWindowController: NSWindowController {
         pages = [makeGeneralPage(), makeProvidersPage(), makeHotkeyPage(),
                  makeLaunchPage(), makeTerminalPage(), makeCapturePage(),
                  makeRecordingPage(),
+                 makeDownloaderPage(),
                  makeToolsPage(), makeInputSourcePage(), netWatch.view, makeVaultPage(),
                  share.view]
         reloadTable()
@@ -711,6 +728,7 @@ final class SettingsWindowController: NSWindowController {
             ("二维码", store.qrCodeHotkey, .qrCode),
             ("开发工具", store.devToolHotkey, .devTool),
             ("清理", store.cleanerHotkey, .cleaner),
+            ("下载器", store.downloaderHotkey, .downloader),
             ("窗口左半屏", store.windowLeftHotkey, .windowLeft),
             ("窗口右半屏", store.windowRightHotkey, .windowRight),
             ("窗口最大化", store.windowMaximizeHotkey, .windowMaximize),
@@ -736,6 +754,7 @@ final class SettingsWindowController: NSWindowController {
             case .qrCode: qrCodeRecorder = recorder
             case .devTool: devToolRecorder = recorder
             case .cleaner: cleanerRecorder = recorder
+            case .downloader: downloaderRecorder = recorder
             case .selectionBar: selectionBarRecorder = recorder
             case .windowLeft, .windowRight, .windowMaximize, .windowCenter, .windowNextDisplay:
                 // Window tiling rows need no stored reference — nothing refreshes them.
@@ -1137,6 +1156,91 @@ final class SettingsWindowController: NSWindowController {
     // MARK: - Page 10: 保险箱
 
     private static let vaultAutoLockMinutes = [0, 5, 15, 30, 60]
+
+    // MARK: - Page: 下载器
+
+    private func makeDownloaderPage() -> NSStackView {
+        downloaderDirectoryLabel.font = Theme.body()
+        downloaderDirectoryLabel.textColor = .secondaryLabelColor
+        downloaderDirectoryLabel.lineBreakMode = .byTruncatingMiddle
+        downloaderDirectoryLabel.stringValue = DownloadSettings.directory.path
+        pinFieldWidth(downloaderDirectoryLabel, width: 210)
+
+        let chooseButton = Theme.button("选择…", symbol: "folder")
+        chooseButton.target = self
+        chooseButton.action = #selector(chooseDownloaderDirectory)
+        let directoryRow = NSStackView(views: [downloaderDirectoryLabel, chooseButton])
+        directoryRow.spacing = 8
+
+        downloaderActivePopup.addItems(withTitles: (1...5).map { "\($0) 个" })
+        downloaderActivePopup.selectItem(at: DownloadSettings.maxActiveTasks - 1)
+        downloaderActivePopup.target = self
+        downloaderActivePopup.action = #selector(downloaderActiveChanged)
+        pinFieldWidth(downloaderActivePopup, width: 200)
+
+        downloaderConnectionsPopup.addItems(withTitles: (1...8).map { "\($0) 个" })
+        downloaderConnectionsPopup.selectItem(at: DownloadSettings.connections - 1)
+        downloaderConnectionsPopup.target = self
+        downloaderConnectionsPopup.action = #selector(downloaderConnectionsChanged)
+        pinFieldWidth(downloaderConnectionsPopup, width: 200)
+
+        downloaderSpeedPopup.addItems(withTitles: Self.downloadSpeedChoices.map(\.title))
+        let currentKB = UserDefaults.standard.integer(forKey: DownloadSettings.speedLimitKey)
+        downloaderSpeedPopup.selectItem(
+            at: Self.downloadSpeedChoices.firstIndex(where: { $0.kb == currentKB }) ?? 0)
+        downloaderSpeedPopup.target = self
+        downloaderSpeedPopup.action = #selector(downloaderSpeedChanged)
+        pinFieldWidth(downloaderSpeedPopup, width: 200)
+
+        let formGrid = makeFormGrid([
+            ("保存目录", directoryRow),
+            ("同时下载任务", downloaderActivePopup),
+            ("单任务连接数", downloaderConnectionsPopup),
+            ("下载限速", downloaderSpeedPopup),
+        ])
+
+        let card = Theme.card()
+        card.content.addArrangedSubview(makeSectionHeader("下载设置"))
+        card.content.addArrangedSubview(formGrid)
+        card.content.addArrangedSubview(
+            makeHint("HTTP(S) 直链会按分段多连接下载（需要服务器支持 Range），"
+                     + "HLS 播放列表（.m3u8）自动识别、按分段顺序下载。"
+                     + "连接数与同时任务数对之后新开始的任务生效；限速对所有任务立即生效。"))
+        return makePage([card])
+    }
+
+    @objc private func chooseDownloaderDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = DownloadSettings.directory
+        panel.prompt = "选择"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        UserDefaults.standard.set(url.path, forKey: DownloadSettings.directoryKey)
+        downloaderDirectoryLabel.stringValue = url.path
+        DownloadManager.shared.applySettings()
+    }
+
+    @objc private func downloaderActiveChanged() {
+        UserDefaults.standard.set(downloaderActivePopup.indexOfSelectedItem + 1,
+                                  forKey: DownloadSettings.maxActiveKey)
+        DownloadManager.shared.applySettings()
+    }
+
+    @objc private func downloaderConnectionsChanged() {
+        UserDefaults.standard.set(downloaderConnectionsPopup.indexOfSelectedItem + 1,
+                                  forKey: DownloadSettings.connectionsKey)
+        DownloadManager.shared.applySettings()
+    }
+
+    @objc private func downloaderSpeedChanged() {
+        let index = downloaderSpeedPopup.indexOfSelectedItem
+        guard index >= 0, index < Self.downloadSpeedChoices.count else { return }
+        UserDefaults.standard.set(Self.downloadSpeedChoices[index].kb,
+                                  forKey: DownloadSettings.speedLimitKey)
+        DownloadManager.shared.applySettings()
+    }
 
     private func makeVaultPage() -> NSStackView {
         let rows = NSStackView()
@@ -2271,6 +2375,7 @@ final class SettingsWindowController: NSWindowController {
         case .qrCode: return store.qrCodeHotkey
         case .devTool: return store.devToolHotkey
         case .cleaner: return store.cleanerHotkey
+        case .downloader: return store.downloaderHotkey
         case .selectionBar: return store.selectionBarHotkey
         case .windowLeft: return store.windowLeftHotkey
         case .windowRight: return store.windowRightHotkey
@@ -2294,6 +2399,7 @@ final class SettingsWindowController: NSWindowController {
         case .qrCode: store.qrCodeHotkey = hotkey
         case .devTool: store.devToolHotkey = hotkey
         case .cleaner: store.cleanerHotkey = hotkey
+        case .downloader: store.downloaderHotkey = hotkey
         case .selectionBar:
             store.selectionBarHotkey = hotkey
             selectionBarHintLabel?.stringValue = Self.selectionBarHintText(hotkey: hotkey)
@@ -2324,6 +2430,7 @@ final class SettingsWindowController: NSWindowController {
         case .qrCode: return qrCodeRecorder
         case .devTool: return devToolRecorder
         case .cleaner: return cleanerRecorder
+        case .downloader: return downloaderRecorder
         case .selectionBar: return selectionBarRecorder
         // Window rows are created on the fly and never refreshed afterwards,
         // so they carry no stored reference; applying a binding still works

@@ -46,6 +46,7 @@ final class SettingsStore {
         static let hotkeyWindowCenter = "jjtype.hotkey.windowCenter"
         static let hotkeyWindowNextDisplay = "jjtype.hotkey.windowNextDisplay"
         static let hotkeyRecording = "jjtype.hotkey.recording"
+        static let hotkeyDownloader = "jjtype.hotkey.downloader"
         static let colorHistory = "jjtype.colorPicker.history"
         static let captureSaveDirectory = "jjtype.capture.saveDirectory"
         static let captureFormat = "jjtype.capture.format"
@@ -275,6 +276,12 @@ final class SettingsStore {
     var recordingHotkey: Hotkey {
         get { hotkey(forKey: Key.hotkeyRecording) ?? .defaultRecording }
         set { saveHotkey(newValue, forKey: Key.hotkeyRecording); onHotkeyChanged?() }
+    }
+
+    /// ⌥⇧D — opens (or raises) the downloader window.
+    var downloaderHotkey: Hotkey {
+        get { hotkey(forKey: Key.hotkeyDownloader) ?? .defaultDownloader }
+        set { saveHotkey(newValue, forKey: Key.hotkeyDownloader); onHotkeyChanged?() }
     }
 
     // MARK: - Window tiling hotkeys

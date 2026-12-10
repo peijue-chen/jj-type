@@ -241,12 +241,15 @@ final class InputSourceKeeper {
     private func installObserversIfNeeded() {
         guard workspaceObserver == nil else { return }
 
+        // Async main-actor hop instead of MainActor.assumeIsolated: the
+        // synchronous executor check inside an NSWorkspace notification
+        // crashed on macOS 26 (SIGSEGV in SerialExecutor.isMainExecutor).
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated {
+            Task { @MainActor [weak self] in
                 self?.handleAppActivated()
             }
         }
@@ -256,7 +259,7 @@ final class InputSourceKeeper {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated {
+            Task { @MainActor [weak self] in
                 self?.handleSourceChanged()
             }
         }

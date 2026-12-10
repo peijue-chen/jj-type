@@ -44,15 +44,150 @@ enum Theme {
 
     /// Accent-filled emphasis button (save / primary action).
     static func primaryButton(_ title: String, symbol: String? = nil) -> NSButton {
-        let button = baseButton(title, symbol: symbol)
-        button.bezelColor = accent
-        button.attributedTitle = NSAttributedString(
-            string: title,
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-                .foregroundColor: NSColor.white,
+        AccentButton(title: title, symbol: symbol)
+    }
+
+    /// Accent-filled push button: violet gradient fill, white semibold title
+    /// and white symbol, drawn by hand.
+    ///
+    /// The stock rounded bezel is not used because macOS 26 ignores
+    /// `bezelColor` for it — the button fell back to the gray glass bezel with
+    /// our forced white title ("灰底白字"), and AppKit never tints the bezel's
+    /// symbol white (the black + icon). And it intermittently repaints the
+    /// title in the plain label colour after disable / re-enable, which is why
+    /// the styled title is re-applied on every state change. Drawing the fill
+    /// ourselves keeps enabled / hover / pressed / disabled fully under our
+    /// control: a disabled button is a quiet neutral fill with secondary text,
+    /// not white-on-gray.
+    final class AccentButton: NSButton {
+        private var styledTitle = ""
+        private var applyingStyle = false
+        private var hovered = false
+        private var hoverTracking: NSTrackingArea?
+
+        init(title: String, symbol: String?) {
+            super.init(frame: .zero)
+            isBordered = false
+            bezelStyle = .regularSquare
+            focusRingType = .none
+            imagePosition = .imageLeading
+            imageScaling = .scaleProportionallyDown
+            // Without this the borderless cell pins the symbol to the leading
+            // edge and centres the title, leaving a wide gap ("+      新建").
+            imageHugsTitle = true
+            if let symbol,
+               let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+                self.image = image
+            }
+            self.title = title
+            restyle()
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override var title: String {
+            didSet {
+                guard !applyingStyle, title != styledTitle else { return }
+                restyle()
+                invalidateIntrinsicContentSize()
+            }
+        }
+
+        override var isEnabled: Bool {
+            didSet {
+                guard isEnabled != oldValue else { return }
+                restyle()
+                needsDisplay = true
+            }
+        }
+
+        override var intrinsicContentSize: NSSize {
+            var size = super.intrinsicContentSize
+            size.width += 24
+            size.height = max(size.height, 16) + 10
+            return size
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let hoverTracking {
+                removeTrackingArea(hoverTracking)
+            }
+            let area = NSTrackingArea(rect: .zero,
+                                      options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+                                      owner: self,
+                                      userInfo: nil)
+            addTrackingArea(area)
+            hoverTracking = area
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            super.mouseEntered(with: event)
+            hovered = true
+            needsDisplay = true
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            super.mouseExited(with: event)
+            hovered = false
+            needsDisplay = true
+        }
+
+        override func highlight(_ flag: Bool) {
+            super.highlight(flag)
+            needsDisplay = true
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            super.mouseUp(with: event)
+            restyle()
+            needsDisplay = true
+        }
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            restyle()
+            needsDisplay = true
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            let radius: CGFloat = 7
+            let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+                                    xRadius: radius,
+                                    yRadius: radius)
+            if isEnabled {
+                NSGradient(colors: [Theme.accentDeep, Theme.accent])?.draw(in: path,
+                                                                           angle: 90)
+                if isHighlighted {
+                    NSColor.black.withAlphaComponent(0.14).setFill()
+                    path.fill()
+                } else if hovered {
+                    NSColor.white.withAlphaComponent(0.10).setFill()
+                    path.fill()
+                }
+            } else {
+                NSColor.labelColor.withAlphaComponent(0.07).setFill()
+                path.fill()
+            }
+            super.draw(dirtyRect)
+        }
+
+        private func restyle() {
+            let text = title
+            let font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+            let color: NSColor = isEnabled ? .white : .secondaryLabelColor
+            applyingStyle = true
+            styledTitle = text
+            self.font = font
+            contentTintColor = color
+            attributedTitle = NSAttributedString(string: text, attributes: [
+                .font: font,
+                .foregroundColor: color,
             ])
-        return button
+            applyingStyle = false
+        }
     }
 
     /// Regular rounded push button.
