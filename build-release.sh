@@ -102,5 +102,7 @@ cat <<EOF
     或手动上传：https://github.aigens/peijue-chen/jj-type/releases/new
 EOF
 
-# open
-open "./apps/${VERSION}/"
+# open（publish-release.sh 传 NO_OPEN=1，发布流程里不需要弹 Finder）
+if [ "${NO_OPEN:-0}" != "1" ]; then
+  open "./apps/${VERSION}/"
+fi

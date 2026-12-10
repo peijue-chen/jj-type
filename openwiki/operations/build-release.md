@@ -27,9 +27,14 @@ xcodebuild -project jj-type.xcodeproj -scheme jj-type -configuration Debug build
 
 # Same build with the raw, unfiltered xcodebuild log (thousands of lines)
 VERBOSE=1 ./build-release.sh
+
+# One-shot publish: clean + pushed main → build → GitHub Release (DRY_RUN=1 = checks only)
+./publish-release.sh
 ```
 
 `build-release.sh` (`/build-release.sh`) builds a **universal binary (x86_64 + arm64)** via script-only `ARCHS="x86_64 arm64" ONLY_ACTIVE_ARCH=NO` overrides — `project.pbxproj` stays host-arch so Xcode dev builds remain fast. It uses `-destination 'generic/platform=macOS'` (required, otherwise "multiple matching destinations") and prints a readable filtered log by default: version banner, per-arch compile progress, signing, warnings/errors verbatim, elapsed time, and the product path — never `-quiet`, which makes a successful build look like nothing happened. Output goes to `apps/<version>/JJType.app` (version folder, not timestamp), plus a `JJType-<version>.zip` built with `ditto` for Release upload. **`apps/` is gitignored and the script deletes every other version folder**: each `.app` is ~13 MB, so committing them grew `.git` past 200 MB across 20 releases. Distribution is GitHub Release assets (`gh release create v<version> apps/<version>/JJType-<version>.zip`); never re-add `apps/` to git.
+
+**`publish-release.sh`** wraps that build for distribution: it aborts on a dirty working tree, a branch other than `main`, or a `main` that differs from `origin/main` (a Release tag points at a remote commit — shipping from unpushed code makes the download disagree with the repo), then builds with `NO_OPEN=1`, takes the Release notes from the `CHANGELOG.md` section of the current `MARKETING_VERSION`, and calls `gh release create v<version> <zip>` — or `gh release upload --clobber` when that tag already exists, so re-running is safe. Missing `gh` / not logged in is reported before the build starts. `DRY_RUN=1` runs only the git/auth checks.
 
 **Signing:** `CODE_SIGN_STYLE = Automatic` + `CODE_SIGN_IDENTITY = "Apple Development"` + personal `DEVELOPMENT_TEAM = 36RXHYW79N` (requires that team's cert on the machine). Publish/notarization is pending a channel decision — do not switch back to ad-hoc `-` without user approval.
 
