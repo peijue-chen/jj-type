@@ -239,13 +239,16 @@ macOS 会为每个 App 记住上次用的输入源，第三方输入法注册不
 
 ## 下载
 
-预编译版本放在仓库的 [apps/](apps/) 目录，按版本号分文件夹：
+预编译版本放在 **GitHub Releases**（仓库里不再提交 `.app` 二进制——每个版本约 13 MB，会让 git 仓库无限膨胀）：
 
-- 历史版本：浏览 [apps/](apps/) 目录
+- 最新版：<https://github.aigens/peijue-chen/jj-type/releases/latest>
+- 历史版本：<https://github.aigens/peijue-chen/jj-type/releases>
+
+下载对应版本的 `JJType-<版本号>.zip`，解压得到 `JJType.app`。
 
 ## 安装
 
-1. 从 [apps/](apps/) 取对应版本的 `JJType.app`；也可以运行 `./build-release.sh` 自行构建，产物同样输出到 `apps/<版本号>/JJType.app`。
+1. 从 [Releases](https://github.aigens/peijue-chen/jj-type/releases) 下载 `JJType-<版本号>.zip` 并解压；也可以运行 `./build-release.sh` 自行构建，产物在 `apps/<版本号>/JJType.app`（该目录不进 git，只保留最新版本）。
 2. 把 `JJType.app` 拖进 `/Applications`（**建议放这里**，否则「开机自启」会指向当前所在目录）。
 3. 双击打开。当前版本使用开发签名、尚未公证，首次打开如果被系统拦截，请到 **系统设置 → 隐私与安全性** 点「仍要打开」，或右键 App → 打开。
 

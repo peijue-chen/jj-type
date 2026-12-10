@@ -97,7 +97,9 @@ grammar correction via user-configured OpenAI-compatible endpoints.
 # Debug (shared scheme lives in jj-type.xcodeproj/xcshareddata/)
 xcodebuild -project jj-type.xcodeproj -scheme jj-type -configuration Debug build
 
-# Release + timestamped app copy → apps/JJType-<timestamp>.app (uses ./build derived data)
+# Release + versioned app copy → apps/<version>/JJType.app + .zip (uses ./build derived data)
+# apps/ is GITIGNORED (a .app is ~13 MB; committing them grew .git past 200 MB) —
+# publish the zip as a GitHub Release asset instead, never re-add apps/ to git.
 # build-release.sh produces a UNIVERSAL binary (x86_64 + arm64) via script-only ARCHS
 # overrides — pbxproj stays host-arch so Xcode dev builds remain fast.
 ./build-release.sh

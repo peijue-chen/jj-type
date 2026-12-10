@@ -1,6 +1,8 @@
-# Build outputs of build-release.sh
-# apps/ is committed on purpose: it is the download location for releases.
+# Build outputs of build-release.sh / build-debug.sh
+# apps/ is LOCAL ONLY: every release dropped a ~13 MB .app blob into history and
+# bloated the repo. Prebuilt binaries are published as GitHub Release assets instead.
 build/
+apps/
 
 # Xcode user state
 xcuserdata/
@@ -12,5 +14,3 @@ mode.json
 build-debug
 .build-debug
 .codebuddy
-# Local debug build output of build-debug.sh
-apps/debug/

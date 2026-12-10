@@ -74,7 +74,33 @@ echo "==> 复制产物…"
 mkdir -p "apps/${VERSION}"
 rm -rf "apps/${VERSION}/JJType.app"
 cp -R "$SRC" "apps/${VERSION}/JJType.app"
+
+# apps/ 只保留当前版本。该目录已进 .gitignore：每个版本的 .app 约 13 MB，
+# 提交进 git 会让仓库永久膨胀（发布改走 GitHub Release 附件）。
+# 本地同样不必堆旧版本——从 apps/ 拖哪个去安装很容易拖错。
+for old in apps/*/; do
+  [ -d "$old" ] || continue
+  name="$(basename "$old")"
+  case "$name" in
+    "$VERSION" | debug) continue ;;
+  esac
+  rm -rf "$old"
+  echo "   · 删除旧版本 apps/${name}"
+done
+
+# Release 附件只能挂文件，.app 是目录 → 顺便打一个 zip。
+ZIP="apps/${VERSION}/JJType-${VERSION}.zip"
+rm -f "$ZIP"
+ditto -c -k --sequesterRsrc --keepParent "apps/${VERSION}/JJType.app" "$ZIP"
 echo "Built: apps/${VERSION}/JJType.app ($((SECONDS - START))s)"
+
+cat <<EOF
+
+==> 发布（.app 不进 git，走 GitHub Release 附件）
+    gh release create v${VERSION} "${ZIP}" \\
+       --title "JJType ${VERSION}" --notes-file CHANGELOG.md
+    或手动上传：https://github.aigens/peijue-chen/jj-type/releases/new
+EOF
 
 # open
 open "./apps/${VERSION}/"

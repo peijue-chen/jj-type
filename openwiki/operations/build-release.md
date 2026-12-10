@@ -22,13 +22,14 @@ timestamp: "2026-12-07"
 xcodebuild -project jj-type.xcodeproj -scheme jj-type -configuration Debug build
 
 # Release + versioned app copy → apps/<version>/JJType.app (uses ./build derived data)
+# apps/ is gitignored — publish the zip as a GitHub Release asset instead
 ./build-release.sh
 
 # Same build with the raw, unfiltered xcodebuild log (thousands of lines)
 VERBOSE=1 ./build-release.sh
 ```
 
-`build-release.sh` (`/build-release.sh`) builds a **universal binary (x86_64 + arm64)** via script-only `ARCHS="x86_64 arm64" ONLY_ACTIVE_ARCH=NO` overrides — `project.pbxproj` stays host-arch so Xcode dev builds remain fast. It uses `-destination 'generic/platform=macOS'` (required, otherwise "multiple matching destinations") and prints a readable filtered log by default: version banner, per-arch compile progress, signing, warnings/errors verbatim, elapsed time, and the product path — never `-quiet`, which makes a successful build look like nothing happened. Output goes to `apps/<version>/JJType.app` (version folder, not timestamp).
+`build-release.sh` (`/build-release.sh`) builds a **universal binary (x86_64 + arm64)** via script-only `ARCHS="x86_64 arm64" ONLY_ACTIVE_ARCH=NO` overrides — `project.pbxproj` stays host-arch so Xcode dev builds remain fast. It uses `-destination 'generic/platform=macOS'` (required, otherwise "multiple matching destinations") and prints a readable filtered log by default: version banner, per-arch compile progress, signing, warnings/errors verbatim, elapsed time, and the product path — never `-quiet`, which makes a successful build look like nothing happened. Output goes to `apps/<version>/JJType.app` (version folder, not timestamp), plus a `JJType-<version>.zip` built with `ditto` for Release upload. **`apps/` is gitignored and the script deletes every other version folder**: each `.app` is ~13 MB, so committing them grew `.git` past 200 MB across 20 releases. Distribution is GitHub Release assets (`gh release create v<version> apps/<version>/JJType-<version>.zip`); never re-add `apps/` to git.
 
 **Signing:** `CODE_SIGN_STYLE = Automatic` + `CODE_SIGN_IDENTITY = "Apple Development"` + personal `DEVELOPMENT_TEAM = 36RXHYW79N` (requires that team's cert on the machine). Publish/notarization is pending a channel decision — do not switch back to ad-hoc `-` without user approval.
 
