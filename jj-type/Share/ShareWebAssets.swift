@@ -55,6 +55,16 @@ nonisolated enum ShareWebAssets {
     -webkit-font-smoothing: antialiased;
   }
   body.locked { overflow: hidden; }
+  /* The player owns every long-press (2x speed). iOS otherwise runs its own
+     text-selection gesture underneath, which shows the magnifier/loupe over
+     the video — also in element fullscreen. Scoping it to `locked` keeps the
+     browser pages selectable. */
+  body.locked, body.locked * {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-user-drag: none;
+  }
   button { font: inherit; color: inherit; }
   svg { display: block; }
 
@@ -343,6 +353,22 @@ nonisolated enum ShareWebAssets {
   .big-play svg { width: 30px; height: 30px; margin-left: 3px; }
   .big-play:active { transform: scale(.92); }
   .big-play.playing { opacity: 0; pointer-events: none; }
+  /* Skip ±10 s: large side buttons over the stage, like a phone player.
+     They fade with the rest of the chrome and never take the tap meant to
+     show the controls. */
+  .skip-btn {
+    position: absolute; top: 50%; transform: translateY(-50%); z-index: 2;
+    width: 58px; height: 58px; border-radius: 50%; border: 0;
+    background: rgba(15,18,26,.58); backdrop-filter: blur(8px);
+    color: #fff; display: grid; place-items: center; cursor: pointer;
+    transition: opacity .25s, transform .15s, background .15s;
+  }
+  .skip-btn svg { width: 27px; height: 27px; }
+  .skip-btn:active { transform: translateY(-50%) scale(.92); }
+  .skip-btn.back { left: max(16px, env(safe-area-inset-left)); }
+  .skip-btn.forward { right: max(16px, env(safe-area-inset-right)); }
+  .skip-btn.hidden { display: none; }
+  .player-shell.ui-hidden .skip-btn { opacity: 0; pointer-events: none; }
   .speed-chip {
     position: absolute; z-index: 4; top: 64px; right: 18px;
     background: rgba(124,92,255,.92); color: #fff; font-size: 12px;
@@ -372,7 +398,8 @@ nonisolated enum ShareWebAssets {
   .time { font-size: 11px; color: rgba(255,255,255,.8); min-width: 42px;
     text-align: center; font-variant-numeric: tabular-nums; }
   .seek {
-    flex: 1; height: 24px; appearance: none; -webkit-appearance: none;
+    flex: 1; height: 24px; margin: 0 8px;
+    appearance: none; -webkit-appearance: none;
     background: transparent; cursor: pointer;
   }
   .seek::-webkit-slider-runnable-track {
@@ -429,6 +456,11 @@ nonisolated enum ShareWebAssets {
     .nav { width: 36px; height: 52px; }
     .nav.prev { left: 8px; } .nav.next { right: 8px; }
     .player-controls { gap: 6px; padding-left: 10px; padding-right: 10px; }
+    .seek { margin: 0 4px; }
+    .skip-btn { width: 48px; height: 48px; }
+    .skip-btn svg { width: 23px; height: 23px; }
+    .skip-btn.back { left: max(10px, env(safe-area-inset-left)); }
+    .skip-btn.forward { right: max(10px, env(safe-area-inset-right)); }
     .time { min-width: 36px; font-size: 10px; }
     .topbar-inner { padding: 12px 14px; }
   }
@@ -456,7 +488,7 @@ nonisolated enum ShareWebAssets {
 <div class="overlay hidden" id="player">
   <div class="player-shell" id="player-shell">
     <div class="stage" id="player-stage">
-      <video id="player-video" playsinline preload="auto"></video>
+      <video id="player-video" playsinline preload="metadata"></video>
       <div class="buffering hidden" id="player-buffering"><div class="spinner"></div></div>
       <div class="audio-cover hidden" id="audio-cover">
         <div class="audio-art">♪</div>
@@ -471,6 +503,8 @@ nonisolated enum ShareWebAssets {
         </div>
       </div>
       <button class="big-play" id="player-big" title="播放"></button>
+      <button class="skip-btn back" id="player-back" title="后退 10 秒"></button>
+      <button class="skip-btn forward" id="player-forward" title="前进 10 秒"></button>
       <div class="speed-chip hidden" id="speed-chip">2× 快进</div>
       <div class="player-controls">
         <button class="pc-btn" id="pc-prev" title="上一个"></button>
@@ -514,6 +548,8 @@ const ICONS = {
   pause: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="7" y="5" width="3.6" height="14" rx="1.2"/><rect x="13.4" y="5" width="3.6" height="14" rx="1.2"/></svg>',
   prev: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M18 5.6v12.8c0 .8-.9 1.3-1.6.9l-9-6.4a1.1 1.1 0 0 1 0-1.8l9-6.4c.7-.4 1.6.1 1.6.9Z"/><rect x="5" y="5" width="2.4" height="14" rx="1.2"/></svg>',
   next: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="16.6" y="5" width="2.4" height="14" rx="1.2"/><path d="M6 5.6v12.8c0 .8.9 1.3 1.6.9l9-6.4a1.1 1.1 0 0 0 0-1.8l-9-6.4C6.9 4.3 6 4.8 6 5.6Z"/></svg>',
+  back10: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><text x="12" y="15" text-anchor="middle" font-size="7.6" font-weight="700" font-family="-apple-system,sans-serif" fill="currentColor" stroke="none">10</text></svg>',
+  forward10: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><text x="12" y="15" text-anchor="middle" font-size="7.6" font-weight="700" font-family="-apple-system,sans-serif" fill="currentColor" stroke="none">10</text></svg>',
   fullscreen: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5"/></svg>',
   download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0 4.5-4.5M12 15l-4.5-4.5"/><path d="M4.5 19.5h15"/></svg>',
   trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 7h15M9.5 7V4.8c0-.4.3-.8.8-.8h3.4c.5 0 .8.4.8.8V7"/><path d="M6.5 7l.8 12.2c0 .4.4.8.8.8h7.8c.4 0 .8-.4.8-.8L17.5 7"/><path d="M10 11v5M14 11v5"/></svg>',
@@ -556,7 +592,12 @@ const state = {
 const playerState = {
   hideTimer: null,
   longPressTimer: null,
-  longPressed: false
+  longPressed: false,
+  // The scrubber only previews while the finger is down; the actual seek is
+  // committed once on release. Seeking on every `input` opened a new Range
+  // request per pixel and made the thumb feel stuck.
+  seeking: false,
+  seekRatio: 0
 };
 
 // ---------- basics ----------
@@ -1177,6 +1218,9 @@ function loadMedia() {
   setBuffering(true);
   video.classList.toggle('hidden', isAudio);
   document.getElementById('audio-cover').classList.toggle('hidden', !isAudio);
+  document.getElementById('player-back').classList.toggle('hidden', isAudio);
+  document.getElementById('player-forward').classList.toggle('hidden', isAudio);
+  playerState.seeking = false;
   document.getElementById('audio-name').textContent = entry.name;
   document.getElementById('player-title').textContent =
     entry.name + (state.media.length > 1 ? '   ·   ' + (state.mediaIndex + 1) + ' / ' + state.media.length : '');
@@ -1202,10 +1246,21 @@ function updateProgress() {
   const duration = isFinite(video.duration) ? video.duration : 0;
   const current = isFinite(video.currentTime) ? video.currentTime : 0;
   const ratio = duration > 0 ? Math.min(1, current / duration) : 0;
-  if (!seek.matches(':active')) seek.value = String(Math.round(ratio * 1000));
-  seek.style.setProperty('--progress', (ratio * 100) + '%');
+  if (!playerState.seeking) {
+    seek.value = String(Math.round(ratio * 1000));
+    seek.style.setProperty('--progress', (ratio * 100) + '%');
+  }
   document.getElementById('pc-cur').textContent = fmtTime(current);
   document.getElementById('pc-dur').textContent = fmtTime(duration);
+}
+
+function skipBy(seconds) {
+  const video = document.getElementById('player-video');
+  const duration = isFinite(video.duration) ? video.duration : 0;
+  if (duration <= 0) return;
+  const target = Math.min(Math.max(0, video.currentTime + seconds), Math.max(0, duration - 0.05));
+  video.currentTime = target;
+  showControls();
 }
 
 function updatePlayIcon(isPlaying) {
@@ -1317,6 +1372,7 @@ function closeOverlays() {
     video.removeAttribute('src');
     video.load();
     endLongPress();
+    playerState.seeking = false;
     setBuffering(false);
     player.classList.add('hidden');
   }
@@ -1348,6 +1404,8 @@ function wireUI() {
   setIcon(document.getElementById('pc-fs'), 'fullscreen');
   setIcon(document.getElementById('pc-toggle'), 'play');
   setIcon(document.getElementById('player-big'), 'play');
+  setIcon(document.getElementById('player-back'), 'back10');
+  setIcon(document.getElementById('player-forward'), 'forward10');
 
   document.getElementById('lb-close').addEventListener('click', closeOverlays);
   document.getElementById('lb-prev').addEventListener('click', () => lightboxStep(-1));
@@ -1373,17 +1431,33 @@ function wireUI() {
   });
   document.getElementById('pc-prev').addEventListener('click', () => mediaStep(-1));
   document.getElementById('pc-next').addEventListener('click', () => mediaStep(1));
+  document.getElementById('player-back').addEventListener('click', () => skipBy(-10));
+  document.getElementById('player-forward').addEventListener('click', () => skipBy(10));
   document.getElementById('pc-toggle').addEventListener('click', togglePlay);
   document.getElementById('player-big').addEventListener('click', togglePlay);
   document.getElementById('pc-fs').addEventListener('click', toggleFullscreen);
 
   const seek = document.getElementById('pc-seek');
+  const commitSeek = () => {
+    if (!playerState.seeking) return;
+    const video = document.getElementById('player-video');
+    const duration = isFinite(video.duration) ? video.duration : 0;
+    playerState.seeking = false;
+    if (duration > 0) video.currentTime = playerState.seekRatio * duration;
+  };
   seek.addEventListener('input', () => {
     const video = document.getElementById('player-video');
-    if (!isFinite(video.duration) || video.duration <= 0) return;
-    const ratio = Number(seek.value) / 1000;
-    seek.style.setProperty('--progress', (ratio * 100) + '%');
-    video.currentTime = ratio * video.duration;
+    const duration = isFinite(video.duration) ? video.duration : 0;
+    if (duration <= 0) return;
+    playerState.seeking = true;
+    playerState.seekRatio = Number(seek.value) / 1000;
+    seek.style.setProperty('--progress', (playerState.seekRatio * 100) + '%');
+    document.getElementById('pc-cur').textContent =
+      fmtTime(playerState.seekRatio * duration);
+    showControls();
+  });
+  ['change', 'pointerup', 'pointercancel'].forEach(name => {
+    seek.addEventListener(name, commitSeek);
   });
 
   const video = document.getElementById('player-video');
@@ -1404,12 +1478,16 @@ function wireUI() {
     video.addEventListener(name, () => setBuffering(false));
   });
   video.addEventListener('waiting', () => { setBuffering(true); showControls(); });
+  video.addEventListener('seeking', () => setBuffering(true));
+  video.addEventListener('seeked', () => { setBuffering(false); updateProgress(); });
   video.addEventListener('error', () => setBuffering(false));
 
   // Long press = 2× speed, like a phone gallery. Listen on the WHOLE overlay
   // (not only the <video>): the letterboxed black bands belong to the player
   // background, and pressing there must speed up too.
   player.addEventListener('contextmenu', event => event.preventDefault());
+  player.addEventListener('selectstart', event => event.preventDefault());
+  player.addEventListener('dragstart', event => event.preventDefault());
   player.addEventListener('pointerdown', event => {
     if (event.target.closest('button, input, .player-controls, .player-head')) return;
     playerState.longPressed = false;
