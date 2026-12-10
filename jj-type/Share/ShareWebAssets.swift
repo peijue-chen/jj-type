@@ -369,6 +369,10 @@ nonisolated enum ShareWebAssets {
   .skip-btn.forward { right: max(16px, env(safe-area-inset-right)); }
   .skip-btn.hidden { display: none; }
   .player-shell.ui-hidden .skip-btn { opacity: 0; pointer-events: none; }
+  /* Sits above the <video> so iOS gesture recognizers never see the touch
+     target as a media element (that is what still raised the loupe in
+     fullscreen). All playback taps bubble to #player. */
+  .tap-shield { position: absolute; inset: 0; z-index: 1; background: transparent; }
   .speed-chip {
     position: absolute; z-index: 4; top: 64px; right: 18px;
     background: rgba(124,92,255,.92); color: #fff; font-size: 12px;
@@ -494,6 +498,7 @@ nonisolated enum ShareWebAssets {
         <div class="audio-art">♪</div>
         <div class="audio-name" id="audio-name"></div>
       </div>
+      <div class="tap-shield" id="player-shield"></div>
       <div class="player-head">
         <div class="player-title" id="player-title"></div>
         <div class="player-actions">
@@ -1249,8 +1254,8 @@ function updateProgress() {
   if (!playerState.seeking) {
     seek.value = String(Math.round(ratio * 1000));
     seek.style.setProperty('--progress', (ratio * 100) + '%');
+    document.getElementById('pc-cur').textContent = fmtTime(current);
   }
-  document.getElementById('pc-cur').textContent = fmtTime(current);
   document.getElementById('pc-dur').textContent = fmtTime(duration);
 }
 
@@ -1456,8 +1461,13 @@ function wireUI() {
       fmtTime(playerState.seekRatio * duration);
     showControls();
   });
-  ['change', 'pointerup', 'pointercancel'].forEach(name => {
-    seek.addEventListener(name, commitSeek);
+  seek.addEventListener('change', commitSeek);
+  // Finger slid off the slider before release: the range itself may never see
+  // the pointerup, which would leave `seeking` stuck and freeze the thumb.
+  // Deferred so a final input/change (iOS applies the last value on release)
+  // is applied before the seek is committed.
+  ['pointerup', 'pointercancel', 'touchend'].forEach(name => {
+    document.addEventListener(name, () => setTimeout(commitSeek, 0), true);
   });
 
   const video = document.getElementById('player-video');
@@ -1503,7 +1513,8 @@ function wireUI() {
   ['pointerup', 'pointercancel', 'pointerleave'].forEach(name => {
     player.addEventListener(name, endLongPress);
   });
-  video.addEventListener('click', () => {
+  player.addEventListener('click', event => {
+    if (event.target.closest('button, input, .player-controls, .player-head, .speed-chip')) return;
     if (playerState.longPressed) { playerState.longPressed = false; return; }
     togglePlay();
   });
