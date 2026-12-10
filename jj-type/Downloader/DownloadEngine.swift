@@ -47,7 +47,8 @@ actor DownloadEngine {
     private var lastSpeedBytes: Int64 = 0
     private var smoothedSpeed: Double = 0
 
-    // HLS path (sequential segments, no Range connections).
+    // HLS path (in-order commits with a bounded prefetch window, no Range
+    // connections).
     private var hlsSegments: [HLSSegment] = []
     private var hlsPlaylistURL: URL?
     private var hlsInitURL: URL?
@@ -560,6 +561,9 @@ actor DownloadEngine {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 60
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        // The system default of 6 per host would silently cap a 7–8 segment
+        // prefetch window on HTTP/1.1 servers.
+        configuration.httpMaximumConnectionsPerHost = 8
         let session = URLSession(configuration: configuration)
         hlsSession = session
         defer {
@@ -596,45 +600,99 @@ actor DownloadEngine {
             }
         }
 
+        // Bounded prefetch: HLS segments are independent requests, so the same
+        // "单任务连接数" setting that parallelizes Range downloads is used as
+        // the prefetch window here. Segments are still appended strictly in
+        // playlist order; at most `window` fetched segments are held in memory.
+        let requested = record.connections
+        let window = requested >= 1 ? min(requested, 8) : DownloadSettings.connections
+        var prefetches: [Int: Task<Data, Error>] = [:]
+        var nextFetch = hlsCompleted
+        defer {
+            for task in prefetches.values { task.cancel() }
+        }
+
+        func fillPrefetchWindow() {
+            while prefetches.count < window, nextFetch < hlsSegments.count {
+                let index = nextFetch
+                let segment = hlsSegments[index]
+                prefetches[index] = Task {
+                    try await self.fetchSegmentPaced(segment,
+                                                     session: session,
+                                                     generation: generation)
+                }
+                nextFetch += 1
+            }
+        }
+
         while hlsCompleted < hlsSegments.count {
             guard isCurrent() else { return }
-            let index = hlsCompleted
-            let segment = hlsSegments[index]
-            var attempt = 0
-            var appendedBytes = 0
-            var succeeded = false
-
-            while !succeeded {
+            fillPrefetchWindow()
+            guard let commitTask = prefetches[hlsCompleted] else { return }
+            let data: Data
+            do {
+                data = try await commitTask.value
+            } catch {
+                prefetches[hlsCompleted] = nil
                 guard isCurrent() else { return }
-                do {
-                    let data = try await fetchSegment(segment, session: session)
-                    guard isCurrent() else { return }
-                    appendedBytes = try appendHLS(data)
-                    succeeded = true
-                } catch {
-                    guard isCurrent() else { return }
-                    attempt += 1
-                    if attempt >= 3 {
-                        fail(DownloadError.taskFailed(
-                            "HLS 分片下载失败：\(error.localizedDescription)"))
-                        return
-                    }
-                    let delay = pow(2.0, Double(attempt - 1)) * 0.5
-                    try? await Task.sleep(for: .milliseconds(Int(delay * 1000)))
-                }
+                fail(DownloadError.taskFailed(
+                    "HLS 分片下载失败：\(error.localizedDescription)"))
+                return
+            }
+            prefetches[hlsCompleted] = nil
+            guard isCurrent() else { return }
+
+            do {
+                try appendHLS(data)
+            } catch {
+                fail(error)
+                return
             }
 
-            pieces.setComplete(index)
+            pieces.setComplete(hlsCompleted)
             hlsCompleted += 1
             completedPieces = hlsCompleted
             record.completedPieces = hlsCompleted
             record.downloadedBytes = hlsBytes
             counter.set(hlsBytes)
             commitHLSControl()
-            await paceHLS(bytes: appendedBytes, generation: generation)
+            // Pacing happens at fetch time (fetchSegmentPaced); the burst that
+            // can outrun the cap is bounded by the window because those slots
+            // hold their data until the in-order commit catches up.
         }
 
         if isCurrent() { finishHLS() }
+    }
+
+    /// One prefetched segment: network fetch, decrypt, retries and rate-limit
+    /// pacing. Runs concurrently with the other window slots.
+    private func fetchSegmentPaced(_ segment: HLSSegment,
+                                   session: URLSession,
+                                   generation: Int) async throws -> Data {
+        var attempt = 0
+        while true {
+            guard state == .running, generation == hlsGeneration else {
+                throw CancellationError()
+            }
+            do {
+                let data = try await fetchSegment(segment, session: session)
+                guard state == .running, generation == hlsGeneration else {
+                    throw CancellationError()
+                }
+                await paceHLS(bytes: data.count, generation: generation)
+                return data
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                guard state == .running, generation == hlsGeneration else {
+                    throw CancellationError()
+                }
+                attempt += 1
+                if attempt >= 3 { throw error }
+                let delay = pow(2.0, Double(attempt - 1)) * 0.5
+                try? await Task.sleep(for: .milliseconds(Int(delay * 1000)))
+            }
+        }
     }
 
     private func fetchSegment(_ segment: HLSSegment, session: URLSession) async throws -> Data {

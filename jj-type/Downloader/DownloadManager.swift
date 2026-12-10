@@ -197,6 +197,9 @@ final class DownloadManager {
         records[index].pieceCount = 0
         records[index].completedPieces = 0
         records[index].errorText = nil
+        // Re-downloading counts as a fresh task: it moves to the top of the
+        // list instead of keeping the original (old) position.
+        records[index].createdAt = Date()
         missingCompletedFiles.remove(id)
         // Drop the finished engine's snapshot too: the row prefers snapshot
         // state over record state, and a stale `.completed` one would keep

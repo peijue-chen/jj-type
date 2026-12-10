@@ -351,6 +351,8 @@ final class CardView: NSView {
 final class IconTileView: NSView {
     private let gradientLayer = CAGradientLayer()
     private let imageView = NSImageView()
+    private var currentSymbol = ""
+    private var currentColors: [NSColor] = []
 
     init(symbol: String, side: CGFloat, colors: [NSColor]) {
         super.init(frame: NSRect(x: 0, y: 0, width: side, height: side))
@@ -358,6 +360,8 @@ final class IconTileView: NSView {
         wantsLayer = true
         layer?.masksToBounds = true
 
+        currentSymbol = symbol
+        currentColors = colors
         gradientLayer.colors = colors.map(\.cgColor)
         gradientLayer.startPoint = CGPoint(x: 0.5, y: 1)
         gradientLayer.endPoint = CGPoint(x: 0.5, y: 0)
@@ -387,6 +391,20 @@ final class IconTileView: NSView {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    /// Swaps the glyph and gradient (download rows recolour per state without
+    /// rebuilding the tile every tick). No-ops when nothing changed.
+    func update(symbol: String, colors: [NSColor]) {
+        let colorsChanged = colors.count != currentColors.count
+            || !zip(colors, currentColors).allSatisfy { $0.isEqual($1) }
+        guard symbol != currentSymbol || colorsChanged else { return }
+        currentSymbol = symbol
+        currentColors = colors
+        gradientLayer.colors = colors.map(\.cgColor)
+        imageView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            ?? NSImage(systemSymbolName: "square.dashed",
+                       accessibilityDescription: nil)
+    }
 
     override func layout() {
         super.layout()

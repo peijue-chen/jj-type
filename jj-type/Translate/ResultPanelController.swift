@@ -32,9 +32,9 @@ final class ResultPanelController: NSObject {
     private var correctedHeightConstraint: NSLayoutConstraint?
     private var translationHeightConstraint: NSLayoutConstraint?
     private static let maxBlockHeight: CGFloat = 240
-    private let replaceButton = NSButton(title: "替换原文", target: nil, action: nil)
-    private let copyButton = NSButton(title: "复制", target: nil, action: nil)
-    private let closeButton = NSButton(title: "关闭", target: nil, action: nil)
+    private let replaceButton = Theme.primaryButton("替换原文")
+    private let copyButton = Theme.button("复制")
+    private let closeButton = Theme.button("关闭")
     /// AI quick-action chips (built-ins + custom), shown in the result state.
     private let actionsRow = NSStackView()
 
@@ -404,18 +404,6 @@ final class ResultPanelController: NSObject {
     private func configureActionButton(_ button: NSButton, action: Selector) {
         button.target = self
         button.action = action
-        button.bezelStyle = .rounded
-        button.controlSize = .regular
-        // The replace action is the emphasis of the result state — accent fill.
-        if button === replaceButton {
-            button.bezelColor = Theme.accent
-            button.attributedTitle = NSAttributedString(
-                string: button.title,
-                attributes: [
-                    .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-                    .foregroundColor: NSColor.white,
-                ])
-        }
     }
 
     private func setState(_ state: PanelState) {

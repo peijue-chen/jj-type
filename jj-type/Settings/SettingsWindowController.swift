@@ -1203,8 +1203,9 @@ final class SettingsWindowController: NSWindowController {
         card.content.addArrangedSubview(makeSectionHeader("下载设置"))
         card.content.addArrangedSubview(formGrid)
         card.content.addArrangedSubview(
-            makeHint("HTTP(S) 直链会按分段多连接下载（需要服务器支持 Range），"
-                     + "HLS 播放列表（.m3u8）自动识别、按分段顺序下载。"
+            makeHint("HTTP(S) 直链会按分段多连接下载（需要服务器支持 Range）；"
+                     + "HLS 播放列表（.m3u8）自动识别，连接数同时作为分片并发预取数，"
+                     + "下载后按顺序合并。"
                      + "连接数与同时任务数对之后新开始的任务生效；限速对所有任务立即生效。"))
         return makePage([card])
     }

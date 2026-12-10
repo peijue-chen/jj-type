@@ -12,3 +12,5 @@ mode.json
 build-debug
 .build-debug
 .codebuddy
+# Local debug build output of build-debug.sh
+apps/debug/

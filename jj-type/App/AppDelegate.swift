@@ -152,7 +152,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Re-scan when the app is activated: the user may have just installed
         // or enabled the target IME in System Settings. A status change fires
         // onChanged, which rebuilds the menu. Async hop, not assumeIsolated —
-        // see InputSourceKeeper.installObserversIfNeeded().
+        // see InputSourceKeeper.installObserversIfNeeded(). The menu is also
+        // rebuilt here because its permission rows are conditional: a grant
+        // made in System Settings must drop its guide row on the way back.
         NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
@@ -160,6 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.inputSourceKeeper.refreshStatus()
+                self?.rebuildStatusMenu()
             }
         }
 
@@ -404,20 +407,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         defer { isRebuildingStatusMenu = false }
         let menu = NSMenu()
 
-        if settingsStore.providers.isEmpty {
-            let item = NSMenuItem(title: "尚未配置 AI 服务", action: nil, keyEquivalent: "")
-            item.isEnabled = false
-            menu.addItem(item)
-        } else {
-            for provider in settingsStore.providers {
-                let item = NSMenuItem(title: provider.name, action: #selector(selectProvider(_:)),
-                                      keyEquivalent: "")
-                item.target = self
-                item.representedObject = provider.id
-                item.state = provider.id == settingsStore.activeProviderId ? .on : .off
-                menu.addItem(item)
-            }
-        }
+        menu.addItem(aiProviderMenuItem())
 
         menu.addItem(.separator())
         menu.addItem(withTitle: "启动器  \(settingsStore.launcherHotkey.displayText)",
@@ -434,14 +424,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                      action: #selector(openColorPicker), keyEquivalent: "").target = self
         menu.addItem(withTitle: "剪贴板历史  \(settingsStore.clipboardHotkey.displayText)",
                      action: #selector(openClipboardHistory), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "二维码  \(settingsStore.qrCodeHotkey.displayText)",
-                     action: #selector(openQRWindow), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "开发工具  \(settingsStore.devToolHotkey.displayText)",
-                     action: #selector(openDevToolWindow), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "下载器  \(settingsStore.downloaderHotkey.displayText)",
-                     action: #selector(openDownloaderWindow), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "清理  \(settingsStore.cleanerHotkey.displayText)",
-                     action: #selector(openCleanerWindow), keyEquivalent: "").target = self
+        menu.addItem(moreToolsMenuItem())
         menu.addItem(windowMenuItem())
         menu.addItem(keepAwakeMenuItem())
         menu.addItem(inputSourceMenuItem())
@@ -470,10 +453,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
         menu.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: ",").target = self
-        menu.addItem(withTitle: "辅助功能权限引导", action: #selector(openAccessibilityGuide),
-                     keyEquivalent: "").target = self
-        menu.addItem(withTitle: "屏幕录制权限引导", action: #selector(openScreenCaptureGuide),
-                     keyEquivalent: "").target = self
+        // Guides appear only while their grant is missing, so an authorized
+        // machine gets a clean menu. Automation has no silent preflight (any
+        // check is a live probe that may prompt), so its row always stays.
+        if !AccessibilityPermission.isGranted {
+            menu.addItem(withTitle: "辅助功能权限引导", action: #selector(openAccessibilityGuide),
+                         keyEquivalent: "").target = self
+        }
+        if !ScreenCapturePermission.isGranted {
+            menu.addItem(withTitle: "屏幕录制权限引导", action: #selector(openScreenCaptureGuide),
+                         keyEquivalent: "").target = self
+        }
         menu.addItem(withTitle: "自动化权限引导", action: #selector(openAutomationGuide),
                      keyEquivalent: "").target = self
         menu.addItem(.separator())
@@ -678,7 +668,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// AI provider entry: flat when there is nothing to choose from (no
+    /// provider, or exactly one), a submenu titled with the active provider
+    /// once picking actually matters.
+    private func aiProviderMenuItem() -> NSMenuItem {
+        let providers = settingsStore.providers
+        guard let first = providers.first else {
+            let item = NSMenuItem(title: "尚未配置 AI 服务", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            return item
+        }
+        if providers.count == 1 {
+            return providerMenuItem(first)
+        }
+        let active = settingsStore.activeProvider
+        let parent = NSMenuItem(title: active.map { "AI 服务  \($0.name)" } ?? "AI 服务",
+                                action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        for provider in providers {
+            submenu.addItem(providerMenuItem(provider))
+        }
+        parent.submenu = submenu
+        return parent
+    }
+
+    private func providerMenuItem(_ provider: ProviderConfig) -> NSMenuItem {
+        let item = NSMenuItem(title: provider.name, action: #selector(selectProvider(_:)),
+                              keyEquivalent: "")
+        item.target = self
+        item.representedObject = provider.id
+        item.state = provider.id == settingsStore.activeProviderId ? .on : .off
+        return item
+    }
+
     // MARK: - Window tiling
+
+    /// 「更多工具」submenu: low-frequency tools stay one hop away so the
+    /// top-level menu does not grow a row per future tool.
+    private func moreToolsMenuItem() -> NSMenuItem {
+        let parent = NSMenuItem(title: "更多工具", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        let entries: [(String, Hotkey, Selector)] = [
+            ("二维码", settingsStore.qrCodeHotkey, #selector(openQRWindow)),
+            ("下载器", settingsStore.downloaderHotkey, #selector(openDownloaderWindow)),
+            ("清理", settingsStore.cleanerHotkey, #selector(openCleanerWindow)),
+            ("开发工具", settingsStore.devToolHotkey, #selector(openDevToolWindow)),
+        ]
+        for (title, hotkey, action) in entries {
+            submenu.addItem(withTitle: "\(title)  \(hotkey.displayText)",
+                            action: action, keyEquivalent: "").target = self
+        }
+        parent.submenu = submenu
+        return parent
+    }
 
     /// 「窗口」submenu: every tiling action is reachable by click (the menu is
     /// the discoverable half of the shortcut pair), with its live binding.

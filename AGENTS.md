@@ -104,6 +104,11 @@ xcodebuild -project jj-type.xcodeproj -scheme jj-type -configuration Debug build
 
 # Same build with the raw, unfiltered xcodebuild log (thousands of lines)
 VERBOSE=1 ./build-release.sh
+
+# Fast local iteration: Debug config, host arch only, incremental → apps/debug/JJType.app
+# (Release is wholemodule + x86_64+arm64, so any one-file change recompiles everything:
+#  measured ~53 s vs ~6 s here; use release only when producing a distributable build)
+./build-debug.sh
 ```
 
 `build-release.sh` prints a readable log by default (version banner, per-arch
