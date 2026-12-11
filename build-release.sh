@@ -98,6 +98,7 @@ cat <<EOF
 
 ==> 发布（.app 不进 git，走 GitHub Release 附件）
     gh release create v${VERSION} "${ZIP}" \\
+    
        --title "JJType ${VERSION}" --notes "见 CHANGELOG.md 的 ${VERSION} 段落"
     或手动上传：https://github.aigens/peijue-chen/jj-type/releases/new
 EOF
