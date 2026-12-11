@@ -94,16 +94,15 @@ rm -f "$ZIP"
 ditto -c -k --sequesterRsrc --keepParent "apps/${VERSION}/JJType.app" "$ZIP"
 echo "Built: apps/${VERSION}/JJType.app ($((SECONDS - START))s)"
 
-cat <<EOF
+# 单独跑构建时：打印发布指引并打开产物目录。
+# publish-release.sh 传 NO_OPEN=1 —— 它自己会上传，也不需要弹 Finder。
+if [ "${NO_OPEN:-0}" != "1" ]; then
+  cat <<EOF
 
 ==> 发布（.app 不进 git，走 GitHub Release 附件）
-    gh release create v${VERSION} "${ZIP}" \\
-    
-       --title "JJType ${VERSION}" --notes "见 CHANGELOG.md 的 ${VERSION} 段落"
-    或手动上传：https://github.com/peijue-chen/jj-type/releases/new
+    推荐：./publish-release.sh   # 检查 git → 构建 → 上传，一条命令
+    手动：gh release create v${VERSION} "${ZIP}" --title "JJType ${VERSION}"
+    网页：https://github.com/peijue-chen/jj-type/releases/new
 EOF
-
-# open（publish-release.sh 传 NO_OPEN=1，发布流程里不需要弹 Finder）
-if [ "${NO_OPEN:-0}" != "1" ]; then
   open "./apps/${VERSION}/"
 fi
