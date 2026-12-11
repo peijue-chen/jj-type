@@ -1,0 +1,182 @@
+# 知识卡导出索引文件
+schema_version: 1
+locale: zh-CN
+branch: main
+nodes_managed: true
+exported_at: "2026-12-10T11:16:08Z"
+modules:
+    "":
+        dir_name: JJType macOS 菜单栏效率工具（仓库根）
+        title: JJType macOS 菜单栏效率工具（仓库根）
+        scope:
+            - README.md
+            - .gitignore
+            - AGENTS.md
+            - CLAUDE.md
+            - build-debug.sh
+            - build-release.sh
+            - openwiki.sh
+            - openwiki/
+            - build-support/
+            - CHANGELOG.md
+        source_files: []
+        children:
+            - app_entry
+            - cleaner
+            - core
+            - downloader
+            - launcher
+            - net_watch
+            - permissions
+            - screen_capture
+            - settings
+            - share
+            - tools
+            - translate
+            - vault
+        depends_on: []
+        related_to: []
+    app_entry:
+        dir_name: 应用启动与菜单栏生命周期入口
+        title: 应用启动与菜单栏生命周期入口
+        scope:
+            - jj-type/App/
+            - jj-type/Info.plist
+        source_files: []
+        children: []
+        depends_on: []
+        related_to:
+            - path: launcher
+            - path: net_watch
+            - path: screen_capture
+            - path: settings
+            - path: share
+            - path: tools
+            - path: translate
+            - path: vault
+    cleaner:
+        dir_name: JJType 清理模块（Cleaner）
+        title: JJType 清理模块（Cleaner）
+        scope:
+            - jj-type/Cleaner/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to:
+            - path: core
+    core:
+        dir_name: JJType 核心服务层（AI 客户端、设置持久化与系统能力）
+        title: JJType 核心服务层（AI 客户端、设置持久化与系统能力）
+        scope:
+            - jj-type/Core/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to:
+            - path: cleaner
+    downloader:
+        dir_name: 分段下载与 HLS 流媒体下载引擎
+        title: 分段下载与 HLS 流媒体下载引擎
+        scope:
+            - jj-type/Downloader/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to:
+            - path: settings
+    launcher:
+        dir_name: Alfred 风格全局启动器与 Finder 终端入口
+        title: Alfred 风格全局启动器与 Finder 终端入口
+        scope:
+            - jj-type/Launcher/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to:
+            - path: app_entry
+    net_watch:
+        dir_name: 网络守护（NetWatch）模块
+        title: 网络守护（NetWatch）模块
+        scope:
+            - jj-type/NetWatch/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to:
+            - path: app_entry
+            - path: settings
+    permissions:
+        dir_name: macOS 系统权限探测与引导窗口
+        title: macOS 系统权限探测与引导窗口
+        scope:
+            - jj-type/Permissions/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to: []
+    screen_capture:
+        dir_name: 屏幕截图与录屏子系统
+        title: 屏幕截图与录屏子系统
+        scope:
+            - jj-type/ScreenCapture/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to:
+            - path: app_entry
+    settings:
+        dir_name: 设置窗口与全局快捷键录制视图
+        title: 设置窗口与全局快捷键录制视图
+        scope:
+            - jj-type/Settings/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to:
+            - path: app_entry
+            - path: downloader
+            - path: net_watch
+    share:
+        dir_name: 局域网共享服务（LAN Share）
+        title: 局域网共享服务（LAN Share）
+        scope:
+            - jj-type/Share/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to:
+            - path: app_entry
+            - path: vault
+    tools:
+        dir_name: JJType 开发者工具集（⌥J_⌥Q_⌥P 等辅助窗口）
+        title: JJType 开发者工具集（⌥J/⌥Q/⌥P 等辅助窗口）
+        scope:
+            - jj-type/Tools/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to:
+            - path: app_entry
+            - path: translate
+    translate:
+        dir_name: 翻译输入窗口与结果浮层 UI
+        title: 翻译输入窗口与结果浮层 UI
+        scope:
+            - jj-type/Translate/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to:
+            - path: app_entry
+            - path: tools
+    vault:
+        dir_name: AES-256 APFS 保险箱（Vault）管理模块
+        title: AES-256 APFS 保险箱（Vault）管理模块
+        scope:
+            - jj-type/Vault/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to:
+            - path: app_entry
+            - path: share

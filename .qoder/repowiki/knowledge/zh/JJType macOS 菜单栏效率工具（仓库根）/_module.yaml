@@ -1,0 +1,17 @@
+schema_version: 1
+module_path: ""
+title: JJType macOS 菜单栏效率工具（仓库根）
+scope:
+    - README.md
+    - .gitignore
+    - AGENTS.md
+    - CLAUDE.md
+    - build-debug.sh
+    - build-release.sh
+    - openwiki.sh
+    - openwiki/
+    - build-support/
+    - CHANGELOG.md
+source_files: []
+depends_on: []
+related_to: []

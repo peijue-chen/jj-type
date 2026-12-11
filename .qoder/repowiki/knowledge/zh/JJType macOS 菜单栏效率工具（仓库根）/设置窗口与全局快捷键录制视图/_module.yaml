@@ -1,0 +1,11 @@
+schema_version: 1
+module_path: settings
+title: 设置窗口与全局快捷键录制视图
+scope:
+    - jj-type/Settings/
+source_files: []
+depends_on: []
+related_to:
+    - path: app_entry
+    - path: downloader
+    - path: net_watch

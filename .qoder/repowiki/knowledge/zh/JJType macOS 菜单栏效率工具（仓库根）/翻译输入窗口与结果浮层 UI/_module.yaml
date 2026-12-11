@@ -1,0 +1,10 @@
+schema_version: 1
+module_path: translate
+title: 翻译输入窗口与结果浮层 UI
+scope:
+    - jj-type/Translate/
+source_files: []
+depends_on: []
+related_to:
+    - path: app_entry
+    - path: tools

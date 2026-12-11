@@ -1,0 +1,10 @@
+schema_version: 1
+module_path: tools
+title: JJType 开发者工具集（⌥J/⌥Q/⌥P 等辅助窗口）
+scope:
+    - jj-type/Tools/
+source_files: []
+depends_on: []
+related_to:
+    - path: app_entry
+    - path: translate
