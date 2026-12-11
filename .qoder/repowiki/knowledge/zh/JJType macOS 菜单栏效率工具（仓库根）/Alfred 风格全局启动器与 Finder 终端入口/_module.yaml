@@ -1,9 +1,0 @@
-schema_version: 1
-module_path: launcher
-title: Alfred 风格全局启动器与 Finder 终端入口
-scope:
-    - jj-type/Launcher/
-source_files: []
-depends_on: []
-related_to:
-    - path: app_entry

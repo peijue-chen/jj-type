@@ -1,9 +1,0 @@
-schema_version: 1
-module_path: cleaner
-title: JJType 清理模块（Cleaner）
-scope:
-    - jj-type/Cleaner/
-source_files: []
-depends_on: []
-related_to:
-    - path: core

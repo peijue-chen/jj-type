@@ -1,8 +1,0 @@
-schema_version: 1
-module_path: permissions
-title: macOS 系统权限探测与引导窗口
-scope:
-    - jj-type/Permissions/
-source_files: []
-depends_on: []
-related_to: []

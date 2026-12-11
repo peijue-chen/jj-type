@@ -1,9 +1,0 @@
-schema_version: 1
-module_path: downloader
-title: 分段下载与 HLS 流媒体下载引擎
-scope:
-    - jj-type/Downloader/
-source_files: []
-depends_on: []
-related_to:
-    - path: settings

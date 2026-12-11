@@ -14,3 +14,6 @@ mode.json
 build-debug
 .build-debug
 .codebuddy
+
+# Qoder 自动生成的仓库百科（生成物，本地保留不提交）
+.qoder/repowiki

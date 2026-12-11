@@ -1,9 +1,0 @@
-schema_version: 1
-module_path: core
-title: JJType 核心服务层（AI 客户端、设置持久化与系统能力）
-scope:
-    - jj-type/Core/
-source_files: []
-depends_on: []
-related_to:
-    - path: cleaner
