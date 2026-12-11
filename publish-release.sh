@@ -9,6 +9,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# gh 在 TTY 下默认把输出交给 less，脚本会永远停在 (END) 等按键 —— 必须禁用分页。
+export GH_PAGER=cat
+export GH_NO_UPDATE_NOTIFIER=1
+
 VERSION="$(grep -m1 'MARKETING_VERSION' jj-type.xcodeproj/project.pbxproj \
   | sed -E 's/.*MARKETING_VERSION = ([^;]+);.*/\1/' | tr -d '\r')"
 if [ -z "$VERSION" ]; then
