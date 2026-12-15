@@ -378,7 +378,8 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         card.content.addArrangedSubview(fieldExplanation("恢复通知",
             "任何一次中断结束（断链自行恢复、切到备用网络、或 VPN 自己重新连上）都会在探测到恢复的**那一次检查**里立刻发一条「网络已恢复」，"
             + "不等 VPN 重启 / App 启动完成 —— 那一步较慢，之前正是它把恢复通知拖到了网络已经可用之后。"
-            + "中断时长小于「恢复通知最小中断」不单独通知，避免 VPN 抖动十几秒就刷一条。"))
+            + "整个网络断开（断网）无论持续多久，恢复后都会通知。"
+            + "「恢复通知最小中断」只过滤 VPN / 网页登录的短抖动：中断时长小于该值时不单独通知，避免 VPN 抖动十几秒就刷一条。"))
         card.content.addArrangedSubview(fieldExplanation("心跳通知",
             "开启后，只要网络正常，每隔「心跳间隔」就发一条「守护进程仍在运行」的通知，用来确认守护没有悄悄退出。"
             + "默认 7200 秒（2 小时）。它借用正常的探测节奏，不额外开定时器，所以实际间隔可能比设定值多出一个检查间隔。"

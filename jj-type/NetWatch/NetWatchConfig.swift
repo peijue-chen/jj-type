@@ -59,8 +59,8 @@ struct NetWatchConfig: Equatable {
     var notifyOnSuccess: Bool = true
     var notifyOnFailure: Bool = true
     /// Minimum degraded duration before a "网络已恢复" notice is sent for an
-    /// incident that never reached the switch/VPN chain (link back within the
-    /// 断网判定 threshold, or the tunnel reconnecting on its own).
+    /// incident that never reached the switch/VPN chain (the tunnel reconnecting
+    /// on its own, or a captive portal being cleared).
     ///
     /// Without a floor the watchdog would post a message every time the VPN
     /// hiccuped: a real netwatch.log showed ten 15-30 s `localOnly` blips in a
@@ -68,7 +68,9 @@ struct NetWatchConfig: Equatable {
     /// human would notice, the moment it ends.
     ///
     /// Incidents that DID reach the switch chain always report their recovery
-    /// (they were already announced by a switch failure message).
+    /// (they were already announced by a switch failure message). A real link
+    /// outage (`noLink`) is also ALWAYS reported on recovery, regardless of this
+    /// floor — it is a full network drop, not a tunnel blip.
     var recoveryNoticeMinSeconds: Int = 60
 
     // MARK: - Heartbeat

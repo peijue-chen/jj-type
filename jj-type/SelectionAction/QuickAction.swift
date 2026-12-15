@@ -62,9 +62,11 @@ enum QuickActionCatalog {
             id: QuickAction.fixedId(4),
             name: "纠正",
             prompt: """
-            Correct the grammar, spelling and punctuation of the following text while \
-            keeping the original language, meaning and wording. Do not expand or rewrite. \
-            Output ONLY the corrected text, nothing else:
+            Fix the grammar, spelling and punctuation of the following text while \
+            keeping the original language and meaning. Also fix phrasing that is \
+            grammatically valid but awkward or unnatural — rewrite it the way a native \
+            speaker would say it. Do not add information or expand. Output ONLY the \
+            corrected text, nothing else:
             {text}
             """
         ),
@@ -100,4 +102,13 @@ enum QuickActionCatalog {
     static var builtInIds: Set<UUID> {
         Set(builtIns.map(\.id))
     }
+
+    /// Shipped defaults that have since been replaced. A persisted built-in
+    /// prompt still equal to one of these was never edited, so SettingsStore
+    /// upgrades it in place; a prompt the user changed never matches and stays.
+    static let legacyPrompts: [UUID: [String]] = [
+        QuickAction.fixedId(4): [
+            "Correct the grammar, spelling and punctuation of the following text while keeping the original language, meaning and wording. Do not expand or rewrite. Output ONLY the corrected text, nothing else:\n{text}",
+        ],
+    ]
 }

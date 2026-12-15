@@ -584,6 +584,14 @@ final class NetWatchService {
                 // It fires on the very tick that detected the recovery, which
                 // is what 「恢复后马上有通知」 means — these incidents used to
                 // be completely silent.
+                //
+                // The 恢复通知最小中断 floor exists ONLY for tunnel / portal
+                // blips (a short `localOnly` or captive-portal visit). A real
+                // link outage (`outage > 0` means `.noLink` was seen since the
+                // anchors were cleared, i.e. `outageStart` was set on a
+                // no-link tick) ALWAYS reports its recovery — a measured 32 s
+                // no-link outage (2026-12-15 10:29) fell under the 60 s floor
+                // and went silent, which is exactly what the user reported.
                 if let inheritedOutage {
                     // The outage ended while the previous process was gone: no
                     // tick saw the transition, so this first healthy probe is
@@ -593,7 +601,8 @@ final class NetWatchService {
                     sendStartupRecoveryNotice(config: config,
                                               anchor: inheritedOutage,
                                               detail: connectivity.detail)
-                } else if justRecovered, downSeconds >= config.recoveryNoticeMinSeconds {
+                } else if justRecovered,
+                          outage > 0 || downSeconds >= config.recoveryNoticeMinSeconds {
                     sendRecoveryNotice(config: config,
                                        seconds: downSeconds,
                                        result: outage > 0

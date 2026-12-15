@@ -43,7 +43,7 @@ enum PromptBuilder {
                 // grammar/style rewriting stays ⌥E's job (correctAndTranslate).
                 return jsonRule + """
 
-                Task: translate the English text into Chinese → "translation".
+                Task: translate the English text into natural, idiomatic Chinese → "translation".
                 Spelling: fix ONLY misspelled words and typos in the source. Do NOT
                 rephrase, restructure or change the wording — keep the author's
                 sentence as-is apart from the misspelled words. Put the repaired
@@ -53,13 +53,15 @@ enum PromptBuilder {
             case .chinese, .mixed:
                 return jsonRule + """
 
-                Task: translate the text into natural English → "translation".
+                Task: translate the text into natural, idiomatic English → "translation".
+                Write what a native speaker would say — not a word-for-word translation —
+                and do not add information the source does not contain.
                 "corrected" must be an empty string "".
                 """
             case .other:
                 return jsonRule + """
 
-                Task: translate the text into Chinese → "translation".
+                Task: translate the text into natural, idiomatic Chinese → "translation".
                 "corrected" must be an empty string "".
                 """
             }
@@ -68,17 +70,24 @@ enum PromptBuilder {
             case .english:
                 return jsonRule + """
 
-                Task: the input is English. First fix grammar and spelling mistakes
-                (keep the meaning and the original language, do not expand) → "corrected".
+                Task: the input is English. Rewrite it into correct, natural English →
+                "corrected". Fix grammar and spelling mistakes, AND phrasing that is
+                grammatically valid but awkward or unnatural — say what the author
+                intended the way a native speaker would (e.g. "the ticket need to find
+                BE team to check" → "the BE team needs to check this ticket"). Keep the
+                meaning, tone and key terms; do not add information, do not expand.
                 Then translate the corrected English into Chinese → "translation".
-                If the original text has no mistakes, "corrected" equals the original.
+                If the original text is already correct and natural, "corrected" equals
+                the original.
                 """
             case .chinese, .mixed:
                 return jsonRule + """
 
                 Task: the input is Chinese (or mixed Chinese and English). Skip grammar
                 correction: "corrected" must be an empty string "".
-                Translate the text into natural English → "translation".
+                Translate the text into natural, idiomatic English → "translation".
+                Write what a native speaker would say — not a word-for-word translation —
+                and do not add information the source does not contain.
                 """
             case .other:
                 return jsonRule + """
@@ -96,7 +105,7 @@ enum PromptBuilder {
         case .translate:
             return "Translate the following text (fix spelling mistakes first when the source is English):\n\(text)"
         case .correctAndTranslate:
-            return "Process the following text (correct grammar, then translate):\n\(text)"
+            return "Process the following text (correct and naturalize English input, then translate):\n\(text)"
         }
     }
 
