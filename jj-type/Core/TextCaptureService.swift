@@ -9,7 +9,11 @@
 //  query with the default 6 s global timeout stalled the whole UI when the
 //  target app was busy — the "hotkey fails to open the window" bug). Only when
 //  AX itself is unavailable does the legacy snapshot → ⌘C → changeCount-poll
-//  fallback run (main queue, bounded ticks).
+//  fallback run (main queue, bounded ticks). That synthetic ⌘C waits for the
+//  hotkey's physical modifiers to be released first — while ⌥ is still down
+//  the target app receives ⌥⌘C instead of ⌘C and copies nothing, which made
+//  hotkey captures time out on apps that need the fallback (browsers /
+//  Electron) even though a manual ⌘C worked.
 //
 //  ClipboardPolicy decides whether that fallback may keep what it copied:
 //  explicit user commands (hotkeys) keep it, while PASSIVE detection (the
@@ -50,6 +54,10 @@ final class TextCaptureService {
     }
 
     private let pollInterval: TimeInterval = 0.02
+    private let modifierPollInterval: TimeInterval = 0.015
+    private let modifierReleaseTimeout: TimeInterval = 0.6
+    private static let shortcutModifiers: CGEventFlags = [.maskCommand, .maskAlternate,
+                                                           .maskControl, .maskShift]
     private let axQueue = DispatchQueue(label: "com.aigens.jj-type.axcapture", qos: .userInitiated)
     /// Bounds every AX IPC round-trip so a busy target app cannot stall us.
     private let axTimeout: TimeInterval = 1.2
@@ -135,30 +143,52 @@ final class TextCaptureService {
     private func legacyClipboardCapture(timeout: TimeInterval,
                                         policy: ClipboardPolicy,
                                         completion: @escaping @MainActor (Result<String, CaptureError>) -> Void) {
-        let pasteboard = NSPasteboard.general
-        // Snapshot BEFORE the synthetic ⌘C: this is what `restore` puts back.
-        let snapshot = policy == .restore ? PasteboardSnapshot(pasteboard) : nil
-        if policy == .restore {
-            // Keep the transient write (and its restore) out of the clipboard
-            // history — the user never asked to copy anything.
-            ClipboardHistoryService.shared.beginTransientCapture()
-        }
-        let previousCount = pasteboard.changeCount
-
-        postCommandC()
-
-        let deadline = Date().addingTimeInterval(timeout)
-        pollPasteboard(pasteboard, previousCount: previousCount, deadline: deadline) { [weak self] result, raw, count in
-            if let snapshot {
-                let restored = self?.restoreIfUntouched(snapshot, raw: raw, count: count,
-                                                        previousCount: previousCount,
-                                                        pasteboard: pasteboard) ?? false
-                // More than one write inside the window = the user (or another
-                // app) copied too: that copy is real, so let the recorder keep it.
-                ClipboardHistoryService.shared.endTransientCapture(
-                    recordCurrent: !restored && count > previousCount + 1)
+        // Hotkey-triggered captures fire on keyDown, while the hotkey's own
+        // modifiers are still physically held. Posting ⌘C then reaches the
+        // target app as ⌥⌘C (or similar) and copies nothing — the capture
+        // then timed out even though the selection was perfectly valid.
+        waitForModifiersReleased(until: Date().addingTimeInterval(modifierReleaseTimeout)) {
+            let pasteboard = NSPasteboard.general
+            // Snapshot BEFORE the synthetic ⌘C: this is what `restore` puts back.
+            let snapshot = policy == .restore ? PasteboardSnapshot(pasteboard) : nil
+            if policy == .restore {
+                // Keep the transient write (and its restore) out of the
+                // clipboard history — the user never asked to copy anything.
+                ClipboardHistoryService.shared.beginTransientCapture()
             }
-            completion(result)
+            let previousCount = pasteboard.changeCount
+
+            self.postCommandC()
+
+            let deadline = Date().addingTimeInterval(timeout)
+            self.pollPasteboard(pasteboard, previousCount: previousCount, deadline: deadline) { [weak self] result, raw, count in
+                if let snapshot {
+                    let restored = self?.restoreIfUntouched(snapshot, raw: raw, count: count,
+                                                            previousCount: previousCount,
+                                                            pasteboard: pasteboard) ?? false
+                    // More than one write inside the window = the user (or another
+                    // app) copied too: that copy is real, so let the recorder keep it.
+                    ClipboardHistoryService.shared.endTransientCapture(
+                        recordCurrent: !restored && count > previousCount + 1)
+                }
+                completion(result)
+            }
+        }
+    }
+
+    /// Polls the HID modifier state until every shortcut modifier is up.
+    /// Bounded so a stuck key can never hang the capture chain; the synthetic
+    /// copy is still posted as a best effort once the deadline passes.
+    private func waitForModifiersReleased(until deadline: Date,
+                                          completion: @escaping @MainActor () -> Void) {
+        let held = CGEventSource.flagsState(.hidSystemState)
+            .intersection(Self.shortcutModifiers)
+        if held.isEmpty || Date() >= deadline {
+            completion()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + modifierPollInterval) {
+            self.waitForModifiersReleased(until: deadline, completion: completion)
         }
     }
 
