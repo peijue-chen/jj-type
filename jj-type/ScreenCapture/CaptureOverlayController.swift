@@ -26,6 +26,8 @@ final class CaptureOverlayController {
     /// "AI 解释" / "提取表格": the composited selection is handed to AppDelegate,
     /// which owns the provider, the request and the result panel.
     var onAIVision: ((CGImage, ScreenshotVisionTask) -> Void)?
+    /// 「翻译文字」: recognised OCR text + selection centre (AppKit global).
+    var onTranslateRecognizedText: ((String, CGPoint) -> Void)?
 
     private var displays: [CapturedDisplay] = []
     private var windows: [WindowSnapshot] = []
@@ -249,6 +251,13 @@ final class CaptureOverlayController {
             // OCR reads the untouched pixels: annotations would only add noise.
             teardown()
             recognize(from: base)
+        case .translateText:
+            // Same OCR source (untouched pixels), then the shared translation
+            // pipeline in AppDelegate; the result panel opens near the selection.
+            teardown()
+            recognizeForTranslation(from: base,
+                                    near: CGPoint(x: currentSelection.midX,
+                                                  y: currentSelection.midY))
         case .aiExplain, .aiTable:
             // The vision model sees what the user sees — a highlight or a box
             // drawn over the region belongs in the question.
@@ -724,6 +733,42 @@ final class CaptureOverlayController {
                 CaptureToast.shared.show(error.localizedDescription, symbol: "qrcode", duration: 2.2)
             } catch {
                 CaptureToast.shared.show(Self.message(for: error), symbol: "qrcode", duration: 2.2)
+            }
+        }
+    }
+
+    /// OCR → translation: reuse the untouched base image, then hand the text to
+    /// AppDelegate. Toast feedback mirrors the plain OCR path, but success is
+    /// silent here because the result panel itself becomes the progress surface.
+    private func recognizeForTranslation(from image: CGImage, near point: CGPoint) {
+        CaptureToast.shared.show("正在识别文字…", symbol: "translate", duration: 20)
+        Task { @MainActor [weak self] in
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try TextRecognizer.recognize(image)
+                }.value
+                guard let self else { return }
+                let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else {
+                    CaptureToast.shared.show("未识别到文字 — 可框选更清晰的文字区域后重试",
+                                             symbol: "exclamationmark.triangle.fill",
+                                             duration: 2.8)
+                    return
+                }
+                self.onTranslateRecognizedText?(text, point)
+            } catch let error as TextRecognitionError {
+                switch error {
+                case .noText:
+                    CaptureToast.shared.show("未识别到文字 — 可框选更清晰的文字区域后重试",
+                                             symbol: "exclamationmark.triangle.fill",
+                                             duration: 2.8)
+                case .failed(let message):
+                    CaptureToast.shared.hide()
+                    self?.presentAlert(title: "识别文字失败", message: message)
+                }
+            } catch {
+                CaptureToast.shared.hide()
+                self?.presentAlert(title: "识别文字失败", message: Self.message(for: error))
             }
         }
     }

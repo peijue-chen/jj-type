@@ -10,8 +10,14 @@
 
 import AppKit
 
+private struct LocationEntry: Sendable {
+    let url: URL
+    let isFolder: Bool
+    let size: Int64?
+}
+
 @MainActor
-final class ShareSettingsPage: NSObject {
+final class ShareSettingsPage: NSObject, NSTextViewDelegate {
     let view: NSScrollView
 
     private let service: ShareService
@@ -33,7 +39,22 @@ final class ShareSettingsPage: NSObject {
     private let vaultStack = NSStackView()
     private let locationLabel = NSTextField(labelWithString: "")
     private let resetLocationButton = Theme.button("恢复默认", symbol: "arrow.uturn.backward")
+    private let uploadsToggle = NSButton(checkboxWithTitle: "允许访客上传文件到共享文件夹", target: nil, action: nil)
+
+    private let textView = NSTextView()
+    private let textStatusLabel = NSTextField(labelWithString: "")
+    private let textSaveButton = Theme.primaryButton("保存文字", symbol: "checkmark")
+    private let textClearButton = Theme.button("清空", symbol: "trash")
+    private var textDirty = false
+    private var isUpdatingText = false
+    private var locationPollTimer: Timer?
+    private var lastLocationSignature = ""
+    private var locationEntries: [LocationEntry] = []
+    private var locationScanInFlight = false
+    private var locationScanQueued = false
+
     private var unlockSheet: VaultUnlockSheet?
+    private var accessSheet: ShareItemAccessSheet?
     private var lastLink: String?
 
     init(service: ShareService, vaultManager: VaultManager) {
@@ -46,9 +67,19 @@ final class ShareSettingsPage: NSObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(serviceChanged),
             name: .shareServiceChanged, object: nil)
+        // Safety net for the location listing: kqueue on a directory can miss
+        // some writes (especially nested guest uploads), so check the folder
+        // signature periodically while the page is on screen.
+        weak var page = self
+        let timer = Timer(timeInterval: 1.2, repeats: true) { _ in
+            Task { @MainActor in page?.pollLocationIfNeeded() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        locationPollTimer = timer
     }
 
     deinit {
+        locationPollTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -81,7 +112,7 @@ final class ShareSettingsPage: NSObject {
             document.widthAnchor.constraint(equalTo: view.contentView.widthAnchor),
         ])
 
-        for card in [serviceCard(), locationCard(), itemsCard(), vaultCard()] {
+        for card in [serviceCard(), locationCard(), textCard(), itemsCard(), vaultCard()] {
             stack.addArrangedSubview(card)
             card.widthAnchor.constraint(equalToConstant: Self.contentWidth).isActive = true
         }
@@ -173,10 +204,73 @@ final class ShareSettingsPage: NSObject {
         row.widthAnchor.constraint(equalToConstant: Self.cardContentWidth - 2).isActive = true
         card.content.addArrangedSubview(row)
 
+        uploadsToggle.target = self
+        uploadsToggle.action = #selector(uploadsChanged(_:))
+        card.content.addArrangedSubview(uploadsToggle)
+
         card.content.addArrangedSubview(hint(
-            "复制模式的副本保存在这里，访客首页也会显示这个文件夹（只读）。"
+            "复制模式的副本保存在这里，访客首页也会显示这个文件夹。"
             + "你可以直接在 Finder 里往里拖入或删除文件，网页刷新后即可看到。"
+            + "开启访客上传后，访客网页会出现「上传文件」按钮，上传的文件只会写入这个共享文件夹"
+            + "（因此需要先选择一个共享位置，使用应用默认目录时无法上传）。"
             + "未指定时使用应用的默认目录。"))
+        return card
+    }
+
+    private func textCard() -> CardView {
+        let card = Theme.card()
+        card.content.addArrangedSubview(header("文字共享"))
+
+        let width = Self.cardContentWidth - 2
+        let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .bezelBorder
+        scroll.drawsBackground = true
+        scroll.widthAnchor.constraint(equalToConstant: width).isActive = true
+        scroll.heightAnchor.constraint(equalToConstant: 132).isActive = true
+
+        textView.frame = NSRect(x: 0, y: 0, width: width, height: 132)
+        textView.minSize = NSSize(width: width, height: 132)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude,
+                                  height: CGFloat.greatestFiniteMagnitude)
+        textView.isEditable = true
+        textView.isSelectable = true
+        textView.isRichText = false
+        textView.allowsUndo = true
+        textView.font = Theme.body()
+        textView.textColor = .labelColor
+        textView.backgroundColor = .textBackgroundColor
+        textView.textContainerInset = NSSize(width: 7, height: 7)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.containerSize = NSSize(width: width,
+                                                        height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.widthTracksTextView = true
+        textView.delegate = self
+        scroll.documentView = textView
+        card.content.addArrangedSubview(scroll)
+
+        textStatusLabel.font = Theme.caption()
+        textStatusLabel.textColor = .secondaryLabelColor
+        textStatusLabel.lineBreakMode = .byTruncatingTail
+        textStatusLabel.widthAnchor.constraint(equalToConstant: width).isActive = true
+        card.content.addArrangedSubview(textStatusLabel)
+
+        textSaveButton.target = self
+        textSaveButton.action = #selector(saveSharedText)
+        textClearButton.target = self
+        textClearButton.action = #selector(clearSharedText)
+        let buttons = NSStackView(views: [textSaveButton, textClearButton])
+        buttons.orientation = .horizontal
+        buttons.spacing = 8
+        card.content.addArrangedSubview(buttons)
+
+        card.content.addArrangedSubview(hint(
+            "像一块共享便签：网页上会显示这里的文字，访客也可以直接在页面上编辑、保存或清空；"
+            + "访客在网页上修改后，这里也会同步显示最新内容。"))
         return card
     }
 
@@ -204,7 +298,8 @@ final class ShareSettingsPage: NSObject {
         card.content.addArrangedSubview(hint(
             "共享位置里手动放入的文件会自动列在这张卡片里（实时更新，也可以在行尾点删除按钮移到废纸篓）。"
             + "「复制」会把副本放进共享目录：不占原文件位置、原文件删除后仍可共享，访客可以在网页上删除副本（会移入共享废纸篓）。"
-            + "「链接」只共享原文件的访问入口：不占额外空间，但访客只能浏览 / 下载 / 播放，不能删除；原文件移走后共享失效。"))
+            + "「链接」只共享原文件的访问入口：不占额外空间，但访客只能浏览 / 下载 / 播放，不能删除；原文件移走后共享失效。"
+            + "每项共享还可以点钥匙图标设置单独的访问密码和有效期；支持打包下载文件夹（ZIP）。"))
         return card
     }
 
@@ -226,12 +321,101 @@ final class ShareSettingsPage: NSObject {
 
     // MARK: - Refresh
 
-    func refresh() {
+    func refresh(triggerScan: Bool = true) {
         toggle.state = service.store.isEnabled ? .on : .off
+        uploadsToggle.state = service.store.uploadsEnabled ? .on : .off
         refreshLocationRow()
+        refreshSharedText()
         rebuildItemRows()
         rebuildVaultRows()
         refreshServiceState()
+        if triggerScan { requestLocationScan() }
+    }
+
+    private func refreshSharedText() {
+        if !textDirty {
+            isUpdatingText = true
+            textView.string = service.sharedText
+            isUpdatingText = false
+        }
+        updateSharedTextStatus()
+    }
+
+    private func updateSharedTextStatus() {
+        let content = textView.string
+        let stored = service.sharedText
+        textSaveButton.isEnabled = content != stored
+        textClearButton.isEnabled = !content.isEmpty || !stored.isEmpty
+        if content.isEmpty {
+            textStatusLabel.stringValue = "暂无内容 · 访客也可以在网页上写入文字"
+        } else if textDirty || content != stored {
+            textStatusLabel.stringValue = "共 \(content.count) 字 · 有未保存的修改"
+        } else if let updated = service.sharedTextUpdatedAt {
+            textStatusLabel.stringValue = "共 \(content.count) 字 · 最后更新 \(ShareFormat.date(updated))"
+        } else {
+            textStatusLabel.stringValue = "共 \(content.count) 字"
+        }
+    }
+
+    func textDidChange(_ notification: Notification) {
+        guard !isUpdatingText,
+              (notification.object as? NSTextView) === textView else { return }
+        textDirty = true
+        updateSharedTextStatus()
+    }
+
+    nonisolated private static func locationSignature(_ entries: [LocationEntry]) -> String {
+        entries.map { "\($0.url.path)|\($0.isFolder)|\($0.size ?? -1)" }
+            .joined(separator: "\n")
+    }
+
+    private func pollLocationIfNeeded() {
+        guard view.window?.isVisible == true, service.hasCustomLocation else { return }
+        requestLocationScan()
+    }
+
+    /// Enumerates the share location off the main thread (it can be a huge
+    /// folder). Polling only schedules a scan when the previous one finished.
+    private func requestLocationScan() {
+        guard service.hasCustomLocation else {
+            locationEntries = []
+            lastLocationSignature = ""
+            return
+        }
+        guard !locationScanInFlight else {
+            locationScanQueued = true
+            return
+        }
+        locationScanInFlight = true
+        let location = service.shareLocation
+        let managedPaths = Set(service.store.items.compactMap { item -> String? in
+            guard item.mode == .copy, let path = item.storagePath else { return nil }
+            return URL(fileURLWithPath: path).standardizedFileURL.path
+        })
+        DispatchQueue.global(qos: .utility).async {
+            let entries = Self.scanShareLocation(at: location, managedPaths: managedPaths)
+            let signature = Self.locationSignature(entries)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.locationScanInFlight = false
+                if self.service.hasCustomLocation, self.service.shareLocation == location {
+                    let changed = signature != self.lastLocationSignature
+                    self.locationEntries = entries
+                    if changed {
+                        self.lastLocationSignature = signature
+                        if self.view.window?.isVisible == true {
+                            self.refresh(triggerScan: false)
+                        } else {
+                            self.rebuildItemRows()
+                        }
+                    }
+                }
+                if self.locationScanQueued {
+                    self.locationScanQueued = false
+                    self.requestLocationScan()
+                }
+            }
+        }
     }
 
     private func refreshLocationRow() {
@@ -289,7 +473,7 @@ final class ShareSettingsPage: NSObject {
         // Files the user dropped into the share location by hand (watched by
         // ShareService) are listed FIRST: they are what guests see right away.
         if service.hasCustomLocation {
-            let entries = scanShareLocation()
+            let entries = locationEntries
             if !entries.isEmpty {
                 itemsStack.addArrangedSubview(sectionLabel(
                     "共享位置中的文件 · \(entries.count) 项"))
@@ -298,6 +482,8 @@ final class ShareSettingsPage: NSObject {
                 }
                 hasContent = true
             }
+        } else {
+            lastLocationSignature = ""
         }
         if !service.store.items.isEmpty {
             if hasContent {
@@ -314,28 +500,19 @@ final class ShareSettingsPage: NSObject {
         }
     }
 
-    private struct LocationEntry {
-        let url: URL
-        let isFolder: Bool
-        let size: Int64?
-    }
-
     /// Top-level contents of the share location, folders first. COPY payloads
     /// belonging to a configured item are skipped: they already have their own
     /// row below (with the same trash action), and listing them twice read as
     /// duplicated entries.
-    private func scanShareLocation() -> [LocationEntry] {
+    nonisolated private static func scanShareLocation(at location: URL,
+                                                      managedPaths: Set<String>) -> [LocationEntry] {
         let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey]
         guard let children = try? FileManager.default.contentsOfDirectory(
-            at: service.shareLocation,
+            at: location,
             includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
             return []
         }
-        let managedPaths = Set(service.store.items.compactMap { item -> String? in
-            guard item.mode == .copy, let path = item.storagePath else { return nil }
-            return URL(fileURLWithPath: path).standardizedFileURL.path
-        })
         var entries: [LocationEntry] = []
         for url in children {
             guard !url.lastPathComponent.hasPrefix("."),
@@ -463,6 +640,16 @@ final class ShareSettingsPage: NSObject {
                 let vaultName = vaultManager.vaults.first(where: { $0.id == vaultID })?.name
                 parts.append("保险箱「\(vaultName ?? "未知")」")
             }
+            if let code = item.accessCode, !code.isEmpty {
+                parts.append("访问密码 \(String(repeating: "•", count: max(4, min(code.count, 8))))")
+            }
+            if let expiresAt = item.expiresAt {
+                if item.isExpired() {
+                    parts.append("已过期")
+                } else {
+                    parts.append("有效至 \(ShareFormat.date(expiresAt))")
+                }
+            }
         }
         let detailLabel = NSTextField(labelWithString: parts.joined(separator: " · "))
         detailLabel.font = Theme.caption()
@@ -486,6 +673,13 @@ final class ShareSettingsPage: NSObject {
             warn.textColor = .systemOrange
             controls.addArrangedSubview(warn)
         }
+
+        let access = Theme.iconButton(symbol: "key", toolTip: "访问密码与有效期")
+        access.identifier = NSUserInterfaceItemIdentifier("share-access." + item.id.uuidString)
+        access.target = self
+        access.action = #selector(editItemAccess(_:))
+        access.isEnabled = prepared
+        controls.addArrangedSubview(access)
 
         if availability.path != nil {
             let reveal = Theme.iconButton(symbol: "folder", toolTip: "在 Finder 中显示")
@@ -644,6 +838,53 @@ final class ShareSettingsPage: NSObject {
             presentError(error.localizedDescription)
         }
         refresh()
+    }
+
+    @objc private func uploadsChanged(_ sender: NSButton) {
+        service.setUploadsEnabled(sender.state == .on)
+    }
+
+    @objc private func saveSharedText() {
+        service.updateSharedText(textView.string)
+        textDirty = false
+        refresh()
+    }
+
+    @objc private func clearSharedText() {
+        if !textView.string.isEmpty || !service.sharedText.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "清空共享文字？"
+            alert.informativeText = "网页上的文字内容会被清空，访客也会看到「暂无文字内容」。"
+            alert.addButton(withTitle: "清空")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        service.clearSharedText()
+        isUpdatingText = true
+        textView.string = ""
+        isUpdatingText = false
+        textDirty = false
+        refresh()
+    }
+
+    @objc private func editItemAccess(_ sender: NSButton) {
+        guard let id = uuid(from: sender, prefix: "share-access."),
+              let item = service.store.items.first(where: { $0.id == id }) else {
+            refresh()
+            return
+        }
+        accessSheet = nil
+        let sheet = ShareItemAccessSheet(item: item)
+        sheet.onSave = { [weak self] code, expiresAt in
+            self?.service.updateItemAccess(id: item.id, accessCode: code, expiresAt: expiresAt)
+            self?.refresh()
+        }
+        sheet.onClose = { [weak self] in
+            self?.accessSheet = nil
+            self?.refresh()
+        }
+        accessSheet = sheet
+        sheet.showWindow(nil)
     }
 
     @objc private func restartService() {

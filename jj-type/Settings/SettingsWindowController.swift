@@ -152,7 +152,10 @@ final class SettingsWindowController: NSWindowController {
     private var devToolRecorder: HotkeyRecorderView?
     private var cleanerRecorder: HotkeyRecorderView?
     private var downloaderRecorder: HotkeyRecorderView?
+    private var pastePlainTextRecorder: HotkeyRecorderView?
     private var selectionBarRecorder: HotkeyRecorderView?
+    /// 1.33.0 window actions with optional (initially unassigned) bindings.
+    private var extraWindowRecorders: [(WindowAction, HotkeyRecorderView)] = []
 
     // MARK: - Launch page
 
@@ -186,6 +189,9 @@ final class SettingsWindowController: NSWindowController {
     private let downloaderConnectionsPopup = NSPopUpButton()
     private let downloaderActivePopup = NSPopUpButton()
     private let downloaderSpeedPopup = NSPopUpButton()
+    private let downloaderNotifyCheckbox = NSButton(
+        checkboxWithTitle: "下载完成后发送系统通知", target: nil, action: nil)
+    private let downloaderCompletionPopup = NSPopUpButton()
     private static let downloadSpeedChoices: [(kb: Int, title: String)] = [
         (0, "不限速"), (512, "512 KB/s"), (1024, "1 MB/s"), (2048, "2 MB/s"),
         (5120, "5 MB/s"), (10240, "10 MB/s"), (20480, "20 MB/s"),
@@ -234,6 +240,20 @@ final class SettingsWindowController: NSWindowController {
     private var launchAtLoginSettingsButton: NSButton?
     /// Last register/unregister failure, shown in red until the next refresh.
     private var launchAtLoginError: String?
+
+    // MARK: - General page — backup & updates
+
+    private var backupStatusLabel: NSTextField?
+    private var updateStatusLabel: NSTextField?
+    private var updateCheckButton: NSButton?
+    private var updateDownloadButton: NSButton?
+    private var updateAutoCheckToggle: NSButton?
+
+    // MARK: - General page — menu-bar system monitor
+
+    private var monitorMasterToggle: NSButton?
+    private var monitorMetricToggles: [NSButton] = []
+    private var availableUpdateURL: URL?
 
     // MARK: - Init
 
@@ -287,6 +307,9 @@ final class SettingsWindowController: NSWindowController {
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsWindowWillClose(_:)),
             name: NSWindow.willCloseNotification, object: window)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(updateStateChanged(_:)),
+            name: UpdateChecker.didChangeNotification, object: nil)
         // Constraints were added AFTER the contentViewController assignment, so
         // the window kept the content view's initial frame — snap it to the real
         // fitting size of the visible page now that layout is fully defined.
@@ -551,6 +574,42 @@ final class SettingsWindowController: NSWindowController {
                          + "建议先把它拖进「应用程序」再开启。"))
         }
 
+        // Menu-bar system monitor: master switch + CPU / memory / network
+        // metrics, all off by default. Toggling posts a notification so the
+        // monitor restarts immediately without reopening Settings.
+        let monitorToggle = NSButton(checkboxWithTitle: "在菜单栏显示系统监控",
+                                     target: self, action: #selector(systemMonitorToggled(_:)))
+        monitorToggle.state = SystemMonitorPreferences.isEnabled ? .on : .off
+        monitorMasterToggle = monitorToggle
+        let monitorCPUToggle = NSButton(checkboxWithTitle: "CPU 使用率",
+                                        target: self, action: #selector(systemMonitorMetricToggled(_:)))
+        let monitorMemoryToggle = NSButton(checkboxWithTitle: "内存使用率",
+                                           target: self, action: #selector(systemMonitorMetricToggled(_:)))
+        let monitorNetworkToggle = NSButton(checkboxWithTitle: "网速（上传 / 下载）",
+                                            target: self, action: #selector(systemMonitorMetricToggled(_:)))
+        let metricToggles = [monitorCPUToggle, monitorMemoryToggle, monitorNetworkToggle]
+        let metricStates = [SystemMonitorPreferences.showCPU,
+                            SystemMonitorPreferences.showMemory,
+                            SystemMonitorPreferences.showNetwork]
+        for (index, metricToggle) in metricToggles.enumerated() {
+            metricToggle.tag = index
+            metricToggle.state = metricStates[index] ? .on : .off
+            metricToggle.isEnabled = monitorToggle.state == .on
+        }
+        monitorMetricToggles = metricToggles
+        let metricStack = NSStackView(views: metricToggles)
+        metricStack.orientation = .vertical
+        metricStack.alignment = .leading
+        metricStack.spacing = 6
+
+        let monitorCard = Theme.card()
+        monitorCard.content.addArrangedSubview(makeSectionHeader("菜单栏系统监控"))
+        monitorCard.content.addArrangedSubview(monitorToggle)
+        monitorCard.content.addArrangedSubview(metricStack)
+        monitorCard.content.addArrangedSubview(makeHint(
+            "开启后在菜单栏图标右侧实时显示所选项目，每秒刷新一次；防休眠的咖啡杯图标会同时保留。"
+            + "所有选项默认关闭，请至少勾选一项。"))
+
         // Diagnostics that are otherwise invisible in a release build (its
         // NSLog does not reach the unified log): the watchdog, AI requests and
         // the Finder-terminal toolbar all append to ~/Library/Logs/JJType.
@@ -565,10 +624,285 @@ final class SettingsWindowController: NSWindowController {
         logsCard.content.addArrangedSubview(makeHint(
             "诊断日志都在 ~/Library/Logs/JJType：netwatch.log（网络守护）、ai.log（AI 请求）、finder-terminal.log（Finder 终端）。"))
 
-        let page = makePage([card, logsCard])
+        // Backup & restore: exports every setting (including API keys and
+        // Wi-Fi passwords in PLAINTEXT — the hint and export flow warn about it).
+        let exportButton = Theme.button("导出配置…", symbol: "square.and.arrow.up")
+        exportButton.target = self
+        exportButton.action = #selector(exportSettingsBackup)
+        let importButton = Theme.button("导入配置…", symbol: "square.and.arrow.down")
+        importButton.target = self
+        importButton.action = #selector(importSettingsBackup)
+        let backupButtons = NSStackView(views: [exportButton, importButton])
+        backupButtons.orientation = .horizontal
+        backupButtons.spacing = 8
+
+        let backupStatus = NSTextField(wrappingLabelWithString: "")
+        backupStatus.font = Theme.caption()
+        backupStatus.textColor = .secondaryLabelColor
+        backupStatus.maximumNumberOfLines = 0
+        backupStatus.widthAnchor.constraint(equalToConstant: Self.cardContentWidth - 2).isActive = true
+        backupStatusLabel = backupStatus
+
+        let backupCard = Theme.card()
+        backupCard.content.addArrangedSubview(makeSectionHeader("备份与恢复"))
+        backupCard.content.addArrangedSubview(backupButtons)
+        backupCard.content.addArrangedSubview(backupStatus)
+        backupCard.content.addArrangedSubview(makeHint(
+            "把全部设置导出为一个 JSON 文件，换机或重装后可一键恢复。为完整还原，文件包含 AI 服务的 API Key 与网络守护的 Wi-Fi 密码，均为明文保存，请妥善保管、不要上传到公开网盘。"))
+
+        // Update check: GitHub Releases, no third-party updater dependency.
+        let updateChecker = UpdateChecker.shared
+        let checkButton = Theme.button("检查更新", symbol: "arrow.triangle.2.circlepath")
+        checkButton.target = self
+        checkButton.action = #selector(checkForUpdatesClicked)
+        updateCheckButton = checkButton
+
+        let downloadButton = Theme.primaryButton("前往下载", symbol: "arrow.down.circle")
+        downloadButton.target = self
+        downloadButton.action = #selector(openUpdateDownload)
+        downloadButton.isHidden = true
+        updateDownloadButton = downloadButton
+
+        let updateRow = NSStackView(views: [checkButton, downloadButton])
+        updateRow.orientation = .horizontal
+        updateRow.spacing = 8
+
+        let autoToggle = NSButton(checkboxWithTitle: "每天自动检查一次更新",
+                                  target: self, action: #selector(updateAutoCheckToggled(_:)))
+        autoToggle.state = updateChecker.autoCheckEnabled ? .on : .off
+        updateAutoCheckToggle = autoToggle
+
+        let updateStatus = NSTextField(wrappingLabelWithString: "")
+        updateStatus.font = Theme.caption()
+        updateStatus.textColor = .secondaryLabelColor
+        updateStatus.maximumNumberOfLines = 0
+        updateStatus.widthAnchor.constraint(equalToConstant: Self.cardContentWidth - 2).isActive = true
+        updateStatusLabel = updateStatus
+
+        let updateCard = Theme.card()
+        updateCard.content.addArrangedSubview(makeSectionHeader("关于与更新"))
+        updateCard.content.addArrangedSubview(updateRow)
+        updateCard.content.addArrangedSubview(autoToggle)
+        updateCard.content.addArrangedSubview(updateStatus)
+        updateCard.content.addArrangedSubview(makeHint(
+            "当前版本 \(Self.bundleVersionText)。发现新版本后菜单栏会多出一条下载入口，点击打开 GitHub Releases 页面。"))
+
+        let page = makePage([card, monitorCard, logsCard, backupCard, updateCard])
         generalPage = page
         refreshLaunchAtLoginState(refit: false)
+        refreshSystemMonitorSection()
+        refreshUpdateState()
         return page
+    }
+
+    private static var bundleVersionText: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
+        return "\(version) (\(build))"
+    }
+
+    // MARK: - Backup & restore
+
+    @objc private func exportSettingsBackup() {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd"
+        let filename = "JJType-配置备份-\(formatter.string(from: Date())).json"
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = filename
+        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        panel.prompt = "导出"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let backup = SettingsBackupService.makeBackup()
+            let data = try SettingsBackupService.encode(backup)
+            try data.write(to: url, options: .atomic)
+            // Plaintext API keys / Wi-Fi passwords live in this file: keep it
+            // readable only by the current user.
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                                   ofItemAtPath: url.path)
+            let keyCount = backup.apiKeys?.count ?? 0
+            let wifiCount = backup.wifiPasswords?.count ?? 0
+            backupStatusLabel?.textColor = .systemGreen
+            backupStatusLabel?.stringValue = "已导出 \(backup.defaults.count) 项设置"
+                + (keyCount > 0 ? "、\(keyCount) 个 API Key" : "")
+                + (wifiCount > 0 ? "、\(wifiCount) 个 Wi-Fi 密码" : "")
+                + " → \(url.lastPathComponent)。文件含明文密钥，请妥善保管。"
+        } catch {
+            backupStatusLabel?.textColor = .systemRed
+            backupStatusLabel?.stringValue = "导出失败：\(error.localizedDescription)"
+        }
+        applyFixedWindowSize()
+    }
+
+    @objc private func importSettingsBackup() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.prompt = "选择备份"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        backupStatusLabel?.textColor = .secondaryLabelColor
+        backupStatusLabel?.stringValue = "正在读取备份…"
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let data = try Data(contentsOf: url)
+                let backup = try SettingsBackupService.decode(data)
+                let keyCount = backup.apiKeys?.count ?? 0
+                let wifiCount = backup.wifiPasswords?.count ?? 0
+                let alert = NSAlert()
+                alert.messageText = "导入配置备份？"
+                alert.informativeText = "来自 \(backup.appVersion)，导出时间 "
+                    + "\(Self.backupDateFormatter.string(from: backup.exportedAt))。\n"
+                    + "将覆盖当前 \(backup.defaults.count) 项设置"
+                    + (keyCount > 0 ? "、\(keyCount) 个 API Key" : "")
+                    + (wifiCount > 0 ? "、\(wifiCount) 个 Wi-Fi 密码" : "")
+                    + "，无法撤销。"
+                alert.addButton(withTitle: "导入并覆盖")
+                alert.addButton(withTitle: "取消")
+                guard alert.runModal() == .alertFirstButtonReturn else {
+                    self.backupStatusLabel?.stringValue = "已取消导入"
+                    return
+                }
+                SettingsBackupService.apply(backup)
+                NotificationCenter.default.post(name: .jjTypeSettingsImported, object: nil)
+                self.backupStatusLabel?.textColor = .systemGreen
+                self.backupStatusLabel?.stringValue = "已导入 \(backup.defaults.count) 项设置"
+                    + (keyCount > 0 ? "、\(keyCount) 个 API Key" : "")
+                    + (wifiCount > 0 ? "、\(wifiCount) 个 Wi-Fi 密码" : "") + "。"
+                self.applyFixedWindowSize()
+            } catch {
+                self.backupStatusLabel?.textColor = .systemRed
+                self.backupStatusLabel?.stringValue = "导入失败：\(error.localizedDescription)"
+                self.applyFixedWindowSize()
+            }
+        }
+    }
+
+    private static let backupDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter
+    }()
+
+    // MARK: - Updates
+
+    @objc private func checkForUpdatesClicked() {
+        UpdateChecker.shared.check(manual: true)
+    }
+
+    @objc private func openUpdateDownload() {
+        guard let url = availableUpdateURL else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    @objc private func updateAutoCheckToggled(_ sender: NSButton) {
+        UpdateChecker.shared.autoCheckEnabled = sender.state == .on
+    }
+
+    @objc private func updateStateChanged(_ notification: Notification) {
+        refreshUpdateState()
+    }
+
+    private func refreshUpdateState() {
+        guard updateStatusLabel != nil else { return }
+        updateAutoCheckToggle?.state = UpdateChecker.shared.autoCheckEnabled ? .on : .off
+        availableUpdateURL = nil
+        updateDownloadButton?.isHidden = true
+        updateCheckButton?.isEnabled = true
+        switch UpdateChecker.shared.state {
+        case .idle:
+            updateStatusLabel?.stringValue = "尚未检查更新"
+            updateStatusLabel?.textColor = .secondaryLabelColor
+        case .checking:
+            updateStatusLabel?.stringValue = "正在检查更新…"
+            updateStatusLabel?.textColor = .secondaryLabelColor
+            updateCheckButton?.isEnabled = false
+        case .upToDate(let version):
+            updateStatusLabel?.stringValue = "已是最新版本（\(version)）"
+            updateStatusLabel?.textColor = .systemGreen
+        case .available(let version, let url):
+            updateStatusLabel?.stringValue = "发现新版本 \(version)（当前 \(UpdateChecker.currentVersion)）"
+            updateStatusLabel?.textColor = Theme.accent
+            availableUpdateURL = url
+            updateDownloadButton?.isHidden = false
+        case .failed(let message):
+            updateStatusLabel?.stringValue = "检查失败：\(message)"
+            updateStatusLabel?.textColor = .systemRed
+        }
+        applyFixedWindowSize()
+    }
+
+    /// Called by AppDelegate after a settings backup was applied: every cached
+    /// collection / field must reflect the new UserDefaults immediately.
+    func reloadAfterImport() {
+        reloadTable()
+        reloadForm()
+        reloadLaunchTable()
+        reloadLaunchForm()
+        refreshHotkeyRecorders()
+        refreshTerminalPopup()
+        refreshRecordingSection()
+        refreshVaultSection()
+        refreshInputSourceState()
+        netWatchPage?.refresh()
+        sharePage?.refresh()
+        refreshLaunchAtLoginState(refit: false)
+        refreshSystemMonitorSection()
+        refreshUpdateState()
+        applyFixedWindowSize()
+    }
+
+    private func refreshHotkeyRecorders() {
+        translateRecorder?.setHotkey(store.translateHotkey)
+        correctRecorder?.setHotkey(store.correctHotkey)
+        captureRecorder?.setHotkey(store.captureHotkey)
+        recordingRecorder?.setHotkey(store.recordingHotkey)
+        launcherRecorder?.setHotkey(store.launcherHotkey)
+        clipboardRecorder?.setHotkey(store.clipboardHotkey)
+        colorPickerRecorder?.setHotkey(store.colorPickerHotkey)
+        qrCodeRecorder?.setHotkey(store.qrCodeHotkey)
+        devToolRecorder?.setHotkey(store.devToolHotkey)
+        cleanerRecorder?.setHotkey(store.cleanerHotkey)
+        downloaderRecorder?.setHotkey(store.downloaderHotkey)
+        pastePlainTextRecorder?.setHotkey(store.pastePlainTextHotkey)
+        selectionBarRecorder?.setHotkey(store.selectionBarHotkey)
+        for (action, recorder) in extraWindowRecorders {
+            recorder.setHotkey(store.hotkeyForWindowAction(action))
+        }
+    }
+
+    private func refreshSystemMonitorSection() {
+        let enabled = SystemMonitorPreferences.isEnabled
+        monitorMasterToggle?.state = enabled ? .on : .off
+        let states = [SystemMonitorPreferences.showCPU,
+                      SystemMonitorPreferences.showMemory,
+                      SystemMonitorPreferences.showNetwork]
+        for (index, toggle) in monitorMetricToggles.enumerated() {
+            toggle.state = index < states.count && states[index] ? .on : .off
+            toggle.isEnabled = enabled
+        }
+    }
+
+    @objc private func systemMonitorToggled(_ sender: NSButton) {
+        let enabled = sender.state == .on
+        UserDefaults.standard.set(enabled, forKey: SystemMonitorPreferences.enabledKey)
+        for toggle in monitorMetricToggles {
+            toggle.isEnabled = enabled
+        }
+        NotificationCenter.default.post(name: .jjTypeSystemMonitorChanged, object: nil)
+    }
+
+    @objc private func systemMonitorMetricToggled(_ sender: NSButton) {
+        let keys = [SystemMonitorPreferences.cpuKey,
+                    SystemMonitorPreferences.memoryKey,
+                    SystemMonitorPreferences.networkKey]
+        guard sender.tag >= 0, sender.tag < keys.count else { return }
+        UserDefaults.standard.set(sender.state == .on, forKey: keys[sender.tag])
+        NotificationCenter.default.post(name: .jjTypeSystemMonitorChanged, object: nil)
     }
 
     @objc private func launchAtLoginToggled(_ sender: NSButton) {
@@ -729,6 +1063,7 @@ final class SettingsWindowController: NSWindowController {
             ("开发工具", store.devToolHotkey, .devTool),
             ("清理", store.cleanerHotkey, .cleaner),
             ("下载器", store.downloaderHotkey, .downloader),
+            ("粘贴为纯文本", store.pastePlainTextHotkey, .pastePlainText),
             ("窗口左半屏", store.windowLeftHotkey, .windowLeft),
             ("窗口右半屏", store.windowRightHotkey, .windowRight),
             ("窗口最大化", store.windowMaximizeHotkey, .windowMaximize),
@@ -755,17 +1090,46 @@ final class SettingsWindowController: NSWindowController {
             case .devTool: devToolRecorder = recorder
             case .cleaner: cleanerRecorder = recorder
             case .downloader: downloaderRecorder = recorder
+            case .pastePlainText: pastePlainTextRecorder = recorder
             case .selectionBar: selectionBarRecorder = recorder
-            case .windowLeft, .windowRight, .windowMaximize, .windowCenter, .windowNextDisplay:
+            case .windowLeft, .windowRight, .windowMaximize, .windowCenter, .windowNextDisplay,
+                 .windowLeftThird, .windowLeftTwoThirds, .windowRightTwoThirds, .windowRightThird,
+                 .windowTopLeft, .windowTopRight, .windowBottomLeft, .windowBottomRight,
+                 .windowToggleOnTop, .windowRestorePrevious:
                 // Window tiling rows need no stored reference — nothing refreshes them.
                 break
             }
             if index > 0 { card.addSeparator() }
             card.content.addArrangedSubview(recorder)
         }
+        // 1.33.0 additions: optional bindings, unassigned by default; ⌫ clears.
+        let optionalActions: [WindowAction] = [
+            .leftThird, .leftTwoThirds, .rightTwoThirds, .rightThird,
+            .topLeft, .topRight, .bottomLeft, .bottomRight,
+            .toggleOnTop, .restorePrevious,
+        ]
+        card.addSeparator()
+        extraWindowRecorders = []
+        for (index, action) in optionalActions.enumerated() {
+            if index > 0 { card.addSeparator() }
+            let recorder = HotkeyRecorderView(label: action.title,
+                                              hotkey: store.hotkeyForWindowAction(action),
+                                              allowsClearing: true,
+                                              width: Self.cardContentWidth)
+            recorder.onHotkeyChanged = { [weak self, weak recorder] hotkey in
+                guard let recorder else { return }
+                self?.applyWindowHotkey(action, hotkey, from: recorder)
+            }
+            recorder.onHotkeyCleared = { [weak self, weak recorder] in
+                guard let recorder else { return }
+                self?.applyWindowHotkey(action, nil, from: recorder)
+            }
+            extraWindowRecorders.append((action, recorder))
+            card.content.addArrangedSubview(recorder)
+        }
         card.content.addArrangedSubview(
             makeHint("点击输入框后直接按下新组合键；需包含 ⌘/⌥/⌃ 至少一个修饰键。"
-                     + "窗口布局作用于当前最前窗口，需要辅助功能权限。"))
+                     + "窗口布局作用于当前最前窗口，需要辅助功能权限。三分屏、四分屏、置顶与恢复上一位置默认不绑定，可按需设置（⌫ 清除）。"))
         return makePage([card])
     }
 
@@ -1199,6 +1563,23 @@ final class SettingsWindowController: NSWindowController {
             ("下载限速", downloaderSpeedPopup),
         ])
 
+        downloaderNotifyCheckbox.target = self
+        downloaderNotifyCheckbox.action = #selector(downloaderNotifyChanged(_:))
+        downloaderNotifyCheckbox.state = DownloadSettings.notifyOnComplete ? .on : .off
+
+        downloaderCompletionPopup.addItems(
+            withTitles: DownloadCompletionAction.allCases.map(\.title))
+        let currentAction = DownloadSettings.completionAction
+        downloaderCompletionPopup.selectItem(
+            at: DownloadCompletionAction.allCases.firstIndex(of: currentAction) ?? 0)
+        downloaderCompletionPopup.target = self
+        downloaderCompletionPopup.action = #selector(downloaderCompletionChanged)
+        pinFieldWidth(downloaderCompletionPopup, width: 200)
+
+        let completionGrid = makeFormGrid([
+            ("所有下载完成后", downloaderCompletionPopup),
+        ])
+
         let card = Theme.card()
         card.content.addArrangedSubview(makeSectionHeader("下载设置"))
         card.content.addArrangedSubview(formGrid)
@@ -1207,7 +1588,16 @@ final class SettingsWindowController: NSWindowController {
                      + "HLS 播放列表（.m3u8）自动识别，连接数同时作为分片并发预取数，"
                      + "下载后按顺序合并。"
                      + "连接数与同时任务数对之后新开始的任务生效；限速对所有任务立即生效。"))
-        return makePage([card])
+
+        let completionCard = Theme.card()
+        completionCard.content.addArrangedSubview(makeSectionHeader("完成提醒"))
+        completionCard.content.addArrangedSubview(downloaderNotifyCheckbox)
+        completionCard.content.addArrangedSubview(completionGrid)
+        completionCard.content.addArrangedSubview(
+            makeHint("每个文件下载完成时会发送一条系统通知（首次使用需允许通知权限）。"
+                     + "选择睡眠或关机后，会在所有下载任务完成时直接执行所选操作，不再弹出确认框；"
+                     + "仅当操作失败时才会提示。"))
+        return makePage([card, completionCard])
     }
 
     @objc private func chooseDownloaderDirectory() {
@@ -1241,6 +1631,21 @@ final class SettingsWindowController: NSWindowController {
         UserDefaults.standard.set(Self.downloadSpeedChoices[index].kb,
                                   forKey: DownloadSettings.speedLimitKey)
         DownloadManager.shared.applySettings()
+    }
+
+    @objc private func downloaderNotifyChanged(_ sender: NSButton) {
+        let enabled = sender.state == .on
+        UserDefaults.standard.set(enabled, forKey: DownloadSettings.notifyOnCompleteKey)
+        if enabled {
+            DownloadNotifier.shared.requestAuthorizationIfNeeded()
+        }
+    }
+
+    @objc private func downloaderCompletionChanged() {
+        let index = downloaderCompletionPopup.indexOfSelectedItem
+        guard index >= 0, index < DownloadCompletionAction.allCases.count else { return }
+        UserDefaults.standard.set(DownloadCompletionAction.allCases[index].rawValue,
+                                  forKey: DownloadSettings.completionActionKey)
     }
 
     private func makeVaultPage() -> NSStackView {
@@ -1583,7 +1988,7 @@ final class SettingsWindowController: NSWindowController {
         clipboardCard.content.addArrangedSubview(makeSectionHeader("剪贴板历史"))
         clipboardCard.content.addArrangedSubview(clearButton)
         clipboardCard.content.addArrangedSubview(
-            makeHint("剪贴板历史记录复制的文本与图片（上限 500 条，重启保留）；敏感复制自动跳过。"))
+            makeHint("剪贴板历史记录复制的文本与图片（上限 500 条，重启保留）；敏感复制自动跳过。面板内右键或 ⌘S 可另存图片、⇧⌘⌫ 清空未固定项；全局热键可将剪贴板内容以纯文本粘贴到当前应用。"))
 
         return makePage([barCard, actionsCard, clipboardCard])
     }
@@ -2364,7 +2769,45 @@ final class SettingsWindowController: NSWindowController {
         recorder.accept()
     }
 
-    private func actionHotkey(_ id: HotkeyManager.HotkeyID) -> Hotkey {
+    private func applyWindowHotkey(_ action: WindowAction, _ hotkey: Hotkey?,
+                                   from recorder: HotkeyRecorderView) {
+        if let hotkey {
+            let id = hotkeyID(for: action)
+            let others = HotkeyManager.HotkeyID.allCases.filter { $0 != id }
+            if others.contains(where: { actionHotkey($0) == hotkey }) {
+                recorder.reject("与其它功能快捷键重复，请换一个组合键")
+                return
+            }
+            if let item = store.launchItems.first(where: { $0.hotkey == hotkey }) {
+                recorder.reject("与快捷启动「\(item.name)」的快捷键重复，请换一个组合键")
+                return
+            }
+        }
+        store.setHotkeyForWindowAction(hotkey, for: action)
+        recorder.accept()
+    }
+
+    private func hotkeyID(for action: WindowAction) -> HotkeyManager.HotkeyID {
+        switch action {
+        case .leftHalf: return .windowLeft
+        case .rightHalf: return .windowRight
+        case .maximize: return .windowMaximize
+        case .center: return .windowCenter
+        case .nextDisplay: return .windowNextDisplay
+        case .leftThird: return .windowLeftThird
+        case .leftTwoThirds: return .windowLeftTwoThirds
+        case .rightTwoThirds: return .windowRightTwoThirds
+        case .rightThird: return .windowRightThird
+        case .topLeft: return .windowTopLeft
+        case .topRight: return .windowTopRight
+        case .bottomLeft: return .windowBottomLeft
+        case .bottomRight: return .windowBottomRight
+        case .toggleOnTop: return .windowToggleOnTop
+        case .restorePrevious: return .windowRestorePrevious
+        }
+    }
+
+    private func actionHotkey(_ id: HotkeyManager.HotkeyID) -> Hotkey? {
         switch id {
         case .translate: return store.translateHotkey
         case .correctAndTranslate: return store.correctHotkey
@@ -2377,12 +2820,34 @@ final class SettingsWindowController: NSWindowController {
         case .devTool: return store.devToolHotkey
         case .cleaner: return store.cleanerHotkey
         case .downloader: return store.downloaderHotkey
+        case .pastePlainText: return store.pastePlainTextHotkey
         case .selectionBar: return store.selectionBarHotkey
         case .windowLeft: return store.windowLeftHotkey
         case .windowRight: return store.windowRightHotkey
         case .windowMaximize: return store.windowMaximizeHotkey
         case .windowCenter: return store.windowCenterHotkey
         case .windowNextDisplay: return store.windowNextDisplayHotkey
+        case .windowLeftThird, .windowLeftTwoThirds, .windowRightTwoThirds, .windowRightThird,
+             .windowTopLeft, .windowTopRight, .windowBottomLeft, .windowBottomRight,
+             .windowToggleOnTop, .windowRestorePrevious:
+            guard let action = windowAction(for: id) else { return nil }
+            return store.hotkeyForWindowAction(action)
+        }
+    }
+
+    private func windowAction(for id: HotkeyManager.HotkeyID) -> WindowAction? {
+        switch id {
+        case .windowLeftThird: return .leftThird
+        case .windowLeftTwoThirds: return .leftTwoThirds
+        case .windowRightTwoThirds: return .rightTwoThirds
+        case .windowRightThird: return .rightThird
+        case .windowTopLeft: return .topLeft
+        case .windowTopRight: return .topRight
+        case .windowBottomLeft: return .bottomLeft
+        case .windowBottomRight: return .bottomRight
+        case .windowToggleOnTop: return .toggleOnTop
+        case .windowRestorePrevious: return .restorePrevious
+        default: return nil
         }
     }
 
@@ -2401,6 +2866,7 @@ final class SettingsWindowController: NSWindowController {
         case .devTool: store.devToolHotkey = hotkey
         case .cleaner: store.cleanerHotkey = hotkey
         case .downloader: store.downloaderHotkey = hotkey
+        case .pastePlainText: store.pastePlainTextHotkey = hotkey
         case .selectionBar:
             store.selectionBarHotkey = hotkey
             selectionBarHintLabel?.stringValue = Self.selectionBarHintText(hotkey: hotkey)
@@ -2409,6 +2875,12 @@ final class SettingsWindowController: NSWindowController {
         case .windowMaximize: store.windowMaximizeHotkey = hotkey
         case .windowCenter: store.windowCenterHotkey = hotkey
         case .windowNextDisplay: store.windowNextDisplayHotkey = hotkey
+        case .windowLeftThird, .windowLeftTwoThirds, .windowRightTwoThirds, .windowRightThird,
+             .windowTopLeft, .windowTopRight, .windowBottomLeft, .windowBottomRight,
+             .windowToggleOnTop, .windowRestorePrevious:
+            if let action = windowAction(for: id) {
+                store.setHotkeyForWindowAction(hotkey, for: action)
+            }
         }
     }
 
@@ -2432,11 +2904,16 @@ final class SettingsWindowController: NSWindowController {
         case .devTool: return devToolRecorder
         case .cleaner: return cleanerRecorder
         case .downloader: return downloaderRecorder
+        case .pastePlainText: return pastePlainTextRecorder
         case .selectionBar: return selectionBarRecorder
         // Window rows are created on the fly and never refreshed afterwards,
         // so they carry no stored reference; applying a binding still works
         // through the recorder passed to applyHotkey.
         case .windowLeft, .windowRight, .windowMaximize, .windowCenter, .windowNextDisplay:
+            return nil
+        case .windowLeftThird, .windowLeftTwoThirds, .windowRightTwoThirds, .windowRightThird,
+             .windowTopLeft, .windowTopRight, .windowBottomLeft, .windowBottomRight,
+             .windowToggleOnTop, .windowRestorePrevious:
             return nil
         }
     }
@@ -2632,18 +3109,24 @@ final class SettingsWindowController: NSWindowController {
         if store.translateHotkey == hotkey { return "翻译" }
         if store.correctHotkey == hotkey { return "纠正 + 翻译" }
         if store.captureHotkey == hotkey { return "截图" }
+        if store.recordingHotkey == hotkey { return "录屏" }
         if store.launcherHotkey == hotkey { return "启动器" }
         if store.clipboardHotkey == hotkey { return "剪贴板历史" }
         if store.colorPickerHotkey == hotkey { return "取色" }
         if store.qrCodeHotkey == hotkey { return "二维码" }
         if store.devToolHotkey == hotkey { return "开发工具" }
         if store.cleanerHotkey == hotkey { return "清理" }
+        if store.downloaderHotkey == hotkey { return "下载器" }
+        if store.pastePlainTextHotkey == hotkey { return "粘贴为纯文本" }
         if store.selectionBarHotkey == hotkey { return "划词动作条" }
         if store.windowLeftHotkey == hotkey { return "左半屏" }
         if store.windowRightHotkey == hotkey { return "右半屏" }
         if store.windowMaximizeHotkey == hotkey { return "最大化" }
         if store.windowCenterHotkey == hotkey { return "居中" }
         if store.windowNextDisplayHotkey == hotkey { return "移到下一显示器" }
+        for action in WindowAction.allCases where store.hotkeyForWindowAction(action) == hotkey {
+            return action.title
+        }
         return store.launchItems.first { $0.id != id && $0.hotkey == hotkey }?.name
     }
 

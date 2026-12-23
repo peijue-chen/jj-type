@@ -181,6 +181,29 @@ final class InputSourceKeeper {
         onChanged?()
     }
 
+    /// Re-applies the saved preference after a settings import.
+    func reloadFromPreferences(defaults: UserDefaults = .standard) {
+        let target = defaults.string(forKey: SettingsStore.Key.inputSourceKeeperTarget)
+        let rawMode = defaults.string(forKey: SettingsStore.Key.inputSourceKeeperMode) ?? ""
+        let mode = InputSourceKeeperMode(rawValue: rawMode) ?? .onAppSwitch
+        let enabled = defaults.bool(forKey: SettingsStore.Key.inputSourceKeeper)
+        self.targetID = target
+        self.mode = mode
+        if enabled != isEnabled {
+            isEnabled = enabled
+            if enabled {
+                refreshStatus()
+            } else {
+                cancelPendingCorrection()
+                cancelSettledCorrection()
+                removeObservers()
+            }
+        } else {
+            refreshStatus()
+        }
+        onChanged?()
+    }
+
     /// Re-scans the system. Cheap enough to call when a menu or settings page
     /// opens; also starts/stops the observers when readiness changes.
     func refreshStatus() {

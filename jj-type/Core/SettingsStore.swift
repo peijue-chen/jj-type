@@ -47,6 +47,17 @@ final class SettingsStore {
         static let hotkeyWindowNextDisplay = "jjtype.hotkey.windowNextDisplay"
         static let hotkeyRecording = "jjtype.hotkey.recording"
         static let hotkeyDownloader = "jjtype.hotkey.downloader"
+        static let hotkeyPastePlain = "jjtype.hotkey.pastePlain"
+        static let hotkeyWindowLeftThird = "jjtype.hotkey.windowLeftThird"
+        static let hotkeyWindowLeftTwoThirds = "jjtype.hotkey.windowLeftTwoThirds"
+        static let hotkeyWindowRightTwoThirds = "jjtype.hotkey.windowRightTwoThirds"
+        static let hotkeyWindowRightThird = "jjtype.hotkey.windowRightThird"
+        static let hotkeyWindowTopLeft = "jjtype.hotkey.windowTopLeft"
+        static let hotkeyWindowTopRight = "jjtype.hotkey.windowTopRight"
+        static let hotkeyWindowBottomLeft = "jjtype.hotkey.windowBottomLeft"
+        static let hotkeyWindowBottomRight = "jjtype.hotkey.windowBottomRight"
+        static let hotkeyWindowToggleOnTop = "jjtype.hotkey.windowToggleOnTop"
+        static let hotkeyWindowRestorePrevious = "jjtype.hotkey.windowRestorePrevious"
         static let colorHistory = "jjtype.colorPicker.history"
         static let captureSaveDirectory = "jjtype.capture.saveDirectory"
         static let captureFormat = "jjtype.capture.format"
@@ -125,6 +136,46 @@ final class SettingsStore {
             aiActions = []
         }
         seedBuiltInActions()
+    }
+
+    /// Re-reads every persisted value from UserDefaults (used after importing a
+    /// settings backup) and notifies the owner callbacks. Computed properties
+    /// (hotkeys, capture, recording) read defaults directly so they are already
+    /// current; the decoded collections are cached and must be refreshed here.
+    func reloadFromDefaults() {
+        if let data = defaults.data(forKey: Key.providers),
+           let decoded = try? JSONDecoder().decode([ProviderConfig].self, from: data) {
+            providers = decoded
+        } else {
+            providers = []
+        }
+        activeProviderId = defaults.string(forKey: Key.activeProviderId).flatMap(UUID.init(uuidString:))
+        if let id = activeProviderId, !providers.contains(where: { $0.id == id }) {
+            activeProviderId = nil
+        }
+        if let data = defaults.data(forKey: Key.launchItems),
+           let decoded = try? JSONDecoder().decode([LaunchItem].self, from: data) {
+            launchItems = decoded
+        } else {
+            launchItems = []
+        }
+        if let data = defaults.data(forKey: Key.vaults),
+           let decoded = try? JSONDecoder().decode([Vault].self, from: data) {
+            vaults = decoded
+        } else {
+            vaults = []
+        }
+        if let data = defaults.data(forKey: Key.aiActions),
+           let decoded = try? JSONDecoder().decode([QuickAction].self, from: data) {
+            aiActions = decoded
+        } else {
+            aiActions = []
+        }
+        seedBuiltInActions()
+        onProvidersChanged?()
+        onHotkeyChanged?()
+        onLaunchItemsChanged?()
+        onVaultsChanged?()
     }
 
     /// The built-ins (翻译 / 纠正 / 润色 / 改写) live IN the persisted list so
@@ -297,6 +348,98 @@ final class SettingsStore {
     }
 
     // MARK: - Window tiling hotkeys
+
+    /// Extra window actions (thirds / quadrants / on-top / restore): optional,
+    /// no default binding — nil means unassigned.
+    var windowLeftThirdHotkey: Hotkey? {
+        get { hotkey(forKey: Key.hotkeyWindowLeftThird) }
+        set { setOptionalHotkey(newValue, forKey: Key.hotkeyWindowLeftThird) }
+    }
+    var windowLeftTwoThirdsHotkey: Hotkey? {
+        get { hotkey(forKey: Key.hotkeyWindowLeftTwoThirds) }
+        set { setOptionalHotkey(newValue, forKey: Key.hotkeyWindowLeftTwoThirds) }
+    }
+    var windowRightTwoThirdsHotkey: Hotkey? {
+        get { hotkey(forKey: Key.hotkeyWindowRightTwoThirds) }
+        set { setOptionalHotkey(newValue, forKey: Key.hotkeyWindowRightTwoThirds) }
+    }
+    var windowRightThirdHotkey: Hotkey? {
+        get { hotkey(forKey: Key.hotkeyWindowRightThird) }
+        set { setOptionalHotkey(newValue, forKey: Key.hotkeyWindowRightThird) }
+    }
+    var windowTopLeftHotkey: Hotkey? {
+        get { hotkey(forKey: Key.hotkeyWindowTopLeft) }
+        set { setOptionalHotkey(newValue, forKey: Key.hotkeyWindowTopLeft) }
+    }
+    var windowTopRightHotkey: Hotkey? {
+        get { hotkey(forKey: Key.hotkeyWindowTopRight) }
+        set { setOptionalHotkey(newValue, forKey: Key.hotkeyWindowTopRight) }
+    }
+    var windowBottomLeftHotkey: Hotkey? {
+        get { hotkey(forKey: Key.hotkeyWindowBottomLeft) }
+        set { setOptionalHotkey(newValue, forKey: Key.hotkeyWindowBottomLeft) }
+    }
+    var windowBottomRightHotkey: Hotkey? {
+        get { hotkey(forKey: Key.hotkeyWindowBottomRight) }
+        set { setOptionalHotkey(newValue, forKey: Key.hotkeyWindowBottomRight) }
+    }
+    var windowToggleOnTopHotkey: Hotkey? {
+        get { hotkey(forKey: Key.hotkeyWindowToggleOnTop) }
+        set { setOptionalHotkey(newValue, forKey: Key.hotkeyWindowToggleOnTop) }
+    }
+    var windowRestorePreviousHotkey: Hotkey? {
+        get { hotkey(forKey: Key.hotkeyWindowRestorePrevious) }
+        set { setOptionalHotkey(newValue, forKey: Key.hotkeyWindowRestorePrevious) }
+    }
+
+    /// Live binding for a window action (required ones always return a value;
+    /// the 1.33.0 additions return their optional binding).
+    func hotkeyForWindowAction(_ action: WindowAction) -> Hotkey? {
+        switch action {
+        case .leftHalf: return windowLeftHotkey
+        case .rightHalf: return windowRightHotkey
+        case .maximize: return windowMaximizeHotkey
+        case .center: return windowCenterHotkey
+        case .nextDisplay: return windowNextDisplayHotkey
+        case .leftThird: return windowLeftThirdHotkey
+        case .leftTwoThirds: return windowLeftTwoThirdsHotkey
+        case .rightTwoThirds: return windowRightTwoThirdsHotkey
+        case .rightThird: return windowRightThirdHotkey
+        case .topLeft: return windowTopLeftHotkey
+        case .topRight: return windowTopRightHotkey
+        case .bottomLeft: return windowBottomLeftHotkey
+        case .bottomRight: return windowBottomRightHotkey
+        case .toggleOnTop: return windowToggleOnTopHotkey
+        case .restorePrevious: return windowRestorePreviousHotkey
+        }
+    }
+
+    /// Sets (or clears, with nil) the binding of a window action. The five
+    /// legacy actions keep their non-optional properties.
+    func setHotkeyForWindowAction(_ hotkey: Hotkey?, for action: WindowAction) {
+        switch action {
+        case .leftHalf: if let hotkey { windowLeftHotkey = hotkey }
+        case .rightHalf: if let hotkey { windowRightHotkey = hotkey }
+        case .maximize: if let hotkey { windowMaximizeHotkey = hotkey }
+        case .center: if let hotkey { windowCenterHotkey = hotkey }
+        case .nextDisplay: if let hotkey { windowNextDisplayHotkey = hotkey }
+        case .leftThird: windowLeftThirdHotkey = hotkey
+        case .leftTwoThirds: windowLeftTwoThirdsHotkey = hotkey
+        case .rightTwoThirds: windowRightTwoThirdsHotkey = hotkey
+        case .rightThird: windowRightThirdHotkey = hotkey
+        case .topLeft: windowTopLeftHotkey = hotkey
+        case .topRight: windowTopRightHotkey = hotkey
+        case .bottomLeft: windowBottomLeftHotkey = hotkey
+        case .bottomRight: windowBottomRightHotkey = hotkey
+        case .toggleOnTop: windowToggleOnTopHotkey = hotkey
+        case .restorePrevious: windowRestorePreviousHotkey = hotkey
+        }
+    }
+
+    var pastePlainTextHotkey: Hotkey {
+        get { hotkey(forKey: Key.hotkeyPastePlain) ?? .defaultPastePlainText }
+        set { saveHotkey(newValue, forKey: Key.hotkeyPastePlain); onHotkeyChanged?() }
+    }
 
     var windowLeftHotkey: Hotkey {
         get { hotkey(forKey: Key.hotkeyWindowLeft) ?? .defaultWindowLeft }
@@ -672,5 +815,14 @@ final class SettingsStore {
         if let data = try? JSONEncoder().encode(hotkey) {
             defaults.set(data, forKey: key)
         }
+    }
+
+    private func setOptionalHotkey(_ hotkey: Hotkey?, forKey key: String) {
+        if let hotkey {
+            saveHotkey(hotkey, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+        onHotkeyChanged?()
     }
 }

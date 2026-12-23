@@ -48,6 +48,56 @@ final class DownloadFlippedContainer: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// Window content view accepting dragged links / text. Links dragged from a
+/// browser arrive as `.URL` pasteboard items; pasted plain text arrives as
+/// `.string`. The controller parses and queues every http(s) link it finds.
+final class DownloadDropContentView: NSView {
+    var onDropText: ((String) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.URL, .string, .fileURL])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        droppedText(from: sender.draggingPasteboard).isEmpty ? [] : .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        droppedText(from: sender.draggingPasteboard).isEmpty ? [] : .copy
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let text = droppedText(from: sender.draggingPasteboard)
+        guard !text.isEmpty else { return false }
+        onDropText?(text)
+        return true
+    }
+
+    private func droppedText(from pasteboard: NSPasteboard) -> String {
+        var lines: [String] = []
+        if let items = pasteboard.pasteboardItems {
+            for item in items {
+                if let value = item.string(forType: .URL) ?? item.string(forType: .string) {
+                    lines.append(value)
+                }
+            }
+        }
+        if lines.isEmpty, let value = pasteboard.string(forType: .string) {
+            lines.append(value)
+        }
+        let filtered = lines.filter { line in
+            !DownloadBatchParser.extractURLs(from: line).isEmpty
+        }
+        return filtered.joined(separator: "\n")
+    }
+}
+
 /// Rounded input card around the URL field. The accent border and a soft
 /// shadow appear while the field is being edited, so keyboard focus needs no
 /// native focus ring (a ring around the bare text looked detached inside the
@@ -678,7 +728,7 @@ final class DownloadWindowController: NSWindowController, NSWindowDelegate {
     }
 
     convenience init() {
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: 720, height: 560))
+        let content = DownloadDropContentView(frame: NSRect(x: 0, y: 0, width: 720, height: 560))
         let window = NSWindow(contentRect: content.bounds,
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered,
@@ -702,6 +752,9 @@ final class DownloadWindowController: NSWindowController, NSWindowDelegate {
         window.delegate = self
         window.contentView = content
         buildLayout(in: content)
+        content.onDropText = { [weak self] text in
+            self?.enqueue(linksFrom: text)
+        }
     }
 
     // MARK: Public API
@@ -774,7 +827,7 @@ final class DownloadWindowController: NSWindowController, NSWindowDelegate {
 
     private func buildLayout(in content: NSView) {
         urlField.translatesAutoresizingMaskIntoConstraints = false
-        urlField.placeholderString = "粘贴下载链接（http / https）"
+        urlField.placeholderString = "粘贴一个或多个下载链接（http / https），或直接拖入链接"
         urlField.font = Theme.body()
         // The rounded card is the visual edge; the field itself stays flat so
         // there is no double border / nested bezel.
@@ -1038,7 +1091,7 @@ final class DownloadWindowController: NSWindowController, NSWindowDelegate {
         switch tab {
         case .active:
             emptyTitleLabel.stringValue = "暂无下载任务"
-            emptyHintLabel.stringValue = "粘贴一个 http/https 链接开始下载"
+            emptyHintLabel.stringValue = "粘贴一个或多个 http/https 链接，或把链接拖进窗口"
         case .paused:
             emptyTitleLabel.stringValue = "没有已暂停的任务"
             emptyHintLabel.stringValue = "暂停或失败的任务会显示在这里"
@@ -1241,18 +1294,52 @@ final class DownloadWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc private func startClicked() {
-        do {
-            try manager.start(urlString: urlField.stringValue)
-            urlField.stringValue = ""
-            messageLabel.textColor = .secondaryLabelColor
-            messageLabel.stringValue = directoryHint
-            // A new task starts in 下载中 — jump there so its row is visible
-            // even when the user was on another tab.
-            selectTab(.active)
-        } catch {
+        let raw = urlField.stringValue
+        if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             messageLabel.textColor = .systemRed
-            messageLabel.stringValue = error.localizedDescription
+            messageLabel.stringValue = "请输入下载链接"
+            return
         }
+        if enqueue(linksFrom: raw) {
+            urlField.stringValue = ""
+        }
+    }
+
+    /// Adds every http(s) link found in `text`. Returns true when at least one
+    /// task was queued (so the caller clears the input field).
+    @discardableResult
+    private func enqueue(linksFrom text: String) -> Bool {
+        let urls = DownloadBatchParser.extractURLs(from: text)
+        guard !urls.isEmpty else {
+            messageLabel.textColor = .systemRed
+            messageLabel.stringValue = "未找到有效的 http/https 链接"
+            return false
+        }
+        var added = 0
+        var failures: [String] = []
+        for url in urls {
+            do {
+                try manager.start(urlString: url)
+                added += 1
+            } catch {
+                failures.append(error.localizedDescription)
+            }
+        }
+        if added > 0 {
+            messageLabel.textColor = .secondaryLabelColor
+            if failures.isEmpty {
+                messageLabel.stringValue = added == 1
+                    ? directoryHint
+                    : "已添加 \(added) 个下载任务 · \(directoryHint)"
+            } else {
+                messageLabel.stringValue = "已添加 \(added) 个任务，\(failures.count) 个未添加：\(failures[0])"
+            }
+            selectTab(.active)
+            return true
+        }
+        messageLabel.textColor = .systemRed
+        messageLabel.stringValue = failures.first ?? "未找到有效的 http/https 链接"
+        return false
     }
 
     private func toggle(_ id: UUID) {

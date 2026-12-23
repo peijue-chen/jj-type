@@ -112,6 +112,13 @@ final class DevToolWindowController: NSWindowController {
     private let inputTextView = NSTextView(usingTextLayoutManager: true)
     private let resultTextView = NSTextView(usingTextLayoutManager: true)
 
+    // Top-level mode: 转换 (the original JSON/Base64/URI/hash/Naming tools)
+    // vs 文本 (文本处理 / 正则测试 / 文本对比).
+    private let modeControl = NSSegmentedControl(
+        labels: ["转换", "文本"], trackingMode: .selectOne, target: nil, action: nil)
+    private let converterContainer = NSView()
+    private let textPanel = DevToolTextPanel()
+
     // JSON tree result.
     private let outlineView = NSOutlineView()
     private var treeRoot: JSONNode?
@@ -198,7 +205,11 @@ final class DevToolWindowController: NSWindowController {
         // Activate FIRST so the key-window promotion sticks over other apps.
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
-        window?.makeFirstResponder(inputTextView)
+        if modeControl.selectedSegment == 1 {
+            textPanel.focusActiveInput()
+        } else {
+            window?.makeFirstResponder(inputTextView)
+        }
     }
 
     /// Single close path (Esc/⌘W/toggle): clears every heavy variable FIRST
@@ -226,6 +237,7 @@ final class DevToolWindowController: NSWindowController {
         prettyText = ""
         resultTextStale = false
         outlineView.reloadData()
+        textPanel.clear()
     }
 
     // MARK: - Layout
@@ -364,17 +376,43 @@ final class DevToolWindowController: NSWindowController {
         // Manual vertical assembly (NOT a single NSStackView): the input card
         // hugs its content, the RESULT card stretches to the window bottom —
         // growing the window grows the JSON tree area, nothing else.
-        view.addSubview(inputCard)
-        view.addSubview(resultCard)
-        NSLayoutConstraint.activate([
-            inputCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            inputCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            inputCard.topAnchor.constraint(equalTo: view.topAnchor, constant: 14),
+        modeControl.segmentStyle = .rounded
+        modeControl.selectedSegment = 0
+        modeControl.target = self
+        modeControl.action = #selector(modeChanged(_:))
+        modeControl.translatesAutoresizingMaskIntoConstraints = false
 
-            resultCard.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            resultCard.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+        converterContainer.translatesAutoresizingMaskIntoConstraints = false
+        converterContainer.addSubview(inputCard)
+        converterContainer.addSubview(resultCard)
+
+        view.addSubview(modeControl)
+        view.addSubview(converterContainer)
+        view.addSubview(textPanel)
+        textPanel.isHidden = true
+
+        NSLayoutConstraint.activate([
+            modeControl.topAnchor.constraint(equalTo: view.topAnchor, constant: 8),
+            modeControl.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+
+            converterContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            converterContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            converterContainer.topAnchor.constraint(equalTo: modeControl.bottomAnchor, constant: 6),
+            converterContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            textPanel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            textPanel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            textPanel.topAnchor.constraint(equalTo: modeControl.bottomAnchor, constant: 10),
+            textPanel.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -14),
+
+            inputCard.leadingAnchor.constraint(equalTo: converterContainer.leadingAnchor, constant: 16),
+            inputCard.trailingAnchor.constraint(equalTo: converterContainer.trailingAnchor, constant: -16),
+            inputCard.topAnchor.constraint(equalTo: converterContainer.topAnchor),
+
+            resultCard.leadingAnchor.constraint(equalTo: converterContainer.leadingAnchor, constant: 16),
+            resultCard.trailingAnchor.constraint(equalTo: converterContainer.trailingAnchor, constant: -16),
             resultCard.topAnchor.constraint(equalTo: inputCard.bottomAnchor, constant: 14),
-            resultCard.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -14),
+            resultCard.bottomAnchor.constraint(equalTo: converterContainer.bottomAnchor, constant: -12),
 
             inputScroll.widthAnchor.constraint(
                 equalTo: inputCard.widthAnchor, constant: -Theme.cardPadding * 2),
@@ -396,6 +434,17 @@ final class DevToolWindowController: NSWindowController {
 
         // Text view starts hidden; the tree view is the default for JSON.
         applyViewMode()
+    }
+
+    @objc private func modeChanged(_ sender: NSSegmentedControl) {
+        let textMode = sender.selectedSegment == 1
+        converterContainer.isHidden = textMode
+        textPanel.isHidden = !textMode
+        if textMode {
+            textPanel.focusActiveInput()
+        } else {
+            window?.makeFirstResponder(inputTextView)
+        }
     }
 
     private func makeRoundedScroll(for document: NSView) -> NSScrollView {

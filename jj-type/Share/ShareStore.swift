@@ -20,6 +20,9 @@ final class ShareStore {
         static let enabled = "jjtype.share.enabled"
         static let port = "jjtype.share.port"
         static let location = "jjtype.share.location"
+        static let uploadsEnabled = "jjtype.share.uploadsEnabled"
+        static let sharedText = "jjtype.share.text"
+        static let sharedTextUpdatedAt = "jjtype.share.textUpdatedAt"
     }
 
     /// Fixed id for the synthetic "share folder" entry guests see first.
@@ -30,8 +33,14 @@ final class ShareStore {
     private let defaults: UserDefaults
     private(set) var items: [ShareItem]
     private(set) var isEnabled: Bool
+    /// Guests may upload into the user-chosen share folder (default ON; only
+    /// effective when a custom location is set).
+    private(set) var uploadsEnabled: Bool
     /// User-chosen folder for COPY payloads; nil → the app's default storage.
     private(set) var customLocation: URL?
+    /// Shared text note: readable / writable / clearable from the web page.
+    private(set) var sharedText: String
+    private(set) var sharedTextUpdatedAt: Date?
     var port: UInt16 {
         didSet {
             guard port != oldValue else { return }
@@ -87,9 +96,12 @@ final class ShareStore {
             items = []
         }
         isEnabled = defaults.bool(forKey: Key.enabled)
+        uploadsEnabled = defaults.bool(forKey: Key.uploadsEnabled)
         if let path = defaults.string(forKey: Key.location), !path.isEmpty {
             customLocation = URL(fileURLWithPath: path, isDirectory: true)
         }
+        sharedText = defaults.string(forKey: Key.sharedText) ?? ""
+        sharedTextUpdatedAt = defaults.object(forKey: Key.sharedTextUpdatedAt) as? Date
         let storedPort = defaults.integer(forKey: Key.port)
         port = storedPort > 1023 && storedPort < 65535
             ? UInt16(storedPort) : Self.defaultPort
@@ -97,6 +109,29 @@ final class ShareStore {
                                                  withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: Self.trashRoot,
                                                  withIntermediateDirectories: true)
+    }
+
+    /// Re-reads everything from UserDefaults after a settings import.
+    func reloadFromDefaults() {
+        if let data = defaults.data(forKey: Key.items),
+           let decoded = try? JSONDecoder().decode([ShareItem].self, from: data) {
+            items = decoded
+        } else {
+            items = []
+        }
+        isEnabled = defaults.bool(forKey: Key.enabled)
+        uploadsEnabled = defaults.bool(forKey: Key.uploadsEnabled)
+        if let path = defaults.string(forKey: Key.location), !path.isEmpty {
+            customLocation = URL(fileURLWithPath: path, isDirectory: true)
+        } else {
+            customLocation = nil
+        }
+        sharedText = defaults.string(forKey: Key.sharedText) ?? ""
+        sharedTextUpdatedAt = defaults.object(forKey: Key.sharedTextUpdatedAt) as? Date
+        let storedPort = defaults.integer(forKey: Key.port)
+        port = storedPort > 1023 && storedPort < 65535
+            ? UInt16(storedPort) : Self.defaultPort
+        onChange?()
     }
 
     // MARK: - Mutations
@@ -127,6 +162,48 @@ final class ShareStore {
         isEnabled = enabled
         defaults.set(enabled, forKey: Key.enabled)
         onChange?()
+    }
+
+    func setUploadsEnabled(_ enabled: Bool) {
+        guard uploadsEnabled != enabled else { return }
+        uploadsEnabled = enabled
+        defaults.set(enabled, forKey: Key.uploadsEnabled)
+        onChange?()
+    }
+
+    /// Replaces the shared text note. Empty content clears both the text and
+    /// its timestamp; otherwise the update time is stamped to now.
+    func setSharedText(_ content: String) {
+        guard sharedText != content else { return }
+        sharedText = content
+        if content.isEmpty {
+            sharedTextUpdatedAt = nil
+            defaults.removeObject(forKey: Key.sharedText)
+            defaults.removeObject(forKey: Key.sharedTextUpdatedAt)
+        } else {
+            let now = Date()
+            sharedTextUpdatedAt = now
+            defaults.set(content, forKey: Key.sharedText)
+            defaults.set(now, forKey: Key.sharedTextUpdatedAt)
+        }
+        onChange?()
+    }
+
+    /// "name.ext" → "name.ext", "name 2.ext", "name 3.ext" … Shared by COPY
+    /// add and guest uploads.
+    nonisolated static func uniqueDestination(in directory: URL, name: String) -> URL {
+        let fm = FileManager.default
+        var candidate = directory.appendingPathComponent(name)
+        guard fm.fileExists(atPath: candidate.path) else { return candidate }
+        let base = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+        var counter = 2
+        repeat {
+            let suffixed = ext.isEmpty ? "\(base) \(counter)" : "\(base) \(counter).\(ext)"
+            candidate = directory.appendingPathComponent(suffixed)
+            counter += 1
+        } while fm.fileExists(atPath: candidate.path)
+        return candidate
     }
 
     // MARK: - Sizes

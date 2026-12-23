@@ -42,6 +42,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Holds the create/unlock sheet while it is on screen.
     private var vaultSheet: NSWindowController?
     private var inFlightTask: Task<Void, Never>?
+    /// A manual 检查更新… from the status menu: report the outcome with an alert.
+    private var pendingManualUpdateCheck = false
     /// Source text of the last successful ⌥+E capture — the input for the
     /// result panel's AI quick actions.
     private var lastCapturedSourceText: String?
@@ -58,6 +60,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        SystemMonitor.shared.onChange = { [weak self] in
+            MainActor.assumeIsolated { self?.configureStatusIcon() }
+        }
+        SystemMonitor.shared.reload()
         configureStatusIcon()
         rebuildStatusMenu()
 
@@ -98,6 +104,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor in self.settingsWindow?.refreshVaultSection() }
             }
         }
+        // Settings backup import: every cached store must be re-read and the
+        // menu / hotkeys / pages refreshed.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(settingsImported(_:)),
+            name: .jjTypeSettingsImported, object: nil)
         // Vaults: mount-state changes rebuild the menu and the settings page.
         // `start()` reconciles images mounted in an earlier session (or from
         // Finder) and installs the auto-lock triggers.
@@ -135,6 +146,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // came alive when the download window was first opened, so queued
         // tasks sat untouched after a relaunch.
         _ = DownloadManager.shared
+        DownloadNotifier.shared.configure()
+        DownloadNotifier.shared.onOpenDownloader = { [weak self] in
+            MainActor.assumeIsolated { self?.downloaderWindowIfNeeded().present() }
+        }
 
         // Input-source keeper: restores the saved preference and starts the
         // observers. It stays inert unless the target input source is actually
@@ -224,6 +239,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkeyManager.onDownloader = { [weak self] in
             MainActor.assumeIsolated { self?.toggleDownloaderWindow() }
         }
+        hotkeyManager.onPastePlainText = { [weak self] in
+            MainActor.assumeIsolated { self?.pastePlainTextFromClipboard() }
+        }
         hotkeyManager.onLaunchItem = { [weak self] slot in
             MainActor.assumeIsolated { self?.openLaunchItem(slot: slot) }
         }
@@ -231,11 +249,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated { self?.performWindowAction(action) }
         }
 
+        // Update checker: daily automatic check + manual check from the menu /
+        // Settings → 通用. State changes rebuild the menu (new-version row).
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(updateStateChanged(_:)),
+            name: UpdateChecker.didChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(systemMonitorChanged(_:)),
+            name: .jjTypeSystemMonitorChanged, object: nil)
+        UpdateChecker.shared.autoCheckIfNeeded()
+
         captureOverlay.onFinish = { [weak self] image, copied in
             self?.saveCapturedImage(image, alsoCopied: copied)
         }
         captureOverlay.onAIVision = { [weak self] image, task in
             MainActor.assumeIsolated { self?.runScreenshotVision(image, task: task) }
+        }
+        captureOverlay.onTranslateRecognizedText = { [weak self] text, point in
+            MainActor.assumeIsolated { self?.runScreenshotTranslate(text, near: point) }
         }
         // Recording settings are read at record time; the overlay never owns
         // the store.
@@ -372,7 +403,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Brand "JJ▮" template image (adapts to light/dark menu bar) with a
     /// bulletproof text fallback: nil image OR zero-size → visible "文A" title.
     private func configureStatusIcon() {
-        guard let button = statusItem?.button else { return }
+        guard let statusItem, let button = statusItem.button else { return }
+        let monitorText = SystemMonitor.shared.displayText
+        statusItem.length = monitorText.isEmpty
+            ? NSStatusItem.squareLength
+            : NSStatusItem.variableLength
         // While keep-awake is on, the icon swaps to a coffee cup — a
         // glance-level "this Mac will not sleep" indicator that needs no menu.
         let symbol: NSImage?
@@ -385,15 +420,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             symbol = Theme.menuBarImage()
         }
+        button.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
         if let symbol, symbol.size.width > 0, symbol.size.height > 0 {
             button.imageScaling = .scaleProportionallyDown
-            button.title = ""
             button.image = symbol
+            button.imagePosition = monitorText.isEmpty ? .imageOnly : .imageLeading
+            button.imageHugsTitle = true
+            button.title = monitorText
         } else {
             button.image = nil
-            button.title = "文A"
+            button.title = monitorText.isEmpty ? "文A" : "文A \(monitorText)"
         }
-        button.toolTip = "JJType"
+        button.toolTip = monitorText.isEmpty ? "JJType" : "JJType · \(monitorText)"
     }
 
     private var isRebuildingStatusMenu = false
@@ -424,6 +462,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                      action: #selector(openColorPicker), keyEquivalent: "").target = self
         menu.addItem(withTitle: "剪贴板历史  \(settingsStore.clipboardHotkey.displayText)",
                      action: #selector(openClipboardHistory), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "粘贴为纯文本  \(settingsStore.pastePlainTextHotkey.displayText)",
+                     action: #selector(pastePlainTextFromMenu), keyEquivalent: "").target = self
         menu.addItem(moreToolsMenuItem())
         menu.addItem(windowMenuItem())
         menu.addItem(keepAwakeMenuItem())
@@ -452,6 +492,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         menu.addItem(.separator())
+        if case .available(let version, let url) = UpdateChecker.shared.state {
+            let update = NSMenuItem(title: "有新版本 \(version) 可下载",
+                                    action: #selector(openUpdateRelease(_:)), keyEquivalent: "")
+            update.target = self
+            update.representedObject = url
+            update.image = NSImage(systemSymbolName: "arrow.down.circle.fill",
+                                   accessibilityDescription: nil)
+            menu.addItem(update)
+        } else {
+            menu.addItem(withTitle: "检查更新…", action: #selector(checkForUpdatesFromMenu),
+                         keyEquivalent: "").target = self
+        }
         menu.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: ",").target = self
         // Guides appear only while their grant is missing, so an authorized
         // machine gets a clean menu. Automation has no silent preflight (any
@@ -727,21 +779,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func windowMenuItem() -> NSMenuItem {
         let parent = NSMenuItem(title: "窗口", action: nil, keyEquivalent: "")
         let submenu = NSMenu()
-        let entries: [(WindowAction, Hotkey)] = [
-            (.leftHalf, settingsStore.windowLeftHotkey),
-            (.rightHalf, settingsStore.windowRightHotkey),
-            (.maximize, settingsStore.windowMaximizeHotkey),
-            (.center, settingsStore.windowCenterHotkey),
-            (.nextDisplay, settingsStore.windowNextDisplayHotkey),
+        let groups: [[WindowAction]] = [
+            [.leftHalf, .rightHalf, .maximize, .center, .nextDisplay],
+            [.leftThird, .leftTwoThirds, .rightTwoThirds, .rightThird],
+            [.topLeft, .topRight, .bottomLeft, .bottomRight],
+            [.toggleOnTop, .restorePrevious],
         ]
-        for (action, hotkey) in entries {
-            let item = NSMenuItem(title: "\(action.title)  \(hotkey.displayText)",
-                                  action: #selector(windowActionClicked(_:)),
-                                  keyEquivalent: "")
-            item.target = self
-            item.representedObject = action.rawValue
-            item.image = NSImage(systemSymbolName: action.symbol, accessibilityDescription: nil)
-            submenu.addItem(item)
+        for (groupIndex, actions) in groups.enumerated() {
+            if groupIndex > 0 { submenu.addItem(.separator()) }
+            for action in actions {
+                let hotkeyText = settingsStore.hotkeyForWindowAction(action)
+                    .map { "  \($0.displayText)" } ?? ""
+                let item = NSMenuItem(title: "\(action.title)\(hotkeyText)",
+                                      action: #selector(windowActionClicked(_:)),
+                                      keyEquivalent: "")
+                item.target = self
+                item.representedObject = action.rawValue
+                item.image = NSImage(systemSymbolName: action.symbol, accessibilityDescription: nil)
+                    ?? NSImage(systemSymbolName: "rectangle.inset.filled",
+                               accessibilityDescription: nil)
+                submenu.addItem(item)
+            }
         }
         submenu.addItem(.separator())
         let hint = NSMenuItem(title: "作用于当前最前窗口 · 需要辅助功能权限",
@@ -750,6 +808,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         submenu.addItem(hint)
         parent.submenu = submenu
         return parent
+    }
+
+    // MARK: - Settings import & update checks
+
+    @objc private func settingsImported(_ notification: Notification) {
+        settingsStore.reloadFromDefaults()
+        netWatch.updateConfig(settingsStore.netWatchConfig)
+        inputSourceKeeper.reloadFromPreferences()
+        ShareService.shared.reloadFromDefaults()
+        vaultManager.vaultsDidChange()
+        SystemMonitor.shared.reload()
+        configureStatusIcon()
+        rebuildStatusMenu()
+        reregisterHotkeys()
+        settingsWindow?.reloadAfterImport()
+        DiagnosticLog.note("settings backup imported")
+    }
+
+    @objc private func systemMonitorChanged(_ notification: Notification) {
+        SystemMonitor.shared.reload()
+    }
+
+    @objc private func checkForUpdatesFromMenu() {
+        pendingManualUpdateCheck = true
+        UpdateChecker.shared.check(manual: true)
+    }
+
+    @objc private func openUpdateRelease(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    @objc private func updateStateChanged(_ notification: Notification) {
+        rebuildStatusMenu()
+        guard pendingManualUpdateCheck else { return }
+        switch UpdateChecker.shared.state {
+        case .checking, .idle:
+            return
+        case .available(let version, let url):
+            pendingManualUpdateCheck = false
+            let alert = NSAlert()
+            alert.messageText = "发现新版本 \(version)"
+            alert.informativeText = "当前版本 \(UpdateChecker.currentVersion)。是否前往 GitHub Releases 页面下载？"
+            alert.addButton(withTitle: "前往下载")
+            alert.addButton(withTitle: "稍后")
+            if alert.runModal() == .alertFirstButtonReturn {
+                NSWorkspace.shared.open(url)
+            }
+        case .upToDate(let version):
+            pendingManualUpdateCheck = false
+            CaptureToast.shared.show("已是最新版本（\(version)）", symbol: "checkmark.circle.fill")
+        case .failed(let message):
+            pendingManualUpdateCheck = false
+            let alert = NSAlert()
+            alert.messageText = "检查更新失败"
+            alert.informativeText = message
+            alert.runModal()
+        }
     }
 
     @objc private func windowActionClicked(_ sender: NSMenuItem) {
@@ -766,8 +882,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A refusal is worth saying out loud: the usual causes are a full-screen
         // app or a window that does not accept AX resizing.
         if !WindowManager.perform(action) {
-            CaptureToast.shared.show("无法调整当前窗口（全屏应用或不支持窗口调整）",
-                                     symbol: "rectangle.slash")
+            let message: String
+            switch action {
+            case .toggleOnTop:
+                message = "无法置顶当前窗口（系统可能不支持该窗口）"
+            case .restorePrevious:
+                message = "没有可恢复的窗口位置"
+            default:
+                message = "无法调整当前窗口（全屏应用或不支持窗口调整）"
+            }
+            CaptureToast.shared.show(message, symbol: action == .toggleOnTop
+                                     ? "arrow.up.to.line" : "rectangle.slash")
         }
     }
 
@@ -1120,6 +1245,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openClipboardHistory() {
         clipboardHistoryPanelIfNeeded().present(entries: ClipboardHistoryService.shared.entries)
+    }
+
+    private func pastePlainTextFromClipboard() {
+        if !ClipboardHistoryService.shared.pasteCurrentClipboardAsPlainText() {
+            CaptureToast.shared.show("当前剪贴板里没有可粘贴的文本", symbol: "doc.plaintext")
+        }
+    }
+
+    @objc private func pastePlainTextFromMenu() {
+        pastePlainTextFromClipboard()
     }
 
     private func clipboardHistoryPanelIfNeeded() -> ClipboardHistoryPanelController {
@@ -1855,6 +1990,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: - Screenshot OCR → translation
+
+    /// 「翻译文字」 on the capture toolbar: OCR text from the selection runs the
+    /// exact same LanguageRouter → PromptBuilder → parse/retry pipeline as the
+    /// built-in 翻译 quick action, with the result panel anchored at the
+    /// selection centre instead of the mouse.
+    private func runScreenshotTranslate(_ text: String, near point: CGPoint) {
+        let source = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !source.isEmpty, let panel = resultPanel else { return }
+        SelectionActionBarController.shared.dismiss()
+        lastCapturedSourceText = source
+        panel.quickActions = settingsStore.aiActions
+        panel.sourceText = source
+        guard let provider = settingsStore.activeProvider else {
+            panel.showError("尚未选择当前使用的 AI 服务，请在菜单栏图标或设置… 中选择")
+            return
+        }
+        inFlightTask?.cancel()
+        panel.showQuickLoading(actionName: "翻译", near: NSPoint(x: point.x, y: point.y))
+        DiagnosticLog.note("ocr-translate start len=\(source.count) provider=\(provider.model)")
+        inFlightTask = Task { [aiClient, panel] in
+            do {
+                guard let apiKey = KeychainStore.loadAPIKey(for: provider.id), !apiKey.isEmpty else {
+                    panel.showError("该服务未配置 API Key，请在设置中填写")
+                    return
+                }
+                let task = LanguageRouter.makeTask(text: source)
+                let systemPrompt = PromptBuilder.systemPrompt(mode: .translate,
+                                                              language: task.language)
+                let userPrompt = PromptBuilder.userPrompt(text: source, mode: .translate)
+                var reply = try await aiClient.stream(provider: provider, apiKey: apiKey,
+                                                      systemPrompt: systemPrompt,
+                                                      userPrompt: userPrompt,
+                                                      jsonMode: true) { preview in
+                    guard !Task.isCancelled else { return }
+                    panel.showStreamPreview(preview)
+                }
+                if Task.isCancelled { return }
+                if PromptBuilder.parse(reply) == nil {
+                    DiagnosticLog.note("ocr-translate parse failed — retrying once")
+                    reply = try await aiClient.complete(provider: provider, apiKey: apiKey,
+                                                        systemPrompt: systemPrompt,
+                                                        userPrompt: userPrompt)
+                }
+                guard !Task.isCancelled else { return }
+                guard let result = PromptBuilder.parse(reply) else {
+                    panel.showError("AI 返回异常（未包含有效结果，可能被截断），请重试")
+                    return
+                }
+                let translated = (result.translation.isEmpty
+                                  ? result.corrected : result.translation)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !translated.isEmpty else {
+                    panel.showError("AI 返回为空（可能被截断），请重试或更换模型")
+                    return
+                }
+                panel.showQuickResult(title: "翻译", text: translated,
+                                      replaceEnabled: AccessibilityPermission.isGranted)
+                recordTranslation(input: source, output: translated)
+            } catch {
+                guard !Task.isCancelled else { return }
+                DiagnosticLog.note("ocr-translate error: \(error.localizedDescription)")
+                panel.showError(Self.errorMessage(for: error))
+            }
+        }
+    }
+
     // MARK: - Launch items
 
     /// Launcher hotkey: toggles, so pressing it twice is a no-op instead of
@@ -1875,6 +2077,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.onOpenApp = { [weak self] url in self?.openApplication(at: url) }
         controller.onOpenDirect = { [weak self] raw in self?.openDirect(raw) }
         controller.onOpenSystem = { [weak self] command in self?.performSystemCommand(command) }
+        controller.onOpenSettingsPane = { [weak self] pane in self?.openSystemSettingsPane(pane) }
+        controller.onRunShortcut = { [weak self] name in self?.runShortcut(named: name) }
+        controller.onFindPort = { [weak self] port in self?.inspectPort(port) }
         launcherWindow = controller
         return controller
     }
@@ -1964,6 +2169,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: - Launcher extras (System Settings panes / Shortcuts / ports)
+
+    private func openSystemSettingsPane(_ pane: SystemSettingsPane) {
+        guard SystemSettingsCatalog.open(pane) else {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "无法打开系统设置"
+            alert.informativeText = "未能打开「\(pane.title)」，请手动打开 系统设置。"
+            alert.runModal()
+            return
+        }
+    }
+
+    private func runShortcut(named name: String) {
+        CaptureToast.shared.show("正在运行快捷指令「\(name)」…", symbol: "bolt.fill")
+        Task { @MainActor in
+            let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    try ShortcutRunner.run(name: name)
+                    return .success(())
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            switch result {
+            case .success:
+                CaptureToast.shared.show("已运行快捷指令「\(name)」", symbol: "bolt.fill")
+            case .failure(let error):
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.messageText = "无法运行快捷指令「\(name)」"
+                alert.informativeText = error.localizedDescription
+                alert.runModal()
+            }
+        }
+    }
+
+    private func inspectPort(_ port: Int) {
+        Task { @MainActor in
+            let processes = await Task.detached(priority: .userInitiated) {
+                PortProcessFinder.listeners(on: port)
+            }.value
+            NSApp.activate(ignoringOtherApps: true)
+            guard !processes.isEmpty else {
+                let alert = NSAlert()
+                alert.messageText = "端口 \(port) 未被占用"
+                alert.informativeText = "没有找到正在监听 TCP \(port) 的进程。"
+                alert.runModal()
+                return
+            }
+            let list = processes.map { "PID \($0.pid) · \($0.command)" }.joined(separator: "\n")
+            let alert = NSAlert()
+            alert.messageText = "端口 \(port) 被以下进程占用"
+            alert.informativeText = "\(list)\n\n结束进程会向它发送 SIGTERM，未保存的数据可能丢失。"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "结束进程")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            let failures = await Task.detached(priority: .userInitiated) { () -> [String] in
+                processes.compactMap { process in
+                    PortProcessFinder.terminate(pid: process.pid)
+                        .map { "PID \(process.pid)（\(process.command)）：\($0)" }
+                }
+            }.value
+            if failures.isEmpty {
+                CaptureToast.shared.show("已结束 \(processes.count) 个进程", symbol: "xmark.circle")
+            } else {
+                let failure = NSAlert()
+                failure.messageText = "部分进程未能结束"
+                failure.informativeText = failures.joined(separator: "\n")
+                failure.runModal()
+            }
+        }
+    }
+
     /// Hotkey path: the slot is the identity, the item is looked up fresh so
     /// edits take effect without re-registering anything.
     private func openLaunchItem(slot: UInt32) {
@@ -2013,12 +2293,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             HotkeyManager.HotkeyID.selectionBar.rawValue: settingsStore.selectionBarHotkey,
             HotkeyManager.HotkeyID.recording.rawValue: settingsStore.recordingHotkey,
             HotkeyManager.HotkeyID.downloader.rawValue: settingsStore.downloaderHotkey,
+            HotkeyManager.HotkeyID.pastePlainText.rawValue: settingsStore.pastePlainTextHotkey,
             HotkeyManager.HotkeyID.windowLeft.rawValue: settingsStore.windowLeftHotkey,
             HotkeyManager.HotkeyID.windowRight.rawValue: settingsStore.windowRightHotkey,
             HotkeyManager.HotkeyID.windowMaximize.rawValue: settingsStore.windowMaximizeHotkey,
             HotkeyManager.HotkeyID.windowCenter.rawValue: settingsStore.windowCenterHotkey,
             HotkeyManager.HotkeyID.windowNextDisplay.rawValue: settingsStore.windowNextDisplayHotkey,
         ]
+        let optionalWindowBindings: [(HotkeyManager.HotkeyID, WindowAction)] = [
+            (.windowLeftThird, .leftThird),
+            (.windowLeftTwoThirds, .leftTwoThirds),
+            (.windowRightTwoThirds, .rightTwoThirds),
+            (.windowRightThird, .rightThird),
+            (.windowTopLeft, .topLeft),
+            (.windowTopRight, .topRight),
+            (.windowBottomLeft, .bottomLeft),
+            (.windowBottomRight, .bottomRight),
+            (.windowToggleOnTop, .toggleOnTop),
+            (.windowRestorePrevious, .restorePrevious),
+        ]
+        for (id, action) in optionalWindowBindings {
+            if let hotkey = settingsStore.hotkeyForWindowAction(action) {
+                bindings[id.rawValue] = hotkey
+            }
+        }
         var names: [UInt32: String] = [
             HotkeyManager.HotkeyID.translate.rawValue: "翻译",
             HotkeyManager.HotkeyID.correctAndTranslate.rawValue: "纠正+翻译",
@@ -2032,11 +2330,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             HotkeyManager.HotkeyID.selectionBar.rawValue: "划词动作条",
             HotkeyManager.HotkeyID.recording.rawValue: "录屏",
             HotkeyManager.HotkeyID.downloader.rawValue: "下载器",
+            HotkeyManager.HotkeyID.pastePlainText.rawValue: "粘贴为纯文本",
             HotkeyManager.HotkeyID.windowLeft.rawValue: "窗口左半屏",
             HotkeyManager.HotkeyID.windowRight.rawValue: "窗口右半屏",
             HotkeyManager.HotkeyID.windowMaximize.rawValue: "窗口最大化",
             HotkeyManager.HotkeyID.windowCenter.rawValue: "窗口居中",
             HotkeyManager.HotkeyID.windowNextDisplay.rawValue: "窗口移到下一屏",
+            HotkeyManager.HotkeyID.windowLeftThird.rawValue: "窗口左侧 1/3",
+            HotkeyManager.HotkeyID.windowLeftTwoThirds.rawValue: "窗口左侧 2/3",
+            HotkeyManager.HotkeyID.windowRightTwoThirds.rawValue: "窗口右侧 2/3",
+            HotkeyManager.HotkeyID.windowRightThird.rawValue: "窗口右侧 1/3",
+            HotkeyManager.HotkeyID.windowTopLeft.rawValue: "窗口左上角",
+            HotkeyManager.HotkeyID.windowTopRight.rawValue: "窗口右上角",
+            HotkeyManager.HotkeyID.windowBottomLeft.rawValue: "窗口左下角",
+            HotkeyManager.HotkeyID.windowBottomRight.rawValue: "窗口右下角",
+            HotkeyManager.HotkeyID.windowToggleOnTop.rawValue: "窗口置顶",
+            HotkeyManager.HotkeyID.windowRestorePrevious.rawValue: "恢复窗口上一位置",
         ]
         for item in settingsStore.launchItems {
             guard let hotkey = item.hotkey else { continue }

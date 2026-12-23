@@ -22,21 +22,22 @@ nonisolated enum ShareWebAssets {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
-<meta name="theme-color" content="#0b0d12">
+<meta name="theme-color" content="#f2f4fb">
 <title>JJType 共享</title>
 <style>
   :root {
-    --bg: #0a0c11;
-    --panel: #141821;
-    --panel-2: #1b2130;
-    --line: rgba(255,255,255,.08);
-    --text: #eef1f7;
-    --muted: #8b93a7;
-    --accent: #7c5cff;
-    --accent-2: #4fc3f7;
-    --danger: #ff5d6c;
-    --ok: #3ddc97;
+    --bg: #f2f4fb;
+    --panel: #ffffff;
+    --panel-2: #f5f6fc;
+    --line: rgba(28,34,64,.10);
+    --text: #1b1f31;
+    --muted: #6b7389;
+    --accent: #6a49f2;
+    --accent-2: #2f8fd8;
+    --danger: #e5485c;
+    --ok: #16956b;
     --radius: 16px;
+    --shadow: 0 10px 30px rgba(35,42,84,.08);
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body { margin: 0; padding: 0; }
@@ -46,9 +47,11 @@ nonisolated enum ShareWebAssets {
   body {
     min-height: 100vh;
     background:
-      radial-gradient(1200px 800px at 15% -10%, rgba(124,92,255,.18), transparent 60%),
-      radial-gradient(900px 600px at 110% 10%, rgba(79,195,247,.12), transparent 55%),
+      radial-gradient(1200px 800px at 10% -10%, rgba(124,92,255,.16), transparent 60%),
+      radial-gradient(1000px 700px at 105% 0%, rgba(79,170,247,.14), transparent 55%),
+      radial-gradient(900px 600px at 50% 110%, rgba(61,220,151,.08), transparent 60%),
       var(--bg);
+    background-attachment: fixed;
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
                  "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
@@ -72,7 +75,7 @@ nonisolated enum ShareWebAssets {
     position: sticky; top: 0; z-index: 20;
     backdrop-filter: saturate(160%) blur(18px);
     -webkit-backdrop-filter: saturate(160%) blur(18px);
-    background: rgba(10,12,17,.72);
+    background: rgba(246,247,252,.82);
     border-bottom: 1px solid var(--line);
   }
   .topbar-inner {
@@ -93,18 +96,18 @@ nonisolated enum ShareWebAssets {
   .spacer { flex: 1; }
   .icon-btn {
     width: 36px; height: 36px; border-radius: 10px; border: 1px solid var(--line);
-    background: rgba(255,255,255,.04); display: grid; place-items: center;
+    background: rgba(28,34,64,.045); display: grid; place-items: center;
     cursor: pointer; transition: background .15s, transform .1s;
   }
-  .icon-btn:hover { background: rgba(255,255,255,.1); }
+  .icon-btn:hover { background: rgba(28,34,64,.09); }
   .icon-btn:active { transform: scale(.94); }
   .icon-btn svg { width: 18px; height: 18px; }
   .back-btn {
     display: flex; align-items: center; gap: 6px; padding: 8px 12px;
     border-radius: 10px; border: 1px solid var(--line);
-    background: rgba(255,255,255,.04); cursor: pointer; font-size: 13px;
+    background: rgba(28,34,64,.045); cursor: pointer; font-size: 13px;
   }
-  .back-btn:hover { background: rgba(255,255,255,.1); }
+  .back-btn:hover { background: rgba(28,34,64,.09); }
 
   main { max-width: 1080px; margin: 0 auto; padding: 22px 20px 60px; }
   .crumbs {
@@ -116,7 +119,7 @@ nonisolated enum ShareWebAssets {
     cursor: pointer; color: var(--muted); max-width: 220px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .crumbs .crumb:hover { color: var(--text); background: rgba(255,255,255,.06); }
+  .crumbs .crumb:hover { color: var(--text); background: rgba(28,34,64,.06); }
   .crumbs .crumb.current { color: var(--text); cursor: default; }
   .crumbs .crumb.current:hover { background: transparent; }
   .crumbs .sep { opacity: .4; }
@@ -132,11 +135,20 @@ nonisolated enum ShareWebAssets {
   .section-head h2 { margin: 0; font-size: 15px; letter-spacing: -.1px; }
   .section-head .muted { font-size: 12px; color: var(--muted); }
   .section-head .open-btn {
-    margin-left: auto; border: 1px solid var(--line); background: rgba(255,255,255,.04);
+    margin-left: auto; border: 1px solid var(--line); background: rgba(28,34,64,.04);
     color: var(--muted); font-size: 12px; padding: 5px 10px; border-radius: 8px;
-    cursor: pointer; transition: color .15s, border-color .15s;
+    cursor: pointer; transition: color .15s, border-color .15s, background .15s;
   }
-  .section-head .open-btn:hover { color: var(--text); border-color: rgba(124,92,255,.5); }
+  .section-head .open-btn:hover { color: var(--text); border-color: rgba(106,73,242,.5); background: rgba(106,73,242,.07); }
+  .head-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .head-actions .open-btn { margin-left: 0; }
+  .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: -8px 0 16px; }
+  .tool-btn {
+    border: 1px solid var(--line); background: rgba(28,34,64,.04);
+    color: var(--muted); font-size: 12px; padding: 5px 10px; border-radius: 8px;
+    cursor: pointer; transition: color .15s, border-color .15s, background .15s;
+  }
+  .tool-btn:hover { color: var(--text); border-color: rgba(106,73,242,.5); background: rgba(106,73,242,.08); }
   .section-empty {
     border: 1px dashed var(--line); border-radius: 12px; padding: 18px;
     color: var(--muted); font-size: 12.5px; text-align: center;
@@ -148,31 +160,33 @@ nonisolated enum ShareWebAssets {
   }
   .card {
     position: relative; text-align: left; border: 1px solid var(--line);
-    background: linear-gradient(180deg, rgba(255,255,255,.035), rgba(255,255,255,.012));
+    background: var(--panel);
     border-radius: var(--radius); padding: 10px; cursor: pointer;
     transition: transform .16s ease, border-color .16s, background .16s, box-shadow .16s;
-    min-width: 0; box-shadow: 0 10px 30px rgba(0,0,0,.18);
+    min-width: 0; box-shadow: var(--shadow);
   }
-  .card:hover { transform: translateY(-2px); border-color: rgba(124,92,255,.45);
-    background: linear-gradient(180deg, rgba(124,92,255,.10), rgba(255,255,255,.015));
-    box-shadow: 0 16px 40px rgba(0,0,0,.32); }
+  .card:hover { transform: translateY(-2px); border-color: rgba(106,73,242,.4);
+    background: linear-gradient(180deg, rgba(106,73,242,.05), var(--panel));
+    box-shadow: 0 16px 40px rgba(35,42,84,.13); }
+  .card:focus-visible { outline: 2px solid rgba(106,73,242,.7); outline-offset: 2px; }
   .card.disabled { opacity: .55; cursor: not-allowed; }
-  .card.disabled:hover { transform: none; border-color: var(--line); }
+  .card.disabled:hover { transform: none; border-color: var(--line); background: var(--panel);
+    box-shadow: var(--shadow); }
   .thumb {
     position: relative; aspect-ratio: 16 / 10; border-radius: 10px;
     display: flex; align-items: center; justify-content: center;
-    overflow: hidden; background: #171b25;
+    overflow: hidden; background: #eef0f7;
   }
   .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .thumb svg { width: 42%; height: 42%; opacity: .92; }
-  .t-folder { background: linear-gradient(140deg, #24304a, #1a2233); color: #7fb3ff; }
-  .t-image { background: linear-gradient(140deg, #2c2344, #1c2536); color: #b8a6ff; }
-  .t-video { background: linear-gradient(140deg, #291f3d, #16232f); color: #f08bb4; }
-  .t-audio { background: linear-gradient(140deg, #12303a, #14202b); color: #5fe3c0; }
-  .t-pdf { background: linear-gradient(140deg, #3a2029, #241a22); color: #ff9fab; }
-  .t-archive { background: linear-gradient(140deg, #33280f, #221d12); color: #ffce6b; }
-  .t-text { background: linear-gradient(140deg, #1d2b3a, #171f2b); color: #8fd3ff; }
-  .t-file { background: linear-gradient(140deg, #242a36, #191d26); color: #aab6cf; }
+  .t-folder { background: linear-gradient(140deg, #dfeaff, #eef5ff); color: #2f6fd6; }
+  .t-image { background: linear-gradient(140deg, #ede6ff, #f2eeff); color: #6d4aff; }
+  .t-video { background: linear-gradient(140deg, #ffe3ec, #ffeef4); color: #d14f7c; }
+  .t-audio { background: linear-gradient(140deg, #d9f5ef, #eafaf6); color: #118a77; }
+  .t-pdf { background: linear-gradient(140deg, #ffe4e8, #fff0f2); color: #d4465a; }
+  .t-archive { background: linear-gradient(140deg, #fff0d4, #fff8e8); color: #b47a12; }
+  .t-text { background: linear-gradient(140deg, #dcedff, #eef6ff); color: #2679c4; }
+  .t-file { background: linear-gradient(140deg, #e8eaf1, #f3f4f8); color: #5c6580; }
 
   .card-body { padding: 10px 4px 2px; min-width: 0; }
   .card-name {
@@ -184,11 +198,13 @@ nonisolated enum ShareWebAssets {
     font-size: 11px; color: var(--muted); flex-wrap: wrap; }
   .chip { padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 600;
     letter-spacing: .2px; }
-  .chip-copy { background: rgba(61,220,151,.14); color: var(--ok); }
-  .chip-link { background: rgba(79,195,247,.14); color: var(--accent-2); }
-  .chip-ro { background: rgba(255,255,255,.07); color: var(--muted); }
-  .chip-folder { background: rgba(124,92,255,.16); color: #c4b5ff; }
-  .warn { margin-top: 7px; font-size: 11px; color: #ffb86b; }
+  .chip-copy { background: rgba(22,149,107,.13); color: var(--ok); }
+  .chip-link { background: rgba(47,143,216,.13); color: var(--accent-2); }
+  .chip-ro { background: rgba(28,34,64,.06); color: var(--muted); }
+  .chip-folder { background: rgba(106,73,242,.12); color: #5b3ee0; }
+  .chip-lock { background: rgba(214,138,31,.15); color: #a8650c; }
+  .chip-expired { background: rgba(229,72,92,.13); color: #c92f44; }
+  .warn { margin-top: 7px; font-size: 11px; color: #b0640a; }
   .muted { color: var(--muted); }
 
   .card-actions {
@@ -197,13 +213,13 @@ nonisolated enum ShareWebAssets {
   }
   .card:hover .card-actions, .card:focus-within .card-actions { opacity: 1; }
   .mini-btn {
-    width: 30px; height: 30px; border-radius: 8px; border: 1px solid rgba(255,255,255,.14);
-    background: rgba(10,12,17,.72); backdrop-filter: blur(6px);
-    display: grid; place-items: center; cursor: pointer;
+    width: 30px; height: 30px; border-radius: 8px; border: 1px solid rgba(28,34,64,.12);
+    background: rgba(255,255,255,.88); backdrop-filter: blur(6px);
+    color: var(--text); display: grid; place-items: center; cursor: pointer;
   }
-  .mini-btn:hover { background: rgba(30,34,46,.9); }
+  .mini-btn:hover { background: #fff; }
   .mini-btn svg { width: 15px; height: 15px; }
-  .mini-btn.danger:hover { color: var(--danger); border-color: rgba(255,93,108,.5); }
+  .mini-btn.danger:hover { color: var(--danger); border-color: rgba(229,72,92,.5); }
 
   .empty {
     text-align: center; color: var(--muted); padding: 60px 20px;
@@ -213,7 +229,7 @@ nonisolated enum ShareWebAssets {
   .loading { text-align: center; color: var(--muted); padding: 50px 0; font-size: 13px; }
   .spinner {
     width: 22px; height: 22px; margin: 0 auto 12px; border-radius: 50%;
-    border: 2px solid rgba(255,255,255,.12); border-top-color: var(--accent);
+    border: 2px solid rgba(28,34,64,.12); border-top-color: var(--accent);
     animation: spin .8s linear infinite;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
@@ -225,7 +241,32 @@ nonisolated enum ShareWebAssets {
   .buffering .spinner { width: 28px; height: 28px; margin: 0; border-width: 3px; }
   footer {
     max-width: 1080px; margin: 0 auto; padding: 0 20px 40px;
-    font-size: 11px; color: rgba(255,255,255,.32); text-align: center;
+    font-size: 11px; color: rgba(28,34,64,.42); text-align: center;
+  }
+
+  /* Shared text note */
+  .text-content {
+    border: 1px solid var(--line); border-radius: var(--radius);
+    background: var(--panel); box-shadow: var(--shadow);
+    padding: 16px 18px; font-size: 14px; line-height: 1.75;
+    white-space: pre-wrap; word-break: break-word;
+    min-height: 64px; user-select: text; -webkit-user-select: text;
+    color: var(--text);
+  }
+  .text-content.empty { color: var(--muted); font-style: italic; }
+  .text-editor {
+    width: 100%; min-height: 150px; resize: vertical;
+    border: 1px solid var(--line); border-radius: var(--radius);
+    background: var(--panel); color: var(--text);
+    padding: 14px 16px; font: inherit; font-size: 14px; line-height: 1.7;
+    box-shadow: var(--shadow); outline: none;
+  }
+  .text-editor:focus { border-color: rgba(106,73,242,.7);
+    box-shadow: 0 0 0 3px rgba(106,73,242,.15); }
+  .text-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+  .text-actions .primary {
+    width: auto; margin-top: 0; padding: 9px 20px; border-radius: 10px;
+    font-size: 13px;
   }
 
   /* Lock screen */
@@ -236,7 +277,7 @@ nonisolated enum ShareWebAssets {
   .lock-card {
     width: 100%; max-width: 360px; background: var(--panel);
     border: 1px solid var(--line); border-radius: 20px; padding: 28px;
-    box-shadow: 0 30px 80px rgba(0,0,0,.45);
+    box-shadow: 0 24px 70px rgba(35,42,84,.16);
   }
   .lock-card .brand { margin-bottom: 22px; }
   .lock-title { font-size: 19px; font-weight: 700; margin: 0 0 6px; }
@@ -244,10 +285,10 @@ nonisolated enum ShareWebAssets {
   .code-input {
     width: 100%; padding: 13px 14px; font-size: 20px; letter-spacing: 6px;
     text-align: center; font-weight: 700; text-transform: uppercase;
-    color: var(--text); background: #0d1017; border: 1px solid var(--line);
+    color: var(--text); background: #f7f8fc; border: 1px solid var(--line);
     border-radius: 12px; outline: none; font-family: ui-monospace, Menlo, monospace;
   }
-  .code-input:focus { border-color: rgba(124,92,255,.7); box-shadow: 0 0 0 3px rgba(124,92,255,.18); }
+  .code-input:focus { border-color: rgba(106,73,242,.7); box-shadow: 0 0 0 3px rgba(106,73,242,.18); }
   .primary {
     width: 100%; margin-top: 12px; padding: 12px; border: 0; border-radius: 12px;
     background: linear-gradient(135deg, #6a48ff, #8f6bff); color: #fff;
@@ -256,13 +297,17 @@ nonisolated enum ShareWebAssets {
   .primary:disabled { opacity: .6; cursor: default; }
   .lock-error { color: var(--danger); font-size: 12px; margin-top: 10px; min-height: 16px; }
 
-  /* Overlays */
+  /* Overlays stay dark for media viewing regardless of the page theme. */
   .overlay {
     position: fixed; inset: 0; z-index: 60; display: flex;
-    flex-direction: column; background: rgba(5,6,9,.96);
+    flex-direction: column; background: rgba(9,11,18,.95);
+    color: #fff; --line: rgba(255,255,255,.14);
+    --muted: rgba(255,255,255,.66); --text: #fff;
     backdrop-filter: blur(10px);
   }
   .overlay.hidden { display: none; }
+  .overlay .icon-btn { background: rgba(255,255,255,.08); }
+  .overlay .icon-btn:hover { background: rgba(255,255,255,.16); }
   /* Long-press on the player backdrop is the 2x gesture; iOS must not answer
      it with a text selection, the selection box or the magnifier. */
   #player {
@@ -321,8 +366,8 @@ nonisolated enum ShareWebAssets {
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     gap: 18px;
     background:
-      radial-gradient(500px 300px at 50% 20%, rgba(79,195,247,.18), transparent 60%),
-      linear-gradient(160deg, #10141d, #0a0c11);
+      radial-gradient(500px 300px at 50% 20%, rgba(79,170,247,.20), transparent 60%),
+      linear-gradient(160deg, #1a2135, #10141f);
   }
   .audio-art {
     width: 132px; height: 132px; border-radius: 30px; display: grid; place-items: center;
@@ -422,32 +467,36 @@ nonisolated enum ShareWebAssets {
   .modal {
     position: fixed; inset: 0; z-index: 90; display: flex;
     align-items: center; justify-content: center; padding: 24px;
-    background: rgba(4,5,8,.6); backdrop-filter: blur(6px);
+    background: rgba(15,18,30,.42); backdrop-filter: blur(6px);
   }
   .modal.hidden { display: none; }
   .modal-card {
     width: 100%; max-width: 340px; background: var(--panel);
     border: 1px solid var(--line); border-radius: 16px; padding: 20px;
-    box-shadow: 0 30px 80px rgba(0,0,0,.5);
+    box-shadow: 0 24px 70px rgba(35,42,84,.22);
   }
   .modal-title { font-size: 16px; font-weight: 700; margin-bottom: 8px; }
   .modal-text { font-size: 12.5px; color: var(--muted); line-height: 1.6;
     word-break: break-all; }
   .modal-actions { display: flex; gap: 10px; margin-top: 18px; }
   .modal-actions button { flex: 1; padding: 10px; border-radius: 10px;
-    border: 1px solid var(--line); background: rgba(255,255,255,.05);
+    border: 1px solid var(--line); background: rgba(28,34,64,.05);
     cursor: pointer; font-size: 13px; }
   .modal-actions .danger { background: var(--danger); border-color: transparent;
     color: #fff; font-weight: 700; }
+  .modal-actions .confirm-primary { background: linear-gradient(135deg, #6a48ff, #8f6bff);
+    border-color: transparent; color: #fff; font-weight: 700; }
+  .code-input-sm { margin-top: 14px; font-size: 17px; letter-spacing: 4px; padding: 10px 12px;
+    text-transform: uppercase; }
 
   /* Toast */
   #toast {
     position: fixed; left: 50%; bottom: max(28px, env(safe-area-inset-bottom));
     transform: translate(-50%, 20px); z-index: 120; max-width: calc(100% - 40px);
-    background: rgba(24,28,38,.96); border: 1px solid var(--line);
-    color: var(--text); font-size: 12.5px; padding: 10px 16px; border-radius: 12px;
+    background: rgba(28,31,45,.95); border: 1px solid rgba(255,255,255,.14);
+    color: #fff; font-size: 12.5px; padding: 10px 16px; border-radius: 12px;
     opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s;
-    box-shadow: 0 12px 40px rgba(0,0,0,.45); text-align: center;
+    box-shadow: 0 12px 40px rgba(20,25,60,.30); text-align: center;
   }
   #toast.show { opacity: 1; transform: translate(-50%, 0); }
 
@@ -535,6 +584,20 @@ nonisolated enum ShareWebAssets {
   </div>
 </div>
 
+<div class="modal hidden" id="code-modal">
+  <div class="modal-card">
+    <div class="modal-title" id="code-modal-title">输入访问密码</div>
+    <div class="modal-text" id="code-modal-text"></div>
+    <input class="code-input code-input-sm" id="code-modal-input" maxlength="8"
+           autocapitalize="characters" autocomplete="off" placeholder="••••••">
+    <div class="lock-error" id="code-modal-error"></div>
+    <div class="modal-actions">
+      <button id="code-modal-cancel">取消</button>
+      <button id="code-modal-confirm" class="confirm-primary">解锁</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast"></div>
 
 <script>
@@ -591,7 +654,13 @@ const state = {
   imageIndex: 0,
   mediaIndex: 0,
   lockVisible: false,
-  toastTimer: null
+  toastTimer: null,
+  itemCodes: {},
+  canUpload: false,
+  expiryTimer: null,
+  sharedText: { content: '', updatedAt: null },
+  textEditing: false,
+  textDraft: ''
 };
 
 const playerState = {
@@ -651,24 +720,29 @@ function fmtTime(seconds) {
   return hrs > 0 ? hrs + ':' + pad(mins) + ':' + pad(secs) : mins + ':' + pad(secs);
 }
 
-function apiURL(path) {
-  return path + (path.includes('?') ? '&' : '?') + 'c=' + encodeURIComponent(state.code);
+function apiURL(path, itemId, overrideIC) {
+  let url = path + (path.includes('?') ? '&' : '?') + 'c=' + encodeURIComponent(state.code);
+  const ic = overrideIC || (itemId && state.itemCodes[itemId]);
+  if (ic) url += '&ic=' + encodeURIComponent(ic);
+  return url;
 }
 
 function fileURL(id, path, download, version) {
-  return '/api/file?c=' + encodeURIComponent(state.code)
+  let url = '/api/file?c=' + encodeURIComponent(state.code)
     + '&id=' + encodeURIComponent(id)
     + '&path=' + encodeURIComponent(path)
     + (version ? '&v=' + Math.round(version) : '')
     + (download ? '&dl=1' : '');
+  if (state.itemCodes[id]) url += '&ic=' + encodeURIComponent(state.itemCodes[id]);
+  return url;
 }
 
-async function api(path, options) {
+async function api(path, options, itemId, overrideIC) {
   // Safari reuses a cached GET for the same URL; a refresh after files
   // changed then looked like a no-op. `cache: 'no-store'` alone is not
   // reliable on iOS Safari, so GETs also carry a unique query parameter.
   const method = (options && options.method) || 'GET';
-  let url = apiURL(path);
+  let url = apiURL(path, itemId, overrideIC);
   if (method === 'GET') url += (url.includes('?') ? '&' : '?') + '_=' + Date.now();
   const res = await fetch(url, Object.assign({ cache: 'no-store' }, options || {}));
   let data = null;
@@ -677,10 +751,52 @@ async function api(path, options) {
     if (!state.lockVisible) showLock('访问码不正确');
     throw new Error('unauthorized');
   }
+  if (res.status === 403 && data && data.codeRequired) {
+    if (itemId) {
+      delete state.itemCodes[itemId];
+      saveItemCodes();
+    }
+    const error = new Error(data.error || '该共享需要访问密码');
+    error.codeRequired = true;
+    error.itemId = itemId || null;
+    throw error;
+  }
+  if (res.status === 410 && itemId) markItemExpired(itemId, data && data.error);
   if (!res.ok) {
-    throw new Error((data && data.error) || ('请求失败（' + res.status + '）'));
+    const error = new Error((data && data.error) || ('请求失败（' + res.status + '）'));
+    error.status = res.status;
+    throw error;
   }
   return data;
+}
+
+/** Marks an item expired locally as soon as any request answers 410. */
+function markItemExpired(itemId, reason) {
+  const item = state.items.find(entry => entry.id === itemId);
+  if (item && !item.expired) {
+    item.expired = true;
+    item.available = false;
+    item.reason = reason || '已过期';
+  }
+  if (state.item && state.item.id === itemId) {
+    state.item.expired = true;
+    state.item.available = false;
+    state.item.reason = reason || '已过期';
+  }
+}
+
+/** Shared 410 handling for per-item access checks, before openItem's list
+ *  request would otherwise be the first place to notice the expiry. */
+function handleExpiredItem(item, error) {
+  const reason = (error && error.message) || '该共享已过期';
+  markItemExpired(item.id, reason);
+  toast(reason);
+  if (state.view === 'folder' && state.item && state.item.id === item.id) {
+    openItemExpiredToHome();
+  } else if (state.view === 'home') {
+    renderHome();
+  }
+  return false;
 }
 
 function download(id, path, version) {
@@ -690,6 +806,188 @@ function download(id, path, version) {
   document.body.appendChild(a);
   a.click();
   a.remove();
+}
+
+function zipURL(id, path) {
+  let url = '/api/zip?c=' + encodeURIComponent(state.code)
+    + '&id=' + encodeURIComponent(id)
+    + '&path=' + encodeURIComponent(path || '');
+  if (state.itemCodes[id]) url += '&ic=' + encodeURIComponent(state.itemCodes[id]);
+  return url;
+}
+
+function downloadZip(id, path, name) {
+  const a = document.createElement('a');
+  a.href = zipURL(id, path);
+  const segments = (path || '').split('/').filter(Boolean);
+  const base = segments.length ? segments[segments.length - 1] : (name || 'archive');
+  a.download = base + '.zip';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+// ---------- per-item access code ----------
+
+function saveItemCodes() {
+  try { sessionStorage.setItem('jjshare.itemCodes', JSON.stringify(state.itemCodes)); }
+  catch (e) { /* storage may be unavailable in private mode */ }
+}
+
+function loadItemCodes() {
+  try {
+    const raw = sessionStorage.getItem('jjshare.itemCodes');
+    const parsed = raw ? JSON.parse(raw) : {};
+    state.itemCodes = (parsed && typeof parsed === 'object') ? parsed : {};
+  } catch (e) {
+    state.itemCodes = {};
+  }
+}
+
+function promptItemCode(item, message) {
+  return new Promise(resolve => {
+    const box = document.getElementById('code-modal');
+    const input = document.getElementById('code-modal-input');
+    const error = document.getElementById('code-modal-error');
+    const cancel = document.getElementById('code-modal-cancel');
+    const confirm = document.getElementById('code-modal-confirm');
+    document.getElementById('code-modal-title').textContent = '输入访问密码';
+    document.getElementById('code-modal-text').textContent =
+      '「' + item.name + '」设置了单独的访问密码，请输入后继续。';
+    input.value = '';
+    error.textContent = message || '';
+    box.classList.remove('hidden');
+    document.body.classList.add('locked');
+    setTimeout(() => input.focus(), 60);
+    let settled = false;
+    const cleanup = () => {
+      box.classList.add('hidden');
+      document.body.classList.remove('locked');
+      input.removeEventListener('keydown', onKey);
+      cancel.removeEventListener('click', onCancel);
+      confirm.removeEventListener('click', onSubmit);
+      box.removeEventListener('click', onBackdrop);
+    };
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+    const onCancel = () => finish(null);
+    const onBackdrop = event => { if (event.target === box) finish(null); };
+    const onSubmit = () => {
+      const value = input.value.trim().toUpperCase();
+      if (!value) { error.textContent = '请输入访问密码'; input.focus(); return; }
+      finish(value);
+    };
+    const onKey = event => {
+      if (event.key === 'Enter') { event.preventDefault(); onSubmit(); }
+      if (event.key === 'Escape') { event.preventDefault(); onCancel(); }
+    };
+    input.addEventListener('keydown', onKey);
+    cancel.addEventListener('click', onCancel);
+    confirm.addEventListener('click', onSubmit);
+    box.addEventListener('click', onBackdrop);
+  });
+}
+
+async function ensureItemAccess(item) {
+  if (!item.hasCode) return true;
+  let message = '';
+  if (state.itemCodes[item.id]) {
+    // The cached password came from sessionStorage and may belong to an
+    // earlier password (or another device): validate it before trusting it.
+    try {
+      await api('/api/unlock?id=' + encodeURIComponent(item.id),
+                undefined, null, state.itemCodes[item.id]);
+      return true;
+    } catch (e) {
+      if (e.message === 'unauthorized') return false;
+      if (e.status === 410) return handleExpiredItem(item, e);
+      if (!e.codeRequired) { toast(e.message); return false; }
+      delete state.itemCodes[item.id];
+      saveItemCodes();
+      message = '访问密码已变更，请重新输入';
+    }
+  }
+  while (true) {
+    const code = await promptItemCode(item, message);
+    if (code === null) return false;
+    try {
+      await api('/api/unlock?id=' + encodeURIComponent(item.id),
+                undefined, null, code);
+      state.itemCodes[item.id] = code;
+      saveItemCodes();
+      return true;
+    } catch (e) {
+      if (e.codeRequired) { message = '访问密码不正确，请重新输入'; continue; }
+      if (e.message === 'unauthorized') return false;
+      if (e.status === 410) return handleExpiredItem(item, e);
+      toast(e.message);
+      return false;
+    }
+  }
+}
+
+// ---------- guest upload ----------
+
+async function uploadOne(file, path) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const url = apiURL('/api/upload?name=' + encodeURIComponent(file.name)
+      + '&path=' + encodeURIComponent(path || ''));
+    xhr.open('POST', url, true);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = event => {
+      if (!event.lengthComputable) return;
+      const pct = Math.round(event.loaded / event.total * 100);
+      toast('正在上传 ' + file.name + ' · ' + pct + '%');
+    };
+    xhr.onload = () => {
+      let data = null;
+      try { data = JSON.parse(xhr.responseText); } catch (e) { /* ignore */ }
+      if (xhr.status >= 200 && xhr.status < 300) { resolve(data || { ok: true }); return; }
+      if (xhr.status === 401) {
+        showLock('访问码不正确');
+        reject(new Error('unauthorized'));
+        return;
+      }
+      reject(new Error((data && data.error) || ('上传失败（' + xhr.status + '）')));
+    };
+    xhr.onerror = () => reject(new Error('网络错误，上传中断'));
+    xhr.onabort = () => reject(new Error('上传已取消'));
+    xhr.send(file);
+  });
+}
+
+async function uploadFiles(files, path, afterUpload) {
+  for (const file of files) {
+    try {
+      const result = await uploadOne(file, path);
+      toast('已上传 ' + ((result && result.name) || file.name));
+    } catch (e) {
+      if (e.message !== 'unauthorized') toast('上传失败：' + e.message);
+      return;
+    }
+  }
+  if (afterUpload) afterUpload();
+}
+
+function createUploadControl(path, afterUpload) {
+  const button = h('button', 'open-btn', '上传文件');
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.multiple = true;
+  input.hidden = true;
+  input.addEventListener('change', () => {
+    const files = Array.from(input.files || []);
+    input.value = '';
+    if (!files.length) return;
+    uploadFiles(files, path, afterUpload);
+  });
+  button.addEventListener('click', () => input.click());
+  return [button, input];
 }
 
 // ---------- access code ----------
@@ -746,11 +1044,10 @@ function showLock(message) {
     button.disabled = true;
     error.textContent = '';
     try {
-      const data = await api('/api/items');
-      state.items = data.items;
-      state.lockVisible = false;
+      await api('/api/items');
       sessionStorage.setItem('jjshare.code', value);
-      renderHome();
+      state.lockVisible = false;
+      await loadHome();
     } catch (e) {
       if (e.message !== 'unauthorized') error.textContent = e.message;
     } finally {
@@ -818,16 +1115,75 @@ function showLoading(label) {
   app.appendChild(box);
 }
 
+// ---------- expiry watcher ----------
+
+/** Schedules a silent reload at the nearest upcoming share expiry so an
+ *  expired card turns into 已过期 on its own without a manual refresh. */
+function scheduleExpiryWatch() {
+  clearTimeout(state.expiryTimer);
+  state.expiryTimer = null;
+  const now = Date.now();
+  let nearest = null;
+  for (const item of state.items) {
+    if (!item.expiresAt || item.expired) continue;
+    const when = item.expiresAt * 1000;
+    if (when > now && (nearest === null || when < nearest)) nearest = when;
+  }
+  if (nearest === null) return;
+  // Cap below setTimeout's 32-bit limit; the next tick simply reschedules.
+  const delay = Math.max(0, Math.min(nearest - now + 400, 2147483647));
+  state.expiryTimer = setTimeout(handleExpiryTick, delay);
+}
+
+async function handleExpiryTick() {
+  state.expiryTimer = null;
+  if (!state.code) return;
+  try {
+    const data = await api('/api/items');
+    state.items = (data.items || []).filter(item => !item.missing);
+    state.canUpload = Boolean(data.canUpload);
+    if (data.text) state.sharedText = data.text;
+    state.shareFolder = state.items.find(item => item.isShareFolder) || null;
+    if (state.item) {
+      const updated = state.items.find(item => item.id === state.item.id);
+      if (updated) state.item = updated;
+    }
+    if (state.view === 'folder') {
+      if (state.item && state.item.expired) {
+        toast('该共享已过期');
+        openItemExpiredToHome();
+        return;
+      }
+      scheduleExpiryWatch();
+      return;
+    }
+    if (state.view === 'home') renderHome();
+    else scheduleExpiryWatch();
+  } catch (e) {
+    if (e.message !== 'unauthorized') scheduleExpiryWatch();
+  }
+}
+
+function openItemExpiredToHome() {
+  state.textEditing = false;
+  state.textDraft = '';
+  loadHome(false);
+}
+
 // ---------- home ----------
 
 async function loadHome(pushHistory = false) {
   showLoading();
   state.view = 'home';
+  state.textEditing = false;
+  state.textDraft = '';
   try {
     const data = await api('/api/items');
     // A shared file that no longer exists simply disappears: a dead card
     // with a reason is noise. Locked vaults are NOT missing and stay listed.
     state.items = (data.items || []).filter(item => !item.missing);
+    state.canUpload = Boolean(data.canUpload);
+    state.sharedText = data.text || { content: '', updatedAt: null };
     state.item = null;
     state.path = '';
     state.entries = [];
@@ -853,6 +1209,93 @@ async function loadHome(pushHistory = false) {
   }
 }
 
+function textShareSection() {
+  const section = h('div', 'section');
+  const head = h('div', 'section-head');
+  head.appendChild(h('h2', '', '文字共享'));
+  const meta = state.sharedText.updatedAt
+    ? '更新于 ' + dateText(state.sharedText.updatedAt)
+    : '所有设备可读写';
+  head.appendChild(h('span', 'muted', meta));
+  const actions = h('div', 'head-actions');
+  if (!state.textEditing) {
+    const edit = h('button', 'open-btn', state.sharedText.content ? '编辑' : '写入');
+    edit.addEventListener('click', () => {
+      state.textEditing = true;
+      state.textDraft = state.sharedText.content || '';
+      renderHome();
+    });
+    actions.appendChild(edit);
+    if (state.sharedText.content) {
+      const clear = h('button', 'open-btn', '清空');
+      clear.addEventListener('click', async () => {
+        const ok = await confirmDialog('清空共享文字？',
+          '文字内容会被清空，所有打开共享页面的设备都将看不到原来的内容。', '清空');
+        if (!ok) return;
+        try {
+          const data = await api('/api/text', { method: 'DELETE' });
+          state.sharedText = {
+            content: (data && data.content) || '',
+            updatedAt: (data && data.updatedAt) || null
+          };
+          state.textEditing = false;
+          state.textDraft = '';
+          toast('已清空共享文字');
+          renderHome();
+        } catch (e) {
+          if (e.message !== 'unauthorized') toast('清空失败：' + e.message);
+        }
+      });
+      actions.appendChild(clear);
+    }
+  }
+  head.appendChild(actions);
+  section.appendChild(head);
+  if (state.textEditing) {
+    const editor = document.createElement('textarea');
+    editor.className = 'text-editor';
+    editor.placeholder = '输入要共享的文字…';
+    editor.value = state.textDraft || '';
+    editor.addEventListener('input', () => { state.textDraft = editor.value; });
+    const row = h('div', 'text-actions');
+    const save = h('button', 'primary', '保存');
+    save.addEventListener('click', async () => {
+      save.disabled = true;
+      try {
+        const data = await api('/api/text', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content: editor.value })
+        });
+        state.sharedText = {
+          content: (data && data.content) || '',
+          updatedAt: (data && data.updatedAt) || null
+        };
+        state.textEditing = false;
+        state.textDraft = '';
+        toast(state.sharedText.content ? '已保存共享文字' : '已清空共享文字');
+        renderHome();
+      } catch (e) {
+        save.disabled = false;
+        if (e.message !== 'unauthorized') toast('保存失败：' + e.message);
+      }
+    });
+    const cancel = h('button', 'tool-btn', '取消');
+    cancel.addEventListener('click', () => {
+      state.textEditing = false;
+      state.textDraft = '';
+      renderHome();
+    });
+    row.append(save, cancel);
+    section.append(editor, row);
+  } else {
+    const content = h('div', 'text-content' + (state.sharedText.content ? '' : ' empty'));
+    content.textContent = state.sharedText.content || '暂无文字内容';
+    section.appendChild(content);
+  }
+  return section;
+}
+
 function renderHome() {
   closeOverlays();
   state.lockVisible = false;
@@ -861,29 +1304,30 @@ function renderHome() {
   const share = state.shareFolder;
   const folderShown = Boolean(share && share.available);
   const listed = state.items.filter(item => !(folderShown && item.id === share.id));
-  if (!folderShown && !listed.length) {
-    const empty = h('div', 'empty');
-    empty.innerHTML = ICONS.folder;
-    empty.appendChild(h('div', '', '还没有共享内容'));
-    empty.appendChild(h('div', 'muted', '共享者可以在 JJType → 设置 → 共享 中添加文件或文件夹'));
-    app.appendChild(empty);
-    footerNote();
-    return;
-  }
-  const total = (folderShown ? state.shareEntries.length : 0) + listed.length;
+  const total = (folderShown ? state.shareEntries.length : 0) + listed.length + 1;
   const hero = h('div', 'hero');
   hero.appendChild(h('h1', '', '共享内容'));
   hero.appendChild(h('p', '', total + ' 项 · 同一局域网内可访问'));
   app.appendChild(hero);
+  app.appendChild(textShareSection());
 
   if (folderShown) {
     const section = h('div', 'section');
     const head = h('div', 'section-head');
     head.appendChild(h('h2', '', share.name || '共享文件夹'));
     head.appendChild(h('span', 'muted', state.shareEntries.length + ' 项 · 实时同步'));
+    const actions = h('div', 'head-actions');
+    if (state.canUpload) {
+      const controls = createUploadControl('', () => loadHome(false));
+      actions.append(controls[0], controls[1]);
+    }
     const open = h('button', 'open-btn', '打开文件夹');
-    open.addEventListener('click', () => openItem(share.id, ''));
-    head.appendChild(open);
+    open.addEventListener('click', async () => {
+      if (!(await ensureItemAccess(share))) return;
+      openItem(share.id, '');
+    });
+    actions.appendChild(open);
+    head.appendChild(actions);
     section.appendChild(head);
     if (state.shareEntries.length) {
       const grid = h('div', 'grid');
@@ -910,17 +1354,25 @@ function renderHome() {
       section.appendChild(grid);
       app.appendChild(section);
     } else {
+      const section = h('div', 'section');
+      const head = h('div', 'section-head');
+      head.appendChild(h('h2', '', '共享文件'));
+      head.appendChild(h('span', 'muted', listed.length + ' 项'));
+      section.appendChild(head);
       const grid = h('div', 'grid');
       for (const item of listed) grid.appendChild(itemCard(item));
-      app.appendChild(grid);
+      section.appendChild(grid);
+      app.appendChild(section);
     }
   }
+  scheduleExpiryWatch();
   footerNote();
 }
 
 function itemCard(item) {
-  const card = h('button', 'card' + (item.available ? '' : ' disabled'));
-  card.type = 'button';
+  const card = h('div', 'card' + (item.available ? '' : ' disabled'));
+  card.setAttribute('role', 'button');
+  card.tabIndex = 0;
   const thumb = h('div', 'thumb ' + (item.isFolder ? 't-folder' : 't-file'));
   thumb.innerHTML = item.isFolder ? ICONS.folder : ICONS.file;
   const body = h('div', 'card-body');
@@ -932,15 +1384,40 @@ function itemCard(item) {
     meta.appendChild(h('span', 'chip ' + (item.mode === 'copy' ? 'chip-copy' : 'chip-link'),
                        item.mode === 'copy' ? '复制' : '链接'));
   }
+  if (item.hasCode) meta.appendChild(h('span', 'chip chip-lock', '需密码'));
+  if (item.expired) meta.appendChild(h('span', 'chip chip-expired', '已过期'));
   const size = sizeText(item.size);
   if (size) meta.appendChild(h('span', '', size));
+  if (item.expiresAt && !item.expired) {
+    meta.appendChild(h('span', '', '有效至 ' + dateText(item.expiresAt)));
+  }
   body.appendChild(meta);
   if (!item.available) body.appendChild(h('div', 'warn', item.reason || '暂时不可用'));
   card.append(thumb, body);
-  card.addEventListener('click', () => {
+  if (item.isFolder && item.available) {
+    const actions = h('div', 'card-actions');
+    const zip = h('button', 'mini-btn');
+    setIcon(zip, 'archive');
+    zip.title = '打包下载 ZIP';
+    zip.addEventListener('click', async event => {
+      event.stopPropagation();
+      if (!(await ensureItemAccess(item))) return;
+      downloadZip(item.id, '', item.name);
+    });
+    actions.appendChild(zip);
+    card.appendChild(actions);
+  }
+  card.addEventListener('click', async () => {
     if (!item.available) { toast(item.reason || '暂时不可用'); return; }
+    if (!(await ensureItemAccess(item))) return;
     if (item.isFolder) openItem(item.id, '');
     else openSingleFile(item);
+  });
+  card.addEventListener('keydown', event => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      card.click();
+    }
   });
   return card;
 }
@@ -983,16 +1460,20 @@ function kindFromName(name) {
 
 // ---------- browser ----------
 
-async function openItem(id, path, pushHistory = true) {
+async function openItem(id, path, pushHistory = true, retried = false) {
   closeOverlays();
   const item = state.items.find(entry => entry.id === id);
   if (!item) return;
+  if (!(await ensureItemAccess(item))) {
+    if (retried) showError('需要访问密码才能打开该共享');
+    return;
+  }
   state.item = item;
   state.path = path || '';
   showLoading();
   try {
     const data = await api('/api/list?id=' + encodeURIComponent(id)
-      + '&path=' + encodeURIComponent(path || ''));
+      + '&path=' + encodeURIComponent(path || ''), undefined, id);
     state.entries = data.entries || [];
     state.path = data.path || '';
     state.images = state.entries.filter(entry => entry.kind === 'image' && !entry.isFolder);
@@ -1006,6 +1487,16 @@ async function openItem(id, path, pushHistory = true) {
     }
   } catch (e) {
     if (e.message === 'unauthorized') return;
+    if (e.codeRequired) {
+      if (!retried) { openItem(id, path, pushHistory, true); return; }
+      showError(e.message);
+      return;
+    }
+    if (e.status === 410) {
+      toast(e.message || '该共享已过期');
+      openItemExpiredToHome();
+      return;
+    }
     if (path) { openItem(id, '', false); return; }
     showError(e.message);
   }
@@ -1030,6 +1521,27 @@ function renderBrowser() {
     crumbs.appendChild(crumb);
   });
   app.appendChild(crumbs);
+
+  const toolbar = h('div', 'toolbar');
+  const isShareFolder = state.shareFolder && state.item.id === state.shareFolder.id;
+  if (state.canUpload && isShareFolder) {
+    const controls = createUploadControl(state.path,
+      () => openItem(state.item.id, state.path, false));
+    const uploadBtn = controls[0];
+    uploadBtn.className = 'tool-btn';
+    toolbar.append(uploadBtn, controls[1]);
+  }
+  if (state.item.isFolder) {
+    const zipBtn = h('button', 'tool-btn', '打包下载 ZIP');
+    zipBtn.addEventListener('click', async () => {
+      if (!(await ensureItemAccess(state.item))) return;
+      const segments = state.path.split('/').filter(Boolean);
+      const name = segments.length ? segments[segments.length - 1] : state.item.name;
+      downloadZip(state.item.id, state.path, name);
+    });
+    toolbar.appendChild(zipBtn);
+  }
+  if (toolbar.childElementCount) app.appendChild(toolbar);
 
   if (!state.entries.length) {
     const empty = h('div', 'empty');
@@ -1111,8 +1623,22 @@ function fileCard(entry, owner, entries) {
     const dl = h('button', 'mini-btn');
     setIcon(dl, 'download');
     dl.title = '下载';
-    dl.addEventListener('click', e => { e.stopPropagation(); download(item.id, entry.path, entry.modified); });
+    dl.addEventListener('click', async e => {
+      e.stopPropagation();
+      if (!(await ensureItemAccess(item))) return;
+      download(item.id, entry.path, entry.modified);
+    });
     actions.appendChild(dl);
+  } else {
+    const zip = h('button', 'mini-btn');
+    setIcon(zip, 'archive');
+    zip.title = '打包下载 ZIP';
+    zip.addEventListener('click', async e => {
+      e.stopPropagation();
+      if (!(await ensureItemAccess(item))) return;
+      downloadZip(item.id, entry.path, entry.name);
+    });
+    actions.appendChild(zip);
   }
   if (item && item.deletable) {
     const del = h('button', 'mini-btn danger');
@@ -1123,7 +1649,10 @@ function fileCard(entry, owner, entries) {
   }
   if (actions.childElementCount) card.appendChild(actions);
 
-  card.addEventListener('click', () => activateEntry(item, entries, entry));
+  card.addEventListener('click', async () => {
+    if (!(await ensureItemAccess(item))) return;
+    activateEntry(item, entries, entry);
+  });
   return card;
 }
 
@@ -1133,7 +1662,7 @@ function fileCard(entry, owner, entries) {
 async function entryExists(entry, owner) {
   const url = entry.isFolder
     ? apiURL('/api/list?id=' + encodeURIComponent(owner.id)
-        + '&path=' + encodeURIComponent(entry.path)) + '&_=' + Date.now()
+        + '&path=' + encodeURIComponent(entry.path), owner.id) + '&_=' + Date.now()
     : fileURL(owner.id, entry.path, false);
   try {
     const res = await fetch(url, { method: entry.isFolder ? 'GET' : 'HEAD',
@@ -1154,7 +1683,7 @@ async function deleteEntry(entry, owner) {
   }
   try {
     await api('/api/delete?id=' + encodeURIComponent(item.id)
-      + '&path=' + encodeURIComponent(entry.path), { method: 'DELETE' });
+      + '&path=' + encodeURIComponent(entry.path), { method: 'DELETE' }, item.id);
     toast(exists ? '已删除' : '文件已不存在');
     closeOverlays();
     if (state.view === 'folder' && state.item && state.item.id === item.id) {
@@ -1347,9 +1876,10 @@ function toggleFullscreen() {
 
 let modalResolver = null;
 
-function confirmDialog(title, text) {
+function confirmDialog(title, text, confirmLabel) {
   document.getElementById('modal-title').textContent = title;
   document.getElementById('modal-text').textContent = text;
+  document.getElementById('modal-confirm').textContent = confirmLabel || '删除';
   modal.classList.remove('hidden');
   return new Promise(resolve => { modalResolver = resolve; });
 }
@@ -1562,6 +2092,7 @@ function wireUI() {
 // ---------- boot ----------
 
 wireUI();
+loadItemCodes();
 state.code = readCode();
 if (state.code) {
   loadHome();

@@ -21,6 +21,8 @@ final class CaptureToolbarController {
         case copyAndSave
         case close
         case recognize
+        /// Screenshot → OCR → translation panel (same AI pipeline as ⌥D).
+        case translateText
         case pin
         case qr
         /// Scrolling capture: hide the overlay, stitch the region while the user
@@ -226,6 +228,9 @@ final class CaptureToolbarController {
         toolRow.addArrangedSubview(makeIconButton(symbol: "text.viewfinder",
                                                   tooltip: "识别文字 — OCR 后复制到剪贴板",
                                                   action: #selector(recognizeClicked)))
+        toolRow.addArrangedSubview(makeIconButton(symbol: "translate",
+                                                  tooltip: "翻译文字 — 识别后交给 AI 翻译",
+                                                  action: #selector(translateTextClicked)))
         toolRow.addArrangedSubview(makeIconButton(symbol: "qrcode",
                                                   tooltip: "识别二维码 — 解析图中二维码并复制",
                                                   action: #selector(qrClicked)))
@@ -577,6 +582,10 @@ final class CaptureToolbarController {
 
     @objc private func recognizeClicked() {
         onAction?(.recognize)
+    }
+
+    @objc private func translateTextClicked() {
+        onAction?(.translateText)
     }
 
     @objc private func qrClicked() {

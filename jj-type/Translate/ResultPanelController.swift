@@ -200,7 +200,7 @@ final class ResultPanelController: NSObject {
     /// Quick action in flight: same loading state, action-specific label.
     /// When triggered from the selection bar the panel is NOT on screen yet —
     /// it must present itself near the cursor or the action looks dead.
-    func showQuickLoading(actionName: String) {
+    func showQuickLoading(actionName: String, near point: NSPoint? = nil) {
         cancelAutoDismiss()
         statusLabel.stringValue = "正在\(actionName)…"
         rebuildQuickActionButtons()
@@ -208,7 +208,7 @@ final class ResultPanelController: NSObject {
         if panel.isVisible {
             refit()
         } else {
-            present(near: NSEvent.mouseLocation)
+            present(near: point ?? NSEvent.mouseLocation)
         }
     }
 

@@ -11,10 +11,16 @@
 //    GET  /api/list?id&path → folder listing
 //    GET  /api/file?id&path → file download / playback, WITH Range support
 //    DELETE /api/delete     → delete a COPY-mode payload (moved to share Trash)
+//    GET  /api/unlock?id    → verify a per-item additional access code
+//    GET  /api/zip?id&path  → stream a folder as a ZIP archive (ditto)
+//    POST /api/upload?name&path → upload a file into the user-chosen share folder
+//    GET/POST/DELETE /api/text → read / write / clear the shared text note
 //
-//  Every API call must carry the per-session access code (?c=CODE). Failures
-//  are rate limited per remote address. The server never sees vault or
-//  settings state: the main actor hands it an immutable ShareSnapshot.
+//  Every API call must carry the per-session access code (?c=CODE). A share
+//  may also have its own additional access code (?ic=CODE) and expiry date;
+//  both are enforced on every path (list / file / delete / zip / upload).
+//  Failures are rate limited per remote address. The server never sees vault
+//  or settings state: the main actor hands it an immutable ShareSnapshot.
 //
 
 import Foundation
@@ -64,6 +70,9 @@ nonisolated struct ShareHTTPRequest: Sendable {
     let path: String
     let query: [String: String]
     let headers: [String: String]
+    /// Bytes received after the header terminator in the same read (an upload
+    /// body often arrives together with its headers and must not be dropped).
+    var bodyPrefix: Data = Data()
 }
 
 @ShareServerActor
@@ -200,7 +209,8 @@ final class LANShareServer {
             await Self.sendError("未找到该地址", status: "404 Not Found", connection: connection)
             return
         }
-        if let record = failures[remote], let until = record.blockedUntil, until > Date() {
+        let authKey = Self.globalFailureKey(remote)
+        if isBlocked(authKey) {
             await Self.sendError("访问码尝试次数过多，请稍后再试",
                                  status: "429 Too Many Requests",
                                  connection: connection)
@@ -212,30 +222,55 @@ final class LANShareServer {
         let adminMatches = Self.codeMatches(supplied.uppercased(),
                                             Self.adminAccessCode.uppercased())
         guard Self.codeMatches(supplied, snapshot.accessCode) || adminMatches else {
-            recordFailure(remote)
+            recordFailure(authKey)
             try? await Task.sleep(nanoseconds: 300_000_000)
             await Self.sendError("访问码不正确", status: "401 Unauthorized", connection: connection)
             return
         }
-        failures.removeValue(forKey: remote)
+        clearFailure(authKey)
 
         switch request.path {
         case "/api/items":
             await respondItems(on: connection)
         case "/api/list":
-            await respondList(request, on: connection)
+            await respondList(request, on: connection, remote: remote)
         case "/api/file":
-            await respondFile(request, on: connection)
+            await respondFile(request, on: connection, remote: remote)
         case "/api/delete":
-            await respondDelete(request, on: connection)
+            await respondDelete(request, on: connection, remote: remote)
+        case "/api/unlock":
+            await respondUnlock(request, on: connection, remote: remote)
+        case "/api/zip":
+            await respondZip(request, on: connection, remote: remote)
+        case "/api/upload":
+            await respondUpload(request, on: connection)
+        case "/api/text":
+            await respondText(request, on: connection)
         default:
             await Self.sendError("未找到该地址", status: "404 Not Found", connection: connection)
         }
     }
 
-    private func recordFailure(_ remote: String) {
+    // MARK: - Failure tracking & per-item authorization
+
+    nonisolated static func globalFailureKey(_ remote: String) -> String {
+        "global|\(remote)"
+    }
+
+    nonisolated static func itemFailureKey(_ remote: String, _ entry: ShareSnapshot.Entry) -> String {
+        "item|\(remote)|\(entry.id.uuidString)"
+    }
+
+    private func isBlocked(_ key: String) -> Bool {
+        if let record = failures[key], let until = record.blockedUntil, until > Date() {
+            return true
+        }
+        return false
+    }
+
+    private func recordFailure(_ key: String) {
         let now = Date()
-        var record = failures[remote] ?? FailureRecord(count: 0, firstAttempt: now, blockedUntil: nil)
+        var record = failures[key] ?? FailureRecord(count: 0, firstAttempt: now, blockedUntil: nil)
         if now.timeIntervalSince(record.firstAttempt) > 120 {
             record = FailureRecord(count: 0, firstAttempt: now, blockedUntil: nil)
         }
@@ -243,31 +278,81 @@ final class LANShareServer {
         if record.count >= 10 {
             record.blockedUntil = now.addingTimeInterval(60)
         }
-        failures[remote] = record
+        failures[key] = record
+    }
+
+    private func clearFailure(_ key: String) {
+        failures.removeValue(forKey: key)
+    }
+
+    /// Enforces a share's expiry and optional additional access code. The
+    /// global / admin code remains master for reaching the page, but never
+    /// bypasses a per-item code or an expiry.
+    private func authorizeEntry(_ entry: ShareSnapshot.Entry,
+                                request: ShareHTTPRequest,
+                                remote: String,
+                                on connection: NWConnection) async -> Bool {
+        if entry.isExpired(at: Date()) {
+            await Self.sendError("该共享已过期", status: "410 Gone", connection: connection)
+            return false
+        }
+        let expected = entry.accessCode?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !expected.isEmpty else { return true }
+        let key = Self.itemFailureKey(remote, entry)
+        if isBlocked(key) {
+            await Self.sendError("密码尝试次数过多，请稍后再试",
+                                 status: "429 Too Many Requests",
+                                 connection: connection)
+            return false
+        }
+        let supplied = (request.query["ic"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.codeMatches(supplied.uppercased(), expected.uppercased()) else {
+            recordFailure(key)
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            await Self.sendError("该共享需要访问密码", status: "403 Forbidden",
+                                 connection: connection, codeRequired: true)
+            return false
+        }
+        clearFailure(key)
+        return true
     }
 
     // MARK: - API: items
 
     private func respondItems(on connection: NWConnection) async {
+        let now = Date()
         let payload = ShareItemsPayload(
             items: snapshot.entries.map { entry in
-                ShareItemPayload(id: entry.id.uuidString,
-                                 name: entry.name,
-                                 isFolder: entry.isFolder,
-                                 mode: entry.mode.rawValue,
-                                 available: entry.rootPath != nil,
-                                 reason: entry.unavailableReason,
-                                 size: entry.sizeBytes,
-                                 deletable: entry.deletable,
-                                 isShareFolder: entry.isShareFolder,
-                                 missing: entry.missing)
-            })
+                let expired = entry.isExpired(at: now)
+                let hasCode = !(entry.accessCode?
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                return ShareItemPayload(id: entry.id.uuidString,
+                                        name: entry.name,
+                                        isFolder: entry.isFolder,
+                                        mode: entry.mode.rawValue,
+                                        available: entry.rootPath != nil && !expired,
+                                        reason: expired ? "已过期" : entry.unavailableReason,
+                                        size: entry.sizeBytes,
+                                        deletable: entry.deletable,
+                                        isShareFolder: entry.isShareFolder,
+                                        missing: entry.missing,
+                                        hasCode: hasCode,
+                                        expired: expired,
+                                        expiresAt: entry.expiresAt?.timeIntervalSince1970)
+            },
+            canUpload: snapshot.uploadsEnabled && snapshot.uploadRootPath != nil,
+            text: ShareTextPayload(
+                content: snapshot.sharedText,
+                updatedAt: snapshot.sharedTextUpdatedAt?.timeIntervalSince1970))
         await Self.sendJSON(payload, status: "200 OK", connection: connection)
     }
 
     // MARK: - API: list
 
-    private func respondList(_ request: ShareHTTPRequest, on connection: NWConnection) async {
+    private func respondList(_ request: ShareHTTPRequest, on connection: NWConnection,
+                             remote: String) async {
         guard request.method == "GET" else {
             await Self.sendError("不支持的请求方法", status: "405 Method Not Allowed",
                                  connection: connection)
@@ -278,6 +363,8 @@ final class LANShareServer {
             await Self.sendError("共享已不存在", status: "404 Not Found", connection: connection)
             return
         }
+        guard await authorizeEntry(entry, request: request, remote: remote,
+                                   on: connection) else { return }
         guard let rootPath = entry.rootPath else {
             await Self.sendError(entry.unavailableReason ?? "共享不可用",
                                  status: "423 Locked", connection: connection)
@@ -304,7 +391,8 @@ final class LANShareServer {
 
     // MARK: - API: file
 
-    private func respondFile(_ request: ShareHTTPRequest, on connection: NWConnection) async {
+    private func respondFile(_ request: ShareHTTPRequest, on connection: NWConnection,
+                             remote: String) async {
         guard request.method == "GET" || request.method == "HEAD" else {
             await Self.sendError("不支持的请求方法", status: "405 Method Not Allowed",
                                  connection: connection)
@@ -315,6 +403,8 @@ final class LANShareServer {
             await Self.sendError("共享已不存在", status: "404 Not Found", connection: connection)
             return
         }
+        guard await authorizeEntry(entry, request: request, remote: remote,
+                                   on: connection) else { return }
         guard let rootPath = entry.rootPath else {
             await Self.sendError(entry.unavailableReason ?? "共享不可用",
                                  status: "423 Locked", connection: connection)
@@ -349,7 +439,8 @@ final class LANShareServer {
 
     // MARK: - API: delete
 
-    private func respondDelete(_ request: ShareHTTPRequest, on connection: NWConnection) async {
+    private func respondDelete(_ request: ShareHTTPRequest, on connection: NWConnection,
+                               remote: String) async {
         guard request.method == "DELETE" else {
             await Self.sendError("不支持的请求方法", status: "405 Method Not Allowed",
                                  connection: connection)
@@ -360,6 +451,8 @@ final class LANShareServer {
             await Self.sendError("共享已不存在", status: "404 Not Found", connection: connection)
             return
         }
+        guard await authorizeEntry(entry, request: request, remote: remote,
+                                   on: connection) else { return }
         guard entry.deletable, let rootPath = entry.rootPath else {
             await Self.sendError("该共享只提供链接，不能在网页端删除",
                                  status: "403 Forbidden", connection: connection)
@@ -401,6 +494,7 @@ final class LANShareServer {
                 await MainActor.run {
                     DiagnosticLog.note("web delete: \(relative) from \(entry.name)",
                                        file: "share.log")
+                    ShareService.shared.noteExternalShareChange()
                 }
                 await Self.sendJSON(ShareOKPayload(ok: true), status: "200 OK",
                                     connection: connection)
@@ -410,6 +504,345 @@ final class LANShareServer {
                 ?? error.localizedDescription
             await Self.sendError(message, status: "400 Bad Request", connection: connection)
         }
+    }
+
+    // MARK: - API: unlock (per-item code check)
+
+    private func respondUnlock(_ request: ShareHTTPRequest, on connection: NWConnection,
+                               remote: String) async {
+        guard request.method == "GET" || request.method == "POST" else {
+            await Self.sendError("不支持的请求方法", status: "405 Method Not Allowed",
+                                 connection: connection)
+            return
+        }
+        guard let id = UUID(uuidString: request.query["id"] ?? ""),
+              let entry = snapshot.entries.first(where: { $0.id == id }) else {
+            await Self.sendError("共享已不存在", status: "404 Not Found", connection: connection)
+            return
+        }
+        guard await authorizeEntry(entry, request: request, remote: remote,
+                                   on: connection) else { return }
+        await Self.sendJSON(ShareOKPayload(ok: true), status: "200 OK", connection: connection)
+    }
+
+    // MARK: - API: zip
+
+    private func respondZip(_ request: ShareHTTPRequest, on connection: NWConnection,
+                            remote: String) async {
+        guard request.method == "GET" || request.method == "HEAD" else {
+            await Self.sendError("不支持的请求方法", status: "405 Method Not Allowed",
+                                 connection: connection)
+            return
+        }
+        guard let id = UUID(uuidString: request.query["id"] ?? ""),
+              let entry = snapshot.entries.first(where: { $0.id == id }) else {
+            await Self.sendError("共享已不存在", status: "404 Not Found", connection: connection)
+            return
+        }
+        guard await authorizeEntry(entry, request: request, remote: remote,
+                                   on: connection) else { return }
+        guard let rootPath = entry.rootPath else {
+            await Self.sendError(entry.unavailableReason ?? "共享不可用",
+                                 status: "423 Locked", connection: connection)
+            return
+        }
+        let relative = request.query["path"] ?? ""
+        do {
+            let rootURL = URL(fileURLWithPath: rootPath, isDirectory: entry.isFolder)
+            let target = try Self.resolve(root: rootURL, relative: relative)
+            let values = try target.resourceValues(forKeys: [.isDirectoryKey])
+            guard values.isDirectory == true else {
+                await Self.sendError("只能打包下载文件夹", status: "400 Bad Request",
+                                     connection: connection)
+                return
+            }
+            let rawName = target.lastPathComponent.isEmpty ? entry.name : target.lastPathComponent
+            let baseName = Self.sanitizeFileName(rawName) ?? "archive"
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("JJTypeShareZip-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let zipURL = tempDir.appendingPathComponent("\(baseName).zip")
+            let failure = await Task.detached(priority: .userInitiated) { () -> String? in
+                Self.createZip(source: target, destination: zipURL)
+            }.value
+            if let failure {
+                await Self.sendError("打包失败：\(failure)",
+                                     status: "500 Internal Server Error",
+                                     connection: connection)
+                return
+            }
+            let size = Int64((try? zipURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            await Self.sendFile(url: zipURL,
+                                size: size,
+                                mime: "application/zip",
+                                disposition: "attachment",
+                                rangeHeader: request.headers["range"],
+                                headOnly: request.method == "HEAD",
+                                connection: connection)
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
+            await Self.sendError(message, status: "400 Bad Request", connection: connection)
+        }
+    }
+
+    nonisolated static func createZip(source: URL, destination: URL) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        process.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent",
+                             source.path, destination.path]
+        let errorPipe = Pipe()
+        process.standardError = errorPipe
+        process.standardOutput = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return error.localizedDescription
+        }
+        let data = errorPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            let message = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return message.isEmpty ? "ditto 退出码 \(process.terminationStatus)" : message
+        }
+        return nil
+    }
+
+    // MARK: - API: upload
+
+    private func respondUpload(_ request: ShareHTTPRequest, on connection: NWConnection) async {
+        guard request.method == "POST" || request.method == "PUT" else {
+            await Self.sendError("不支持的请求方法", status: "405 Method Not Allowed",
+                                 connection: connection)
+            return
+        }
+        guard snapshot.uploadsEnabled, let rootPath = snapshot.uploadRootPath else {
+            await Self.sendError("未开启访客上传或未设置共享位置",
+                                 status: "403 Forbidden", connection: connection)
+            return
+        }
+        let rawName = request.query["name"] ?? ""
+        guard let name = Self.sanitizeFileName(rawName) else {
+            await Self.sendError("文件名不合法", status: "400 Bad Request", connection: connection)
+            return
+        }
+        if request.headers["transfer-encoding"]?.lowercased().contains("chunked") == true {
+            await Self.sendError("不支持分块上传", status: "400 Bad Request", connection: connection)
+            return
+        }
+        guard let lengthText = request.headers["content-length"],
+              let expected = Int64(lengthText), expected >= 0 else {
+            await Self.sendError("缺少 Content-Length", status: "411 Length Required",
+                                 connection: connection)
+            return
+        }
+        let maxUpload: Int64 = 4 * 1024 * 1024 * 1024
+        guard expected <= maxUpload else {
+            await Self.sendError("文件过大（单个文件上限 4 GB）", status: "413 Payload Too Large",
+                                 connection: connection)
+            return
+        }
+        let relativeDir = request.query["path"] ?? ""
+        let rootURL = URL(fileURLWithPath: rootPath, isDirectory: true)
+        let directory: URL
+        do {
+            directory = try Self.resolve(root: rootURL, relative: relativeDir)
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
+            await Self.sendError(message, status: "400 Bad Request", connection: connection)
+            return
+        }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            await Self.sendError("目标文件夹不存在", status: "400 Bad Request", connection: connection)
+            return
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("JJTypeShareUpload-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        } catch {
+            await Self.sendError("无法创建临时文件：\(error.localizedDescription)",
+                                 status: "500 Internal Server Error", connection: connection)
+            return
+        }
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let tempURL = tempDir.appendingPathComponent("payload")
+        guard FileManager.default.createFile(atPath: tempURL.path, contents: nil) else {
+            await Self.sendError("无法创建临时文件", status: "500 Internal Server Error",
+                                 connection: connection)
+            return
+        }
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forWritingTo: tempURL)
+        } catch {
+            await Self.sendError("无法写入临时文件：\(error.localizedDescription)",
+                                 status: "500 Internal Server Error", connection: connection)
+            return
+        }
+        var closed = false
+        defer { if !closed { try? handle.close() } }
+
+        var remaining = expected
+        let prefix = request.bodyPrefix
+        let take = min(Int64(prefix.count), remaining)
+        if take > 0 {
+            do {
+                try handle.write(contentsOf: prefix.prefix(Int(take)))
+            } catch {
+                await Self.sendError("写入失败：\(error.localizedDescription)",
+                                     status: "500 Internal Server Error", connection: connection)
+                return
+            }
+            remaining -= take
+        }
+        while remaining > 0 {
+            do {
+                guard let chunk = try await Self.receiveChunk(connection), !chunk.isEmpty else {
+                    await Self.sendError("上传中断，文件未保存", status: "400 Bad Request",
+                                         connection: connection)
+                    return
+                }
+                let count = min(Int64(chunk.count), remaining)
+                try handle.write(contentsOf: chunk.prefix(Int(count)))
+                remaining -= count
+            } catch {
+                // Peer disconnected mid-upload: drop the temp file (defer).
+                return
+            }
+        }
+        try? handle.close()
+        closed = true
+
+        // `uniqueDestination` only checks, so two concurrent uploads can pick
+        // the same name. Retry with a fresh name when the final move/copy
+        // loses that race instead of failing with a 500.
+        var savedDestination: URL?
+        var lastError: Error?
+        for _ in 0..<10 {
+            let destination = ShareStore.uniqueDestination(in: directory, name: name)
+            do {
+                try FileManager.default.moveItem(at: tempURL, to: destination)
+                savedDestination = destination
+                break
+            } catch {
+                if FileManager.default.fileExists(atPath: destination.path) { continue }
+                // Temp directory may live on another volume than the share
+                // location, where move fails with EXDEV; fall back to copy.
+                do {
+                    try FileManager.default.copyItem(at: tempURL, to: destination)
+                    savedDestination = destination
+                    break
+                } catch {
+                    lastError = error
+                    if FileManager.default.fileExists(atPath: destination.path) { continue }
+                    break
+                }
+            }
+        }
+        guard let destination = savedDestination else {
+            await Self.sendError("保存上传文件失败：\(lastError?.localizedDescription ?? "目标文件已存在")",
+                                 status: "500 Internal Server Error", connection: connection)
+            return
+        }
+        await MainActor.run {
+            DiagnosticLog.note("web upload: \(name) → \(destination.path)", file: "share.log")
+            ShareService.shared.noteExternalShareChange()
+        }
+        await Self.sendJSON(ShareUploadPayload(ok: true, name: destination.lastPathComponent),
+                            status: "200 OK", connection: connection)
+    }
+
+    // MARK: - API: shared text
+
+    private func respondText(_ request: ShareHTTPRequest, on connection: NWConnection) async {
+        switch request.method {
+        case "GET", "HEAD":
+            await Self.sendJSON(textPayload(),
+                                status: "200 OK", connection: connection)
+        case "POST", "PUT":
+            guard let lengthText = request.headers["content-length"],
+                  let expected = Int(lengthText), expected >= 0 else {
+                await Self.sendError("缺少 Content-Length", status: "411 Length Required",
+                                     connection: connection)
+                return
+            }
+            let maxBytes = 512 * 1024
+            guard expected <= maxBytes else {
+                await Self.sendError("文字内容过长（上限 512 KB）",
+                                     status: "413 Payload Too Large", connection: connection)
+                return
+            }
+            var body = Data()
+            let prefix = request.bodyPrefix
+            let prefixTake = min(prefix.count, expected)
+            if prefixTake > 0 { body.append(prefix.prefix(prefixTake)) }
+            var remaining = expected - prefixTake
+            while remaining > 0 {
+                do {
+                    guard let chunk = try await Self.receiveChunk(connection),
+                          !chunk.isEmpty else {
+                        await Self.sendError("请求中断，文字未保存", status: "400 Bad Request",
+                                             connection: connection)
+                        return
+                    }
+                    let take = min(chunk.count, remaining)
+                    body.append(chunk.prefix(take))
+                    remaining -= take
+                } catch {
+                    return
+                }
+            }
+            let content: String
+            if let json = try? JSONSerialization.jsonObject(with: body),
+               let object = json as? [String: Any],
+               let value = object["content"] as? String {
+                content = value
+            } else if let raw = String(data: body, encoding: .utf8) {
+                content = raw
+            } else {
+                await Self.sendError("无法解析文字内容", status: "400 Bad Request",
+                                     connection: connection)
+                return
+            }
+            let saved = await MainActor.run { () -> ShareTextPayload in
+                let result = ShareService.shared.updateSharedText(content)
+                DiagnosticLog.note("web text save: \(result.content.count) chars",
+                                   file: "share.log")
+                return ShareTextPayload(
+                    content: result.content,
+                    updatedAt: result.updatedAt?.timeIntervalSince1970)
+            }
+            snapshot.sharedText = saved.content
+            snapshot.sharedTextUpdatedAt = saved.updatedAt.map { Date(timeIntervalSince1970: $0) }
+            await Self.sendJSON(saved, status: "200 OK", connection: connection)
+        case "DELETE":
+            let saved = await MainActor.run { () -> ShareTextPayload in
+                ShareService.shared.clearSharedText()
+                DiagnosticLog.note("web text clear", file: "share.log")
+                return ShareTextPayload(
+                    content: ShareService.shared.sharedText,
+                    updatedAt: ShareService.shared.sharedTextUpdatedAt?
+                        .timeIntervalSince1970)
+            }
+            snapshot.sharedText = saved.content
+            snapshot.sharedTextUpdatedAt = saved.updatedAt.map { Date(timeIntervalSince1970: $0) }
+            await Self.sendJSON(saved, status: "200 OK", connection: connection)
+        default:
+            await Self.sendError("不支持的请求方法", status: "405 Method Not Allowed",
+                                 connection: connection)
+        }
+    }
+
+    private func textPayload() -> ShareTextPayload {
+        ShareTextPayload(content: snapshot.sharedText,
+                         updatedAt: snapshot.sharedTextUpdatedAt?.timeIntervalSince1970)
     }
 
     // MARK: - Path safety
@@ -442,6 +875,23 @@ final class LANShareServer {
         if path == rootPath { return "" }
         guard path.hasPrefix(rootPath + "/") else { return "" }
         return String(path.dropFirst(rootPath.count + 1))
+    }
+
+    /// Client-supplied file name → one safe path component, or nil when the
+    /// value contains path separators / control characters / is a dot name.
+    nonisolated static func sanitizeFileName(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("/"), !trimmed.contains("\\"),
+              trimmed != ".", trimmed != ".." else { return nil }
+        var cleaned = ""
+        for scalar in trimmed.unicodeScalars
+            where scalar.value >= 0x20 && scalar.value != 0x7f {
+            cleaned.unicodeScalars.append(scalar)
+        }
+        let result = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !result.isEmpty, !result.hasPrefix(".") else { return nil }
+        return result
     }
 
     // MARK: - Listing
@@ -551,7 +1001,10 @@ final class LANShareServer {
                 .trimmingCharacters(in: .whitespaces)
             headers[name] = value
         }
-        return ShareHTTPRequest(method: method, path: path, query: query, headers: headers)
+        let bodyStart = headerEnd.upperBound
+        let bodyPrefix = buffer.count > bodyStart ? Data(buffer[bodyStart...]) : Data()
+        return ShareHTTPRequest(method: method, path: path, query: query,
+                                headers: headers, bodyPrefix: bodyPrefix)
     }
 
     nonisolated static func receiveChunk(_ connection: NWConnection) async throws -> Data? {
@@ -598,9 +1051,11 @@ final class LANShareServer {
 
     nonisolated static func sendError(_ message: String,
                                       status: String,
-                                      connection: NWConnection) async {
-        await sendJSON(ShareErrorPayload(error: message), status: status,
-                       connection: connection)
+                                      connection: NWConnection,
+                                      codeRequired: Bool = false) async {
+        await sendJSON(ShareErrorPayload(error: message,
+                                         codeRequired: codeRequired ? true : nil),
+                       status: status, connection: connection)
     }
 
     nonisolated static func send(data: Data,
@@ -734,10 +1189,20 @@ nonisolated struct ShareItemPayload: Encodable, Sendable {
     let deletable: Bool
     let isShareFolder: Bool
     let missing: Bool
+    let hasCode: Bool
+    let expired: Bool
+    let expiresAt: Double?
 }
 
 nonisolated struct ShareItemsPayload: Encodable, Sendable {
     let items: [ShareItemPayload]
+    let canUpload: Bool
+    let text: ShareTextPayload
+}
+
+nonisolated struct ShareTextPayload: Encodable, Sendable {
+    let content: String
+    let updatedAt: Double?
 }
 
 nonisolated struct ShareListEntry: Encodable, Sendable {
@@ -760,10 +1225,16 @@ nonisolated struct ShareListPayload: Encodable, Sendable {
 
 nonisolated struct ShareErrorPayload: Encodable, Sendable {
     let error: String
+    var codeRequired: Bool? = nil
 }
 
 nonisolated struct ShareOKPayload: Encodable, Sendable {
     let ok: Bool
+}
+
+nonisolated struct ShareUploadPayload: Encodable, Sendable {
+    let ok: Bool
+    let name: String
 }
 
 // MARK: - MIME / kind

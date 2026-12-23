@@ -40,6 +40,9 @@ struct Hotkey: Codable, Equatable {
     /// Downloader window: ⌥⇧D — ⌥D is the translation window.
     static let defaultDownloader = Hotkey(keyCode: UInt32(kVK_ANSI_D),
                                           modifierFlags: NSEvent.ModifierFlags([.option, .shift]).rawValue)
+    /// Paste as plain text: ⌥⇧V (⌥V is the clipboard panel).
+    static let defaultPastePlainText = Hotkey(keyCode: UInt32(kVK_ANSI_V),
+                                              modifierFlags: NSEvent.ModifierFlags([.option, .shift]).rawValue)
 
     // Window tiling: ⌃⌥ + arrow, the Rectangle/Magnet convention. macOS ships
     // these combos free (Mission Control uses ⌃↑/↓ alone).
@@ -139,6 +142,18 @@ final class HotkeyManager {
         case cleaner = 15
         case recording = 16
         case downloader = 17
+        case pastePlainText = 18
+        // 19–28: additional window actions (no default bindings).
+        case windowLeftThird = 19
+        case windowLeftTwoThirds = 20
+        case windowRightTwoThirds = 21
+        case windowRightThird = 22
+        case windowTopLeft = 23
+        case windowTopRight = 24
+        case windowBottomLeft = 25
+        case windowBottomRight = 26
+        case windowToggleOnTop = 27
+        case windowRestorePrevious = 28
     }
 
     /// Dynamic ids (launch items) start here so they can never collide with the
@@ -160,6 +175,7 @@ final class HotkeyManager {
     var onSelectionBar: (() -> Void)?
     var onRecording: (() -> Void)?
     var onDownloader: (() -> Void)?
+    var onPastePlainText: (() -> Void)?
     /// Window tiling fires with the action itself — one callback, five ids.
     var onWindowAction: ((WindowAction) -> Void)?
     /// Fires with the launch item's own hotkey slot (see `launchItemSlotRange`).
@@ -265,6 +281,8 @@ final class HotkeyManager {
                     onRecording?()
                 case .downloader:
                     onDownloader?()
+                case .pastePlainText:
+                    onPastePlainText?()
                 case .windowLeft:
                     onWindowAction?(.leftHalf)
                 case .windowRight:
@@ -275,6 +293,26 @@ final class HotkeyManager {
                     onWindowAction?(.center)
                 case .windowNextDisplay:
                     onWindowAction?(.nextDisplay)
+                case .windowLeftThird:
+                    onWindowAction?(.leftThird)
+                case .windowLeftTwoThirds:
+                    onWindowAction?(.leftTwoThirds)
+                case .windowRightTwoThirds:
+                    onWindowAction?(.rightTwoThirds)
+                case .windowRightThird:
+                    onWindowAction?(.rightThird)
+                case .windowTopLeft:
+                    onWindowAction?(.topLeft)
+                case .windowTopRight:
+                    onWindowAction?(.topRight)
+                case .windowBottomLeft:
+                    onWindowAction?(.bottomLeft)
+                case .windowBottomRight:
+                    onWindowAction?(.bottomRight)
+                case .windowToggleOnTop:
+                    onWindowAction?(.toggleOnTop)
+                case .windowRestorePrevious:
+                    onWindowAction?(.restorePrevious)
                 }
             } else {
                 onLaunchItem?(id)

@@ -10,6 +10,7 @@
 //
 
 import AppKit
+import UniformTypeIdentifiers
 
 final class ClipboardHistoryPanelController: NSWindowController {
     private let searchField = NSTextField()
@@ -147,6 +148,9 @@ final class ClipboardHistoryPanelController: NSWindowController {
         tableView.delegate = self
         tableView.target = self
         tableView.action = #selector(rowClicked)
+        let contextMenu = NSMenu()
+        contextMenu.delegate = self
+        tableView.menu = contextMenu
 
         scroll.documentView = tableView
         scroll.hasVerticalScroller = true
@@ -158,7 +162,7 @@ final class ClipboardHistoryPanelController: NSWindowController {
         emptyLabel.alignment = .center
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let footer = NSTextField(labelWithString: "⏎ 粘贴 · ⌘⏎ 仅复制 · ⌘P 固定 · ⌘T 图片识别文字 · ⌥⌫ 删除 · esc 关闭")
+        let footer = NSTextField(labelWithString: "⏎ 粘贴 · ⌘⏎ 仅复制 · ⌘P 固定 · ⌘S 图片另存为 · ⌥⌫ 删除 · ⇧⌘⌫ 清空未固定 · 右键更多")
         footer.font = .systemFont(ofSize: 11)
         footer.textColor = .secondaryLabelColor
         footer.translatesAutoresizingMaskIntoConstraints = false
@@ -355,6 +359,52 @@ final class ClipboardHistoryPanelController: NSWindowController {
         CaptureToast.shared.show("已复制", symbol: "doc.on.doc")
     }
 
+    /// ⌘S: save the selected image entry as PNG (NSSavePanel). Text entries
+    /// get a toast instead of a dead shortcut.
+    private func saveSelectedImageAs() {
+        flushPendingFilterIfNeeded()
+        guard selectedIndex >= 0, selectedIndex < filtered.count else { return }
+        let entry = filtered[selectedIndex]
+        guard case .image = entry.kind else {
+            CaptureToast.shared.show("当前条目不是图片", symbol: "photo")
+            return
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = "剪贴板图片-\(formatter.string(from: entry.date)).png"
+        panel.prompt = "保存"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try ClipboardHistoryService.shared.saveImage(entry: entry, to: url)
+            CaptureToast.shared.show("图片已保存", symbol: "photo")
+        } catch {
+            CaptureToast.shared.show(error.localizedDescription,
+                                     symbol: "exclamationmark.triangle")
+        }
+    }
+
+    private func clearUnpinnedWithConfirm() {
+        let count = allEntries.filter { !$0.isPinned }.count
+        guard count > 0 else {
+            CaptureToast.shared.show("没有未固定的条目", symbol: "pin")
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "清空未固定的剪贴板记录？"
+        alert.informativeText = "\(count) 条未固定的记录会被删除，已固定的记录会保留，无法撤销。"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "清空")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        ClipboardHistoryService.shared.clearUnpinned()
+        allEntries = ClipboardHistoryService.shared.displayEntries
+        rebuildRows()
+        CaptureToast.shared.show("已清空 \(count) 条未固定记录", symbol: "trash")
+    }
+
     /// ⌥⌫ path (key monitor, utils-8): delete the selected entry in place —
     /// the list rebuilds around the deleted index so the next entry slides
     /// into the selection instead of jumping back to the top.
@@ -463,6 +513,17 @@ final class ClipboardHistoryPanelController: NSWindowController {
                     self.submitCopyOnly()
                     return nil
                 }
+                // ⇧⌘⌫ = clear every unpinned entry (with confirmation).
+                let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                if event.keyCode == 51, mods.contains(.command), mods.contains(.shift) {
+                    self.clearUnpinnedWithConfirm()
+                    return nil
+                }
+                // ⌘S = save the selected image entry as a PNG file.
+                if event.keyCode == 1, mods.contains(.command), !mods.contains(.option) {
+                    self.saveSelectedImageAs()
+                    return nil
+                }
                 // ⌥⌫ (keyCode 51) = delete the selected entry (utils-8). The
                 // raw-event interception is the ONLY reliable spot — the field
                 // editor turns a bare Delete into plain character editing and
@@ -501,6 +562,47 @@ final class ClipboardHistoryPanelController: NSWindowController {
         guard row >= 0, row < filtered.count else { return }
         selectedIndex = row
         submit()
+    }
+
+    // MARK: - Context menu actions
+
+    private func contextEntry() -> ClipboardEntry? {
+        guard selectedIndex >= 0, selectedIndex < filtered.count else { return nil }
+        return filtered[selectedIndex]
+    }
+
+    @objc private func contextPaste() {
+        submit()
+    }
+
+    @objc private func contextCopy() {
+        submitCopyOnly()
+    }
+
+    @objc private func contextPastePlainText() {
+        flushPendingFilterIfNeeded()
+        guard selectedIndex >= 0, selectedIndex < filtered.count else { return }
+        let entry = filtered[selectedIndex]
+        let previous = previousApp
+        dismiss()
+        ClipboardHistoryService.shared.pastePlainText(entry: entry, previousApp: previous)
+    }
+
+    @objc private func contextSaveImage() {
+        saveSelectedImageAs()
+    }
+
+    @objc private func contextTogglePin() {
+        togglePinSelectedEntry()
+    }
+
+    @objc private func contextDelete() {
+        removeSelectedEntry()
+    }
+
+    @objc private func contextClearUnpinned() {
+        flushPendingFilterIfNeeded()
+        clearUnpinnedWithConfirm()
     }
 
     // MARK: - Outside click
@@ -579,6 +681,55 @@ extension ClipboardHistoryPanelController: NSTableViewDataSource, NSTableViewDel
                        thumbnailProvider: ClipboardHistoryService.shared.thumbnail(for:),
                        relativeFormatter: Self.relativeFormatter)
         return cell
+    }
+}
+
+extension ClipboardHistoryPanelController: NSMenuDelegate {
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        let clicked = tableView.clickedRow
+        if clicked >= 0, clicked < filtered.count {
+            selectedIndex = clicked
+            applySelection()
+        }
+        menu.removeAllItems()
+        guard selectedIndex >= 0, selectedIndex < filtered.count else { return }
+        let entry = filtered[selectedIndex]
+        let isText: Bool
+        let isImage: Bool
+        switch entry.kind {
+        case .text: isText = true; isImage = false
+        case .image: isText = false; isImage = true
+        }
+        menu.addItem(withTitle: "粘贴", action: #selector(contextPaste), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "仅复制", action: #selector(contextCopy), keyEquivalent: "").target = self
+        let plain = NSMenuItem(title: "粘贴为纯文本", action: #selector(contextPastePlainText),
+                               keyEquivalent: "")
+        plain.target = self
+        plain.isEnabled = isText
+        menu.addItem(plain)
+        if isImage {
+            let save = NSMenuItem(title: "图片另存为…", action: #selector(contextSaveImage),
+                                  keyEquivalent: "s")
+            save.target = self
+            menu.addItem(save)
+        }
+        menu.addItem(.separator())
+        let pin = NSMenuItem(title: entry.isPinned ? "取消固定" : "固定",
+                             action: #selector(contextTogglePin), keyEquivalent: "p")
+        pin.target = self
+        menu.addItem(pin)
+        let delete = NSMenuItem(title: "删除", action: #selector(contextDelete),
+                                keyEquivalent: "\u{8}")
+        delete.keyEquivalentModifierMask = [.option]
+        delete.target = self
+        menu.addItem(delete)
+        menu.addItem(.separator())
+        let clear = NSMenuItem(title: "清空未固定项…", action: #selector(contextClearUnpinned),
+                               keyEquivalent: "\u{8}")
+        clear.keyEquivalentModifierMask = [.command, .shift]
+        clear.target = self
+        clear.isEnabled = allEntries.contains { !$0.isPinned }
+        menu.addItem(clear)
     }
 }
 

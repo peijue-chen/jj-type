@@ -33,6 +33,17 @@ nonisolated struct ShareItem: Codable, Identifiable, Equatable, Sendable {
     var addedAt: Date
     /// Filled in asynchronously after adding (folder sizes can take a while).
     var sizeBytes: Int64? = nil
+    /// Optional per-item additional password: guests must supply it (in
+    /// addition to the global session code) to open this share.
+    var accessCode: String? = nil
+    /// Optional expiry date. Once passed, the share is unavailable through
+    /// every access path (including the admin code) until removed or changed.
+    var expiresAt: Date? = nil
+
+    func isExpired(at date: Date = Date()) -> Bool {
+        guard let expiresAt else { return false }
+        return date >= expiresAt
+    }
 
     var modeLabel: String { mode == .copy ? "复制" : "链接" }
 
@@ -71,11 +82,28 @@ nonisolated struct ShareSnapshot: Sendable {
         /// The underlying file is gone for good (not merely locked): the web
         /// page hides these entries instead of listing a dead card.
         var missing: Bool = false
+        /// Optional per-item additional access code (never sent to the web page).
+        var accessCode: String? = nil
+        /// Optional expiry timestamp, evaluated by the server on every request.
+        var expiresAt: Date? = nil
+
+        func isExpired(at date: Date = Date()) -> Bool {
+            guard let expiresAt else { return false }
+            return date >= expiresAt
+        }
     }
 
     let entries: [Entry]
     let accessCode: String
     let trashRoot: String
+    /// Whether guests may upload files into the user-chosen share folder.
+    var uploadsEnabled: Bool = false
+    /// Absolute path of the user-chosen share folder (upload target), nil when
+    /// the default internal storage is in use.
+    var uploadRootPath: String? = nil
+    /// Shared text note shown on the web page (read / write / clear).
+    var sharedText: String = ""
+    var sharedTextUpdatedAt: Date? = nil
 
     static let empty = ShareSnapshot(entries: [], accessCode: "", trashRoot: "")
 }

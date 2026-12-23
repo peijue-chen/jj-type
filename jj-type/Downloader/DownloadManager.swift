@@ -9,11 +9,27 @@
 
 import Foundation
 
+nonisolated enum DownloadCompletionAction: String, CaseIterable, Sendable {
+    case none
+    case sleep
+    case shutdown
+
+    var title: String {
+        switch self {
+        case .none: return "不执行操作"
+        case .sleep: return "睡眠"
+        case .shutdown: return "关机"
+        }
+    }
+}
+
 nonisolated enum DownloadSettings {
     static let directoryKey = "jjtype.downloader.directory"
     static let connectionsKey = "jjtype.downloader.connections"
     static let speedLimitKey = "jjtype.downloader.speedLimitKBps"
     static let maxActiveKey = "jjtype.downloader.maxActiveTasks"
+    static let notifyOnCompleteKey = "jjtype.downloader.notifyOnComplete"
+    static let completionActionKey = "jjtype.downloader.completionAction"
 
     static var directory: URL {
         if let path = UserDefaults.standard.string(forKey: directoryKey), !path.isEmpty {
@@ -40,6 +56,44 @@ nonisolated enum DownloadSettings {
         let stored = UserDefaults.standard.integer(forKey: maxActiveKey)
         guard stored >= 1 else { return 2 }
         return min(stored, 5)
+    }
+
+    /// Completion notifications default ON; the system prompt appears on the
+    /// first completed download (or when the settings checkbox is switched on).
+    static var notifyOnComplete: Bool {
+        if UserDefaults.standard.object(forKey: notifyOnCompleteKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: notifyOnCompleteKey)
+    }
+
+    static var completionAction: DownloadCompletionAction {
+        guard let raw = UserDefaults.standard.string(forKey: completionActionKey),
+              let action = DownloadCompletionAction(rawValue: raw) else { return .none }
+        return action
+    }
+}
+
+/// Extracts every http/https URL from a pasted or dropped text blob (one link
+/// per line, or separated by spaces / commas).
+nonisolated enum DownloadBatchParser {
+    static func extractURLs(from text: String) -> [String] {
+        let separators = CharacterSet.whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: ",，;；"))
+        var seen = Set<String>()
+        var result: [String] = []
+        for token in text.components(separatedBy: separators) {
+            let trimmed = token.trimmingCharacters(in: CharacterSet(charactersIn: "<>\"\'()[]{}"))
+            guard !trimmed.isEmpty else { continue }
+            guard let url = URL(string: trimmed),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = url.host, !host.isEmpty else { continue }
+            if seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
     }
 }
 
@@ -330,6 +384,7 @@ final class DownloadManager {
         var recordChanged = false
         var snapshotChanged = false
 
+        var newlyCompleted: [DownloadRecord] = []
         for (id, engine) in Array(engines) {
             let snapshot = await engine.snapshot()
             let record = await engine.currentRecord()
@@ -345,7 +400,11 @@ final class DownloadManager {
             }
             if let index = records.firstIndex(where: { $0.id == id }),
                records[index] != record {
+                let previous = records[index].state
                 records[index] = record
+                if previous != .completed && record.state == .completed {
+                    newlyCompleted.append(record)
+                }
                 recordChanged = true
             }
         }
@@ -356,6 +415,24 @@ final class DownloadManager {
         if recordChanged {
             // A slot may have freed (completed / failed / paused task).
             pumpQueue()
+        }
+        if !newlyCompleted.isEmpty {
+            for record in newlyCompleted {
+                DownloadNotifier.shared.notifyCompleted(record)
+            }
+            // Only after the whole batch settled: a queued task was just
+            // pumped above, and paused/failed tasks still count as unfinished.
+            let hasUnfinished = records.contains { record in
+                switch record.state {
+                case .queued, .probing, .running, .verifying, .paused, .failed:
+                    return true
+                case .completed:
+                    return false
+                }
+            }
+            if !hasUnfinished {
+                DownloadNotifier.shared.handleAllFinished()
+            }
         }
         if recordChanged || snapshotChanged || filesChanged {
             onUpdate?()

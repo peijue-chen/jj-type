@@ -323,6 +323,114 @@ final class ClipboardHistoryService {
         writeToPasteboard(entry)
     }
 
+    /// Plain-text paste of one history entry: writes ONLY the .string type
+    /// (dropping RTF/HTML/images), synthesizes ⌘V into the previous app, then
+    /// restores the original pasteboard so the rich copy is not lost.
+    func pastePlainText(entry: ClipboardEntry, previousApp: NSRunningApplication?) {
+        guard case .text(let text) = entry.kind else { return }
+        let pasteboard = NSPasteboard.general
+        let saved = snapshotPasteboard(pasteboard)
+        let changeCount = writePlainTextToPasteboard(text)
+        deliverCommandV(previousApp: previousApp,
+                        restoring: saved,
+                        ifChangeCount: changeCount)
+    }
+
+    /// Global hotkey: strip formatting from whatever is on the pasteboard and
+    /// paste the plain text into the frontmost app. Returns false when there
+    /// is no text to paste.
+    @discardableResult
+    func pasteCurrentClipboardAsPlainText() -> Bool {
+        let pasteboard = NSPasteboard.general
+        guard let text = pasteboard.string(forType: .string), !text.isEmpty else { return false }
+        let saved = snapshotPasteboard(pasteboard)
+        let changeCount = writePlainTextToPasteboard(text)
+        guard AccessibilityPermission.isGranted else {
+            CaptureToast.shared.show("已转为纯文本复制（缺少辅助功能权限，无法自动粘贴）",
+                                     symbol: "doc.plaintext")
+            return true
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            Self.postCommandV()
+            self?.restorePasteboardIfUnchanged(saved, changeCount: changeCount, after: 0.45)
+        }
+        return true
+    }
+
+    @discardableResult
+    private func writePlainTextToPasteboard(_ text: String) -> Int {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        pasteboard.setData(Data(), forType: Self.transientType)
+        noteOwnWrite()
+        return pasteboard.changeCount
+    }
+
+    /// Copies every type of every item before `clearContents()` invalidates
+    /// them, so a plain-text paste can put the original rich content back.
+    private func snapshotPasteboard(_ pasteboard: NSPasteboard) -> [NSPasteboardItem] {
+        (pasteboard.pasteboardItems ?? []).map { source in
+            let copy = NSPasteboardItem()
+            for type in source.types {
+                if let data = source.data(forType: type) {
+                    copy.setData(data, forType: type)
+                }
+            }
+            return copy
+        }
+    }
+
+    /// Restores the snapshot only when nothing else replaced the pasteboard
+    /// in the meantime, so we never clobber a new user copy.
+    private func restorePasteboardIfUnchanged(_ items: [NSPasteboardItem],
+                                              changeCount: Int,
+                                              after delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            let pasteboard = NSPasteboard.general
+            guard pasteboard.changeCount == changeCount, !items.isEmpty else { return }
+            pasteboard.clearContents()
+            pasteboard.writeObjects(items)
+            self?.noteOwnWrite()
+        }
+    }
+
+    private func deliverCommandV(previousApp: NSRunningApplication?,
+                                 restoring items: [NSPasteboardItem]? = nil,
+                                 ifChangeCount expected: Int = -1) {
+        guard AccessibilityPermission.isGranted else {
+            CaptureToast.shared.show("已复制为纯文本（缺少辅助功能权限，无法自动粘贴）",
+                                     symbol: "doc.plaintext")
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            if let previousApp,
+               NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                   != previousApp.bundleIdentifier {
+                previousApp.activate()
+                let deadline = Date().addingTimeInterval(0.4)
+                while Date() < deadline,
+                      NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                          != previousApp.bundleIdentifier {
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+                }
+            }
+            Self.postCommandV()
+            if let items {
+                self?.restorePasteboardIfUnchanged(items, changeCount: expected, after: 0.45)
+            }
+        }
+    }
+
+    /// Writes an image entry's PNG to disk (panel ⌘S / context menu).
+    func saveImage(entry: ClipboardEntry, to url: URL) throws {
+        guard let data = imageData(for: entry) else {
+            throw NSError(domain: "JJType.Clipboard", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "图片数据已不存在"])
+        }
+        try data.write(to: url, options: .atomic)
+    }
+
     private func writeToPasteboard(_ entry: ClipboardEntry) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
@@ -373,6 +481,21 @@ final class ClipboardHistoryService {
         }
         scheduleSave()
         deleteImageFiles(of: [entry])
+    }
+
+    /// Panel ⇧⌘⌫: removes every UNPINNED entry (pinned rows stay); their image
+    /// files are deleted off the main thread.
+    func clearUnpinned() {
+        let removed = entries.filter { !$0.isPinned }
+        guard !removed.isEmpty else { return }
+        entries.removeAll { !$0.isPinned }
+        for entry in removed {
+            if case .image(let file, _, _) = entry.kind {
+                thumbnailCache.removeObject(forKey: directory.appendingPathComponent(file) as NSURL)
+            }
+        }
+        scheduleSave()
+        deleteImageFiles(of: removed)
     }
 
     /// Settings → 工具 → 清空. Removes every entry and every stored image.

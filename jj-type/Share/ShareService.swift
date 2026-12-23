@@ -95,6 +95,43 @@ final class ShareService {
         broadcast()
     }
 
+    func setUploadsEnabled(_ enabled: Bool) {
+        store.setUploadsEnabled(enabled)
+    }
+
+    /// Text-sharing note (read / write / clear from host and guest page).
+    var sharedText: String { store.sharedText }
+    var sharedTextUpdatedAt: Date? { store.sharedTextUpdatedAt }
+
+    @discardableResult
+    func updateSharedText(_ content: String) -> (content: String, updatedAt: Date?) {
+        store.setSharedText(content)
+        return (store.sharedText, store.sharedTextUpdatedAt)
+    }
+
+    func clearSharedText() {
+        store.setSharedText("")
+    }
+
+    /// Called by the HTTP server after a guest upload / delete so the settings
+    /// page and snapshot refresh promptly even when the filesystem watcher
+    /// misses a directory event (nested uploads, APFS kqueue quirks).
+    func noteExternalShareChange() {
+        scheduleLocationRefresh()
+    }
+
+    /// Updates the per-item additional access code / expiry. Empty code clears
+    /// the item password; nil expiry removes the time limit.
+    func updateItemAccess(id: UUID, accessCode: String?, expiresAt: Date?) {
+        guard var item = store.items.first(where: { $0.id == id }) else { return }
+        let trimmed = accessCode?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
+        item.accessCode = trimmed.isEmpty ? nil : trimmed
+        item.expiresAt = expiresAt
+        store.update(item)
+        pushSnapshot()
+        broadcast()
+    }
+
     private func restartLocationWatcher() {
         locationWatcher?.cancel()
         locationWatcher = nil
@@ -226,6 +263,21 @@ final class ShareService {
         if store.isEnabled { await start() }
     }
 
+    /// Re-reads the store and restarts the server so imported settings (items,
+    /// enabled flag, location, port) take effect immediately.
+    func reloadFromDefaults() {
+        store.reloadFromDefaults()
+        try? FileManager.default.createDirectory(at: store.shareLocation,
+                                                 withIntermediateDirectories: true)
+        restartLocationWatcher()
+        Task { @MainActor [weak self] in
+            await self?.restart()
+        }
+        refreshCopySizes()
+        pushSnapshot()
+        broadcast()
+    }
+
     /// Vault mount / unmount: re-resolve every vault-backed item so a locked
     /// vault immediately disappears from the web listing (and comes back on
     /// unlock).
@@ -261,7 +313,9 @@ final class ShareService {
                 unavailableReason: resolved.reason,
                 deletable: item.mode == .copy && resolved.path != nil,
                 sizeBytes: item.sizeBytes,
-                missing: resolved.missing)
+                missing: resolved.missing,
+                accessCode: item.accessCode,
+                expiresAt: item.expiresAt)
         }
         // A user-chosen location is also a browsable (read-only) root, so files
         // dropped into it from Finder are visible to guests. The default
@@ -281,9 +335,20 @@ final class ShareService {
                 isShareFolder: true,
                 missing: !exists), at: 0)
         }
+        let uploadRoot: String? = {
+            guard let custom = store.customLocation else { return nil }
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: custom.path, isDirectory: &isDirectory),
+                  isDirectory.boolValue else { return nil }
+            return custom.standardizedFileURL.path
+        }()
         return ShareSnapshot(entries: entries,
                              accessCode: accessCode,
-                             trashRoot: ShareStore.trashRoot.path)
+                             trashRoot: ShareStore.trashRoot.path,
+                             uploadsEnabled: store.uploadsEnabled,
+                             uploadRootPath: uploadRoot,
+                             sharedText: store.sharedText,
+                             sharedTextUpdatedAt: store.sharedTextUpdatedAt)
     }
 
     private func pushSnapshot() {
@@ -517,18 +582,7 @@ final class ShareService {
 
     /// "name.ext" → "name.ext", "name 2.ext", "name 3.ext" …
     private static func uniqueDestination(in directory: URL, name: String) -> URL {
-        let fm = FileManager.default
-        var candidate = directory.appendingPathComponent(name)
-        guard fm.fileExists(atPath: candidate.path) else { return candidate }
-        let base = (name as NSString).deletingPathExtension
-        let ext = (name as NSString).pathExtension
-        var counter = 2
-        repeat {
-            let suffixed = ext.isEmpty ? "\(base) \(counter)" : "\(base) \(counter).\(ext)"
-            candidate = directory.appendingPathComponent(suffixed)
-            counter += 1
-        } while fm.fileExists(atPath: candidate.path)
-        return candidate
+        ShareStore.uniqueDestination(in: directory, name: name)
     }
 }
 

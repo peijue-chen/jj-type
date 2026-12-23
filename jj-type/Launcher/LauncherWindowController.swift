@@ -23,6 +23,9 @@ private enum LauncherRow {
     /// Inline calculator / unit conversion result — always the first row so
     /// Return copies the answer.
     case calc(result: InlineCalculator.Result, query: String)
+    case settingsPane(SystemSettingsPane)
+    case shortcut(String)
+    case port(Int)
 
     var title: String {
         switch self {
@@ -32,6 +35,9 @@ private enum LauncherRow {
         case .direct(let raw): return "打开「\(raw)」"
         case .webSearch(let term): return "用 Google 搜索「\(term)」"
         case .calc(let result, _): return result.display
+        case .settingsPane(let pane): return pane.title
+        case .shortcut(let name): return name
+        case .port(let port): return "查找占用端口 \(port) 的进程"
         }
     }
 }
@@ -43,6 +49,9 @@ final class LauncherWindowController: NSWindowController {
     var onOpenApp: ((URL) -> Void)?
     var onOpenDirect: ((String) -> Void)?
     var onOpenSystem: ((SystemCommand) -> Void)?
+    var onOpenSettingsPane: ((SystemSettingsPane) -> Void)?
+    var onRunShortcut: ((String) -> Void)?
+    var onFindPort: ((Int) -> Void)?
 
     private let searchField = NSTextField()
     private let searchBadge = LauncherSearchBadge(frame: .zero)
@@ -65,6 +74,7 @@ final class LauncherWindowController: NSWindowController {
     private var fileIconCache: [String: NSImage] = [:]
     private var itemIconCache: [UUID: NSImage] = [:]
     private var rows: [LauncherRow] = []
+    private var shortcuts: [String] = []
     private var selectedIndex = -1
     /// Typing is debounced: rescoring + resorting + `reloadData` on every single
     /// keystroke is what made fast typing feel laggy.
@@ -149,6 +159,7 @@ final class LauncherWindowController: NSWindowController {
         window.makeFirstResponder(searchField)
         installOutsideMonitors()
         loadApplicationIndex()
+        loadShortcuts()
 
         // Safety net: a non-activating panel should take keys without activating
         // the app, but if this Space/full-screen state refuses, the panel would
@@ -190,6 +201,21 @@ final class LauncherWindowController: NSWindowController {
             let changed = entries.map { $0.path } != self.apps.map { $0.path }
             self.apps = entries
             if changed, self.isVisible { self.rebuildRows() }
+        }
+    }
+
+    /// Apple Shortcuts are read through `/usr/bin/shortcuts list` (cached for
+    /// a minute) off the main thread, same async pattern as the app index.
+    private func loadShortcuts() {
+        Task { [weak self] in
+            let names = await Task.detached(priority: .userInitiated) {
+                ShortcutRunner.list()
+            }.value
+            guard let self else { return }
+            if names != self.shortcuts {
+                self.shortcuts = names
+                if self.isVisible { self.rebuildRows() }
+            }
         }
     }
 
@@ -384,8 +410,15 @@ final class LauncherWindowController: NSWindowController {
 
         if query.isEmpty {
             // Configured items only: hundreds of installed apps on an empty query
-            // is noise.
-            rows = items.map { .item($0) }
+            // is noise. Frequently used items float to the top (stable order for
+            // equal counts).
+            let ordered = items.enumerated().sorted { lhs, rhs in
+                let left = LauncherUsage.count(for: "item:\(lhs.element.id.uuidString)")
+                let right = LauncherUsage.count(for: "item:\(rhs.element.id.uuidString)")
+                if left != right { return left > right }
+                return lhs.offset < rhs.offset
+            }.map(\.element)
+            rows = ordered.map { .item($0) }
         } else {
             let tokens = Self.tokens(for: query)
             var scored: [(row: LauncherRow, score: Int)] = []
@@ -394,7 +427,8 @@ final class LauncherWindowController: NSWindowController {
                 if let score = Self.score(tokens: tokens, nameKey: item.name.lowercased(),
                                           initials: Self.initials(for: item.name), extra: extra) {
                     // Configured items win ties: the user chose them on purpose.
-                    scored.append((.item(item), score + 1))
+                    let boost = LauncherUsage.boost(for: "item:\(item.id.uuidString)")
+                    scored.append((.item(item), score + 1 + boost))
                 }
             }
             for command in SystemCommand.allCases {
@@ -402,13 +436,31 @@ final class LauncherWindowController: NSWindowController {
                 // the list clean) and win ties like configured items do.
                 if let score = Self.score(tokens: tokens, nameKey: command.title,
                                           initials: "", extra: command.keywords) {
-                    scored.append((.system(command), score + 1))
+                    let boost = LauncherUsage.boost(for: "system:\(command.title)")
+                    scored.append((.system(command), score + 1 + boost))
+                }
+            }
+            for pane in SystemSettingsCatalog.all {
+                if let score = Self.score(tokens: tokens, nameKey: pane.title.lowercased(),
+                                          initials: Self.initials(for: pane.title),
+                                          extra: pane.keywords) {
+                    let boost = LauncherUsage.boost(for: "pane:\(pane.id)")
+                    scored.append((.settingsPane(pane), score + boost))
+                }
+            }
+            for name in shortcuts {
+                if let score = Self.score(tokens: tokens, nameKey: name.lowercased(),
+                                          initials: Self.initials(for: name),
+                                          extra: "快捷指令 shortcut") {
+                    let boost = LauncherUsage.boost(for: "shortcut:\(name)")
+                    scored.append((.shortcut(name), score + boost))
                 }
             }
             for entry in apps where !configuredPaths.contains(entry.path) {
                 if let score = Self.score(tokens: tokens, nameKey: entry.key,
                                           initials: entry.initials, extra: entry.extra) {
-                    scored.append((.app(entry.app), score))
+                    let boost = LauncherUsage.boost(for: "app:\(entry.path)")
+                    scored.append((.app(entry.app), score + boost))
                 }
             }
             rows = Array(scored.sorted { lhs, rhs in
@@ -423,6 +475,11 @@ final class LauncherWindowController: NSWindowController {
                 } else {
                     rows = [.webSearch(query)]
                 }
+            }
+            // Port lookup: `:8080`, `port 8080`, `端口 8080` lists the process
+            // listening on that TCP port and offers to terminate it.
+            if let port = PortProcessFinder.port(fromQuery: query) {
+                rows.insert(.port(port), at: 0)
             }
             // Calculator first: it is the answer the user is typing toward, and
             // it must win over a same-named app ("calc" / "Calendar").
@@ -537,10 +594,13 @@ final class LauncherWindowController: NSWindowController {
         dismiss()
         switch row {
         case .item(let item):
+            LauncherUsage.record("item:\(item.id.uuidString)")
             onOpenItem?(item)
         case .app(let app):
+            LauncherUsage.record("app:\(app.url.resolvingSymlinksInPath().standardizedFileURL.path)")
             onOpenApp?(app.url)
         case .system(let command):
+            LauncherUsage.record("system:\(command.title)")
             onOpenSystem?(command)
         case .direct(let raw):
             onOpenDirect?(raw)
@@ -550,6 +610,14 @@ final class LauncherWindowController: NSWindowController {
             onOpenDirect?(Self.googleSearchURL(for: term))
         case .calc(let result, _):
             copyCalculation(result)
+        case .settingsPane(let pane):
+            LauncherUsage.record("pane:\(pane.id)")
+            onOpenSettingsPane?(pane)
+        case .shortcut(let name):
+            LauncherUsage.record("shortcut:\(name)")
+            onRunShortcut?(name)
+        case .port(let port):
+            onFindPort?(port)
         }
     }
 
@@ -665,6 +733,15 @@ extension LauncherWindowController: NSTableViewDataSource, NSTableViewDelegate {
             cell.configure(title: result.display,
                            detail: "\(query) · \(result.detail)",
                            icon: Self.symbolIcon("equal.square"))
+        case .settingsPane(let pane):
+            cell.configure(title: pane.title, detail: pane.detail, icon: pane.icon)
+        case .shortcut(let name):
+            cell.configure(title: name, detail: "快捷指令 · 按 ⏎ 运行",
+                           icon: Self.symbolIcon("bolt.fill"))
+        case .port(let port):
+            cell.configure(title: "查找占用端口 \(port) 的进程",
+                           detail: "按 ⏎ 用 lsof 查看并结束进程",
+                           icon: Self.symbolIcon("network"))
         }
         return cell
     }
