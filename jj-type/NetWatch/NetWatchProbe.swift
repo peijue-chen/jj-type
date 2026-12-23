@@ -451,6 +451,57 @@ nonisolated enum NetWatchProbe {
         return (isReachable(outcome), outcome.summary)
     }
 
+    /// Result of checking one interface for both domestic and overseas reachability.
+    struct InterfaceReachability {
+        let domestic: Bool
+        let overseas: Bool
+        let detail: String
+
+        var ok: Bool { domestic && overseas }
+    }
+
+    /// Tests domestic + overseas reachability for a specific physical interface.
+    ///
+    /// `bindOverseas` controls whether the overseas request is pinned to the
+    /// interface as well. The guard-Wi-Fi test binds BOTH requests: the guard
+    /// network must reach the outside world by itself, without a VPN tunnel.
+    /// The wired pre-check leaves the overseas request UNBOUND (the current
+    /// default path, which may be the VPN) while domestic is bound to the wired
+    /// interface so an unplugged / dead cable still fails.
+    static func testInterface(interface: String,
+                              overseasURL: String,
+                              domesticURL: String,
+                              bindOverseas: Bool,
+                              attempts: Int = 1) -> InterfaceReachability {
+        var domesticOK = false
+        var overseasOK = false
+        var detail = ""
+        let tries = max(attempts, 1)
+        for attempt in 0..<tries {
+            let domestic = httpProbe(url: domesticURL, interface: interface)
+            let overseas = httpProbe(url: overseasURL, interface: bindOverseas ? interface : nil)
+            domesticOK = domestic.reachable
+            overseasOK = overseas.reachable
+            detail = "\(interface): domestic \(domestic.summary), overseas \(overseas.summary)"
+            if domesticOK && overseasOK { break }
+            if attempt < tries - 1 { Thread.sleep(forTimeInterval: 2) }
+        }
+        return InterfaceReachability(domestic: domesticOK, overseas: overseasOK, detail: detail)
+    }
+
+    /// Domestic + overseas reachability along the CURRENT default route (used
+    /// after returning to the guard Wi-Fi: e.g. when wired is still the primary
+    /// route, this proves quitting OpenVPN did not leave the machine without
+    /// overseas access).
+    static func currentPathReachable(overseasURL: String, domesticURL: String) -> InterfaceReachability {
+        let domestic = httpProbe(url: domesticURL)
+        let overseas = httpProbe(url: overseasURL)
+        return InterfaceReachability(
+            domestic: domestic.reachable,
+            overseas: overseas.reachable,
+            detail: "current path: domestic \(domestic.summary), overseas \(overseas.summary)")
+    }
+
     /// Status code + redirect target + body for the captive-portal probe, so
     /// "200 + Success" can be told apart from "200 + login page" — and the
     /// redirect target is captured in the SAME request (asking again would
@@ -832,6 +883,24 @@ nonisolated enum NetWatchProbe {
         return false
     }
 
+    /// Quits the VPN app and waits for it to disappear, escalating to SIGKILL
+    /// when the graceful `--quit` hangs / silently no-ops. Returns true when no
+    /// VPN process is left running.
+    static func quitVPN(appPath: String) -> Bool {
+        guard !appPath.isEmpty, FileManager.default.fileExists(atPath: appPath) else { return true }
+        guard processRunning(appPath: appPath) else { return true }
+        if let executable = appExecutablePath(appPath: appPath) {
+            _ = run(executable, ["--quit"], timeout: 10)
+            for _ in 0..<20 {
+                if !processRunning(appPath: appPath) { return true }
+                Thread.sleep(forTimeInterval: 0.5)
+            }
+        }
+        NetWatchLog.note("vpn quit timed out, forcing")
+        forceKillVPN(appPath: appPath)
+        return !processRunning(appPath: appPath)
+    }
+
     /// Graceful attempt first (`--quit` + relaunch, the fast path that keeps the
     /// GUI session), then — only when that fails — a hard SIGKILL + relaunch.
     ///
@@ -862,21 +931,9 @@ nonisolated enum NetWatchProbe {
             return ok
         }
 
-        if let executable = appExecutablePath(appPath: appPath) {
-            _ = run(executable, ["--quit"], timeout: 10)
-            for _ in 0..<20 {
-                if !processRunning(appPath: appPath) { break }
-                Thread.sleep(forTimeInterval: 0.5)
-            }
-            // --quit silently no-ops on a wedged GUI: escalate immediately
-            // instead of launching a second instance next to the stuck one.
-            if processRunning(appPath: appPath) {
-                NetWatchLog.note("vpn graceful quit timed out, escalating")
-                forceKillVPN(appPath: appPath)
-            }
-            if launchVPN(appPath: appPath, verifyURL: verifyURL, waitSeconds: waitSeconds) {
-                return true
-            }
+        if quitVPN(appPath: appPath),
+           launchVPN(appPath: appPath, verifyURL: verifyURL, waitSeconds: waitSeconds) {
+            return true
         }
 
         NetWatchLog.note("vpn restart: graceful path failed, hard kill + relaunch")

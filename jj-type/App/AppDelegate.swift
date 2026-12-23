@@ -912,6 +912,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switchNow.isEnabled = config.enabled
         submenu.addItem(switchNow)
 
+        if config.hasGuardWiFi {
+            if netWatch.isGuardChecking {
+                let item = NSMenuItem(title: "正在尝试切回坚守 Wi-Fi…", action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                submenu.addItem(item)
+            } else if let next = netWatch.guardNextCheckAt {
+                let formatter = DateFormatter()
+                formatter.dateFormat = "MM-dd HH:mm:ss"
+                let item = NSMenuItem(title: "下次切回坚守 Wi-Fi：\(formatter.string(from: next))",
+                                      action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                submenu.addItem(item)
+            }
+        }
+
         submenu.addItem(.separator())
 
         let settings = NSMenuItem(title: "网络守护设置…", action: #selector(openNetWatchSettings), keyEquivalent: "")

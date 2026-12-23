@@ -30,6 +30,13 @@ final class ShareService {
     private(set) var preparingIDs: Set<UUID> = []
 
     private var server: LANShareServer?
+    /// ProcessInfo activity held while the server runs. Without it macOS puts
+    /// this LSUIElement app into App Nap as soon as the display sleeps/locks,
+    /// and the HTTP listener stops answering requests (the share page hangs
+    /// until the screen wakes again). `.userInitiatedAllowingIdleSystemSleep`
+    /// disables App Nap WITHOUT asserting system sleep — keeping the Mac awake
+    /// stays the user's explicit 防休眠 choice.
+    private var activity: NSObjectProtocol?
     private weak var vaultManager: VaultManager?
     /// Watches the share location so files dropped into it from Finder show up
     /// (and copy sizes stay current) without the app polling.
@@ -177,6 +184,7 @@ final class ShareService {
             server = candidate
             runningPort = port
             lastError = nil
+            beginActivity()
             if store.port != port { store.port = port }
             DiagnosticLog.note("share server listening on \(port)", file: "share.log")
         } catch {
@@ -192,8 +200,25 @@ final class ShareService {
         await server.stop()
         self.server = nil
         runningPort = nil
+        endActivity()
         DiagnosticLog.note("share server stopped", file: "share.log")
         broadcast()
+    }
+
+    /// Keeps the share server out of App Nap while it is running.
+    private func beginActivity() {
+        guard activity == nil else { return }
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep],
+            reason: "LAN file sharing server")
+        DiagnosticLog.note("App Nap disabled while sharing", file: "share.log")
+    }
+
+    private func endActivity() {
+        guard let activity else { return }
+        ProcessInfo.processInfo.endActivity(activity)
+        self.activity = nil
+        DiagnosticLog.note("App Nap assertion released", file: "share.log")
     }
 
     func restart() async {

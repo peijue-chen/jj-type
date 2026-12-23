@@ -18,6 +18,30 @@ struct NetWatchConfig: Equatable {
     /// Empty means "auto-detect the Wi-Fi interface" (usually en0).
     var wifiInterface: String = ""
 
+    // MARK: - Guard Wi-Fi (坚守 Wi-Fi)
+
+    /// Master switch for the guard-Wi-Fi return poll. The SSID / password can
+    /// stay saved while this is off; unchecked cancels pending polling and
+    /// makes the feature inert. Defaults to true so existing configs without
+    /// this key keep the previous behavior.
+    var guardEnabled: Bool = true
+    /// Network to return to after spending time on the backup Wi-Fi.
+    ///
+    /// The guard network is used WITHOUT OpenVPN: whenever the watchdog moves
+    /// back to it, OpenVPN is quit first. The password lives in the same
+    /// Keychain service (`com.aigens.jj-type.netwatch`), keyed by SSID.
+    var guardSSID: String = ""
+    /// Wait this long after switching to the backup before the first attempt.
+    var guardCheckDelaySeconds: Int = 1_800
+    /// Retry interval after a failed attempt, until the guard network works.
+    var guardCheckIntervalSeconds: Int = 3_600
+
+    /// True when a usable guard Wi-Fi is configured and switched on (needs a
+    /// backup network to return from, and must differ from it).
+    var hasGuardWiFi: Bool {
+        guardEnabled && !backupSSID.isEmpty && !guardSSID.isEmpty && guardSSID != backupSSID
+    }
+
     // MARK: - Detection
 
     /// Overseas URL. Reaching it is the real proof that the "road abroad" works
@@ -99,6 +123,9 @@ struct NetWatchConfig: Equatable {
         // 5 minutes .. 24 hours. A shorter heartbeat would just be noise.
         copy.heartbeatIntervalSeconds = min(max(copy.heartbeatIntervalSeconds, 300), 86_400)
         copy.backupSSID = copy.backupSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.guardSSID = copy.guardSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.guardCheckDelaySeconds = min(max(copy.guardCheckDelaySeconds, 60), 86_400)
+        copy.guardCheckIntervalSeconds = min(max(copy.guardCheckIntervalSeconds, 300), 86_400)
         copy.wifiInterface = copy.wifiInterface.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.vpnAppPath = copy.vpnAppPath.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.launchAppPath = copy.launchAppPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -127,6 +154,10 @@ extension NetWatchConfig: Codable {
         case enabled
         case backupSSID
         case wifiInterface
+        case guardEnabled
+        case guardSSID
+        case guardCheckDelaySeconds
+        case guardCheckIntervalSeconds
         case overseasProbeURL
         case domesticProbeURL
         case checkIntervalSeconds
@@ -155,6 +186,10 @@ extension NetWatchConfig: Codable {
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? fallback.enabled
         backupSSID = try container.decodeIfPresent(String.self, forKey: .backupSSID) ?? fallback.backupSSID
         wifiInterface = try container.decodeIfPresent(String.self, forKey: .wifiInterface) ?? fallback.wifiInterface
+        guardEnabled = try container.decodeIfPresent(Bool.self, forKey: .guardEnabled) ?? fallback.guardEnabled
+        guardSSID = try container.decodeIfPresent(String.self, forKey: .guardSSID) ?? fallback.guardSSID
+        guardCheckDelaySeconds = try container.decodeIfPresent(Int.self, forKey: .guardCheckDelaySeconds) ?? fallback.guardCheckDelaySeconds
+        guardCheckIntervalSeconds = try container.decodeIfPresent(Int.self, forKey: .guardCheckIntervalSeconds) ?? fallback.guardCheckIntervalSeconds
         overseasProbeURL = try container.decodeIfPresent(String.self, forKey: .overseasProbeURL) ?? fallback.overseasProbeURL
         domesticProbeURL = try container.decodeIfPresent(String.self, forKey: .domesticProbeURL) ?? fallback.domesticProbeURL
         checkIntervalSeconds = try container.decodeIfPresent(Int.self, forKey: .checkIntervalSeconds) ?? fallback.checkIntervalSeconds

@@ -2,9 +2,9 @@
 //  NetWatchSettingsPage.swift
 //  jj-type
 //
-//  「网络守护」settings page. Four cards: status/switch, backup Wi-Fi,
-//  detection + VPN + app, and webhook. The page is a fixed-height scroll
-//  container so the settings window never grows past the screen.
+//  「网络守护」settings page. Cards: status/switch, backup Wi-Fi, guard
+//  Wi-Fi, detection + VPN + app, and webhook. The page is a fixed-height
+//  scroll container so the settings window never grows past the screen.
 //
 
 import AppKit
@@ -36,6 +36,15 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
     private let wifiCheckButton = Theme.button("检测当前 Wi-Fi", symbol: "wifi")
     private let locationStatusLabel = NSTextField(wrappingLabelWithString: "")
     private let locationButton = Theme.button("允许读取 Wi-Fi 名称", symbol: "location")
+
+    // Guard Wi-Fi (坚守 Wi-Fi)
+    private let guardEnabledToggle = NSButton(checkboxWithTitle: "启用坚守 Wi-Fi", target: nil, action: nil)
+    private let guardSSIDField = NSTextField()
+    private let guardPasswordField = NSSecureTextField()
+    private var guardPasswordOwnerSSID: String = ""
+    private let guardDelayField = NSTextField()
+    private let guardIntervalField = NSTextField()
+    private let guardReturnButton = Theme.button("立即尝试切回坚守 Wi-Fi", symbol: "wifi")
 
     // Detection
     private let intervalField = NSTextField()
@@ -72,7 +81,8 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
 
     /// Number fields skipped by `controlTextDidChange` (see there).
     private var numberFields: [NSTextField] {
-        [intervalField, outageField, cooldownField, vpnGraceField,
+        [guardDelayField, guardIntervalField,
+         intervalField, outageField, cooldownField, vpnGraceField,
          recoveryMinField, heartbeatIntervalField]
     }
 
@@ -124,7 +134,7 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
             document.widthAnchor.constraint(equalTo: view.contentView.widthAnchor),
         ])
 
-        for card in [statusCard(), wifiCard(), detectionCard(), vpnCard(), appCard(), webhookCard()] {
+        for card in [statusCard(), wifiCard(), guardCard(), detectionCard(), vpnCard(), appCard(), webhookCard()] {
             stack.addArrangedSubview(card)
             card.widthAnchor.constraint(equalToConstant: Self.contentWidth).isActive = true
         }
@@ -201,6 +211,44 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         refreshLocationRow()
 
         card.content.addArrangedSubview(hint("断网达到阈值后，JJType 会先打开 Wi-Fi（若处于关闭状态），等无线电就绪再连接这个网络。密码只写入钥匙串，不落配置文件。macOS 14.4 起 Wi-Fi 名称属于定位数据，未授权时系统会隐藏名称，只显示「Wi-Fi」。"))
+        return card
+    }
+
+    private func guardCard() -> CardView {
+        let card = Theme.card()
+        card.content.addArrangedSubview(header("坚守 Wi-Fi"))
+
+        guardEnabledToggle.target = self
+        guardEnabledToggle.action = #selector(controlChanged)
+        card.content.addArrangedSubview(guardEnabledToggle)
+
+        guardSSIDField.placeholderString = "坚守 Wi-Fi 名称（SSID）"
+        guardSSIDField.delegate = self
+        pin(guardSSIDField)
+
+        guardPasswordField.placeholderString = "密码（保存在钥匙串）"
+        guardPasswordField.delegate = self
+        pin(guardPasswordField)
+
+        configureNumberField(guardDelayField, value: config.guardCheckDelaySeconds)
+        configureNumberField(guardIntervalField, value: config.guardCheckIntervalSeconds)
+
+        card.content.addArrangedSubview(formGrid([
+            ("SSID", guardSSIDField),
+            ("密码", guardPasswordField),
+            ("首次回切等待（秒）", guardDelayField),
+            ("回切检查间隔（秒）", guardIntervalField),
+        ]))
+
+        guardReturnButton.target = self
+        guardReturnButton.action = #selector(returnToGuardNow)
+        card.content.addArrangedSubview(guardReturnButton)
+
+        card.content.addArrangedSubview(hint("勾选「启用坚守 Wi-Fi」并配置后：切换到备用 Wi-Fi 并等待「首次回切等待」后开始尝试切回坚守 Wi-Fi；失败则按「回切检查间隔」定时重试，直到切回成功。取消勾选会停止回切轮询并保留已填配置。"))
+        card.content.addArrangedSubview(fieldExplanation("回切规则",
+            "① 当前使用**有线**且国内 / 国外都能正常访问：退出 OpenVPN，把 Wi-Fi 切回坚守并测试国内外访问；成功则保留坚守并停止轮询，失败则切回备用 Wi-Fi + 重新打开 OpenVPN。\n"
+            + "② 当前使用**Wi-Fi**：若在备用 Wi-Fi 上，先退出 OpenVPN，再切换回坚守并确认切换成功后测试国内外访问；成功则保留坚守并停止轮询，失败则切回备用 Wi-Fi + 重新打开 OpenVPN，等下一次定时重试。\n"
+            + "坚守 Wi-Fi 不与 OpenVPN 同时使用：切回坚守一定会先退出 OpenVPN。"))
         return card
     }
 
@@ -475,6 +523,12 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         passwordField.stringValue = KeychainStore.loadWiFiPassword(ssid: config.backupSSID) ?? ""
         passwordOwnerSSID = config.backupSSID
         interfaceField.stringValue = config.wifiInterface
+        guardEnabledToggle.state = config.guardEnabled ? .on : .off
+        guardSSIDField.stringValue = config.guardSSID
+        guardPasswordField.stringValue = KeychainStore.loadWiFiPassword(ssid: config.guardSSID) ?? ""
+        guardPasswordOwnerSSID = config.guardSSID
+        guardDelayField.stringValue = String(config.guardCheckDelaySeconds)
+        guardIntervalField.stringValue = String(config.guardCheckIntervalSeconds)
         intervalField.stringValue = String(config.checkIntervalSeconds)
         outageField.stringValue = String(config.outageThresholdSeconds)
         cooldownField.stringValue = String(config.switchCooldownSeconds)
@@ -520,6 +574,13 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         }
         if let lastHeartbeat = service.lastHeartbeatSent {
             lines.append("上次心跳：\(Self.timeFormatter.string(from: lastHeartbeat))")
+        }
+        if service.config.hasGuardWiFi {
+            if service.isGuardChecking {
+                lines.append("正在尝试切回坚守 Wi-Fi…")
+            } else if let next = service.guardNextCheckAt {
+                lines.append("下次尝试切回坚守 Wi-Fi：\(Self.timeFormatter.string(from: next))")
+            }
         }
         if let error = service.lastError, !error.isEmpty {
             lines.append("最近错误：\(error)")
@@ -598,6 +659,12 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         } else if field === ssidField {
             passwordOwnerSSID = ""
         }
+        if field === guardPasswordField {
+            guardPasswordOwnerSSID = guardSSIDField.stringValue
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if field === guardSSIDField {
+            guardPasswordOwnerSSID = ""
+        }
         saveConfig()
     }
 
@@ -621,6 +688,10 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         newConfig.enabled = enabledToggle.state == .on
         newConfig.backupSSID = ssidField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         newConfig.wifiInterface = interfaceField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        newConfig.guardEnabled = guardEnabledToggle.state == .on
+        newConfig.guardSSID = guardSSIDField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        newConfig.guardCheckDelaySeconds = positiveInt(guardDelayField, fallback: config.guardCheckDelaySeconds)
+        newConfig.guardCheckIntervalSeconds = positiveInt(guardIntervalField, fallback: config.guardCheckIntervalSeconds)
         newConfig.checkIntervalSeconds = positiveInt(intervalField, fallback: config.checkIntervalSeconds)
         newConfig.outageThresholdSeconds = positiveInt(outageField, fallback: config.outageThresholdSeconds)
         newConfig.switchCooldownSeconds = positiveInt(cooldownField, fallback: config.switchCooldownSeconds)
@@ -656,6 +727,12 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
            !typedPassword.isEmpty {
             KeychainStore.saveWiFiPassword(typedPassword, ssid: newConfig.backupSSID)
         }
+        let typedGuardPassword = guardPasswordField.stringValue
+        if !newConfig.guardSSID.isEmpty,
+           guardPasswordOwnerSSID == newConfig.guardSSID,
+           !typedGuardPassword.isEmpty {
+            KeychainStore.saveWiFiPassword(typedGuardPassword, ssid: newConfig.guardSSID)
+        }
 
         config = newConfig
         service.updateConfig(newConfig)
@@ -690,6 +767,49 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         service.switchNow()
+    }
+
+    @objc private func returnToGuardNow() {
+        let newGuardSSID = guardSSIDField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let backupSSID = ssidField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard guardEnabledToggle.state == .on else {
+            let alert = NSAlert()
+            alert.messageText = "请先启用坚守 Wi-Fi"
+            alert.informativeText = "勾选「启用坚守 Wi-Fi」后才能尝试切回。"
+            alert.runModal()
+            return
+        }
+        guard !backupSSID.isEmpty else {
+            let alert = NSAlert()
+            alert.messageText = "请先填写备用 Wi-Fi"
+            alert.informativeText = "回切坚守 Wi-Fi 需要先配置备用 Wi-Fi，失败时才能切回备用网络。"
+            alert.runModal()
+            return
+        }
+        guard !newGuardSSID.isEmpty, newGuardSSID != backupSSID else {
+            let alert = NSAlert()
+            alert.messageText = "请先填写坚守 Wi-Fi"
+            alert.informativeText = newGuardSSID.isEmpty
+                ? "需要填写坚守 Wi-Fi 的 SSID。"
+                : "坚守 Wi-Fi 不能与备用 Wi-Fi 相同。"
+            alert.runModal()
+            return
+        }
+        guard enabledToggle.state == .on else {
+            let alert = NSAlert()
+            alert.messageText = "请先启用网络守护"
+            alert.informativeText = "启用「网络守护」后才能尝试切回坚守 Wi-Fi。"
+            alert.runModal()
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "立即尝试切回坚守 Wi-Fi？"
+        alert.informativeText = "会退出 OpenVPN 并尝试连接「\(newGuardSSID)」。失败时会恢复备用 Wi-Fi 并重新打开 OpenVPN。"
+        alert.addButton(withTitle: "切回")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        saveConfig()
+        service.attemptGuardNow()
     }
 
     @objc private func checkWiFi() {

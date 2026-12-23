@@ -22,6 +22,8 @@ nonisolated struct NetWatchMessage {
         case networkUnusable = "备用网络不可用"
         case needsLogin = "网络需要网页登录"
         case heartbeat = "守护进程运行中"
+        case guardRestored = "已切回坚守 Wi-Fi"
+        case guardFailed = "切回坚守 Wi-Fi 失败"
         case test = "测试通知"
     }
 
