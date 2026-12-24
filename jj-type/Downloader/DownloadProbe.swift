@@ -59,6 +59,9 @@ nonisolated enum DownloadProbe {
         let disposition = http.value(forHTTPHeaderField: "Content-Disposition") ?? headDisposition
         let fileName = DownloadFiles.fileName(disposition: disposition, url: effectiveURL)
 
+        let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        let expectsHTML = Self.isHTMLDocumentURL(url) || Self.isHTMLDocumentURL(effectiveURL)
+
         if http.statusCode == 206 {
             let total = DownloadFiles.contentRangeTotal(
                 http.value(forHTTPHeaderField: "Content-Range") ?? "")
@@ -74,6 +77,17 @@ nonisolated enum DownloadProbe {
         }
 
         if http.statusCode == 200 {
+            // A login/unauthorized landing page is served as an ordinary page
+            // (often chunked, hence no length); report the real cause instead
+            // of "missing size" and never save that HTML as the file.
+            if contentType.contains("text/html") {
+                if effectiveURL != url, Self.isLoginLanding(effectiveURL) {
+                    throw DownloadError.loginRequired
+                }
+                if !expectsHTML {
+                    throw DownloadError.notAFile
+                }
+            }
             let length = http.expectedContentLength > 0
                 ? http.expectedContentLength
                 : (http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) ?? headLength)
@@ -88,6 +102,20 @@ nonisolated enum DownloadProbe {
                                        fileName: fileName)
         }
 
+        if http.statusCode == 401 {
+            throw DownloadError.loginRequired
+        }
         throw DownloadError.httpStatus(http.statusCode)
+    }
+
+    private static func isHTMLDocumentURL(_ url: URL) -> Bool {
+        ["html", "htm", "xhtml"].contains(url.pathExtension.lowercased())
+    }
+
+    private static func isLoginLanding(_ url: URL) -> Bool {
+        let segments = url.path.lowercased().split(separator: "/").map(String.init)
+        if segments.contains("unauthorized") { return true }
+        guard let last = segments.last else { return false }
+        return ["login", "signin", "sign-in", "sign_in", "signon"].contains(last)
     }
 }

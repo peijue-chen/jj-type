@@ -10,6 +10,7 @@
 //
 
 import AppKit
+import AVFoundation
 import UniformTypeIdentifiers
 
 final class SettingsWindowController: NSWindowController {
@@ -1373,6 +1374,16 @@ final class SettingsWindowController: NSWindowController {
         let ownWindowsToggle = NSButton(checkboxWithTitle: "包含 JJType 自己的窗口",
                                         target: self, action: #selector(recordingOwnWindowsToggled(_:)))
         ownWindowsToggle.state = store.recordingIncludeOwnWindows ? .on : .off
+        let systemAudioToggle = NSButton(checkboxWithTitle: "录制系统声音",
+                                         target: self, action: #selector(recordingSystemAudioToggled(_:)))
+        systemAudioToggle.state = store.recordingCapturesSystemAudio ? .on : .off
+        let microphoneToggle = NSButton(checkboxWithTitle: "录制麦克风",
+                                        target: self, action: #selector(recordingMicrophoneToggled(_:)))
+        microphoneToggle.state = store.recordingCapturesMicrophone ? .on : .off
+        if #unavailable(macOS 15.0) {
+            microphoneToggle.isEnabled = false
+            microphoneToggle.toolTip = "录制麦克风需要 macOS 15 及以上版本"
+        }
 
         let formGrid = makeFormGrid([
             ("保存目录", directoryRow),
@@ -1381,6 +1392,8 @@ final class SettingsWindowController: NSWindowController {
             ("帧率", frameRatePopup),
             ("鼠标指针", cursorToggle),
             ("录制内容", ownWindowsToggle),
+            ("声音", systemAudioToggle),
+            ("麦克风", microphoneToggle),
             ("完成后", revealToggle),
         ])
 
@@ -1390,7 +1403,9 @@ final class SettingsWindowController: NSWindowController {
         outputCard.content.addArrangedSubview(makeHint(
             "推荐编码「高效（HEVC）」+ 画质「中」+ 30 帧：文字清晰、体积最小；HEVC 在旧版播放器上可能打不开，"
             + "需要发给任何人时选「兼容（H.264）」。默认保存到截图目录，也可以单独指定；点「恢复默认」跟随截图目录。"
-            + "录制需要「屏幕录制」权限；本版本不录制声音。默认会从画面中排除整个 JJType，勾选「包含 JJType 自己的窗口」后，除了录屏边框和悬浮条，置顶图片、翻译面板等窗口都会录入，适合演示。」"))
+            + "录制需要「屏幕录制」权限；声音默认关闭——「录制系统声音」录下电脑正在播放的声音（不包含 JJType 自己的声音），"
+            + "「录制麦克风」录下麦克风输入（需要 macOS 15 及以上并授权「麦克风」），两者会混合到同一条音轨。"
+            + "默认会从画面中排除整个 JJType，勾选「包含 JJType 自己的窗口」后，除了录屏边框和悬浮条，置顶图片、翻译面板等窗口都会录入，适合演示。」"))
 
         let gifFPSPopup = NSPopUpButton()
         gifFPSPopup.addItems(withTitles: Self.gifFrameRates.map {
@@ -1497,6 +1512,47 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func recordingOwnWindowsToggled(_ sender: NSButton) {
         store.recordingIncludeOwnWindows = sender.state == .on
+    }
+
+    @objc private func recordingSystemAudioToggled(_ sender: NSButton) {
+        store.recordingCapturesSystemAudio = sender.state == .on
+    }
+
+    @objc private func recordingMicrophoneToggled(_ sender: NSButton) {
+        guard sender.state == .on else {
+            store.recordingCapturesMicrophone = false
+            return
+        }
+        Task { @MainActor in
+            let granted: Bool
+            switch AVCaptureDevice.authorizationStatus(for: .audio) {
+            case .authorized:
+                granted = true
+            case .notDetermined:
+                granted = await AVCaptureDevice.requestAccess(for: .audio)
+            default:
+                granted = false
+            }
+            if granted {
+                store.recordingCapturesMicrophone = true
+            } else {
+                sender.state = .off
+                store.recordingCapturesMicrophone = false
+                showMicrophonePermissionAlert()
+            }
+        }
+    }
+
+    private func showMicrophonePermissionAlert() {
+        let alert = NSAlert()
+        alert.messageText = "未获得「麦克风」权限"
+        alert.informativeText = "录制麦克风需要在系统设置中允许 JJType 访问麦克风；未授权时仍可以录制画面和系统声音。"
+        alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "取消")
+        if alert.runModal() == .alertFirstButtonReturn,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func gifFrameRateChanged(_ sender: NSPopUpButton) {

@@ -130,6 +130,8 @@ nonisolated struct DownloadProbeResult: Sendable {
 nonisolated enum DownloadError: LocalizedError, Sendable {
     case invalidURL
     case missingLength
+    case loginRequired
+    case notAFile
     case rangeUnsupported
     case invalidResponse
     case httpStatus(Int)
@@ -144,6 +146,10 @@ nonisolated enum DownloadError: LocalizedError, Sendable {
             return "链接无效，只支持 http/https"
         case .missingLength:
             return "服务器未提供文件大小，暂不支持该链接"
+        case .loginRequired:
+            return "该链接需要登录后才能下载（已跳转到登录 / 未授权页面），请登录后在浏览器中下载，或使用无需登录的直链"
+        case .notAFile:
+            return "该链接返回的是网页而不是文件，可能需要登录或链接已失效"
         case .rangeUnsupported:
             return "服务器不支持分段下载，无法加速或续传"
         case .invalidResponse:
@@ -164,7 +170,7 @@ nonisolated enum DownloadError: LocalizedError, Sendable {
     /// Fatal errors end the task immediately; everything else is retried.
     var isFatal: Bool {
         switch self {
-        case .invalidURL, .missingLength, .rangeUnsupported, .duplicate:
+        case .invalidURL, .missingLength, .loginRequired, .notAFile, .rangeUnsupported, .duplicate:
             return true
         case .httpStatus(let code):
             return [400, 401, 403, 404, 410, 416].contains(code)

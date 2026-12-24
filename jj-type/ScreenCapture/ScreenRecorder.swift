@@ -91,6 +91,13 @@ nonisolated struct RecordingOptions: Sendable {
     /// (border + HUD), so the app can demo its own floating UI. When false the
     /// whole process is excluded, like the screenshot pipeline's default.
     var includeOwnWindows: Bool = false
+    /// Capture the sound the system is playing (excludes JJType's own audio).
+    var capturesSystemAudio: Bool = false
+    /// Capture the microphone (macOS 15+). Both sources are mixed into one
+    /// AAC track so every player can play the result.
+    var capturesMicrophone: Bool = false
+
+    var capturesAnyAudio: Bool { capturesSystemAudio || capturesMicrophone }
 }
 
 /// What the capture overlay needs at record time: the recording parameters and
@@ -103,6 +110,8 @@ nonisolated struct RecordingConfiguration: Sendable {
 nonisolated enum ScreenRecordingError: LocalizedError {
     case permissionDenied
     case displayMissing
+    case microphonePermissionDenied
+    case microphoneUnsupported
     case writerSetupFailed(String)
     case captureFailed(String)
     case noFrames
@@ -114,6 +123,10 @@ nonisolated enum ScreenRecordingError: LocalizedError {
             return "未获得「屏幕录制」权限，请在系统设置中授权后重启 JJType"
         case .displayMissing:
             return "找不到选区所在的显示器，请重试"
+        case .microphonePermissionDenied:
+            return "未获得「麦克风」权限，请在系统设置 → 隐私与安全性 → 麦克风 中允许 JJType 后重试"
+        case .microphoneUnsupported:
+            return "录制麦克风需要 macOS 15 及以上版本，请关闭「录制麦克风」后重试"
         case .writerSetupFailed(let message):
             return "无法创建录制文件：\(message)"
         case .captureFailed(let message):
@@ -142,13 +155,22 @@ nonisolated final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelega
     private let outputURL: URL
     private let writer: AVAssetWriter
     private let input: AVAssetWriterInput
+    private let audioInput: AVAssetWriterInput?
+    private let audioMixer: RecordingAudioMixer?
+    private let audioFormatDescription: CMAudioFormatDescription?
     private let queue = DispatchQueue(label: "com.aigens.jj-type.screen-recorder", qos: .userInitiated)
 
     private var stream: SCStream?
     private var sessionStarted = false
+    private var sessionStartTime: CMTime = .zero
     private var finishRequested = false
     private var failureReported = false
     private var framesWritten = 0
+    private var audioFramesWritten = 0
+    /// Mixed audio waiting for the first video frame to pin the writer's
+    /// session start, or waiting for the encoder to accept more data.
+    private var audioBacklog: [(startFrame: Int64, samples: [Float])] = []
+    private var audioBacklogFrames = 0
     private var running = false
 
     private init(filter: SCContentFilter,
@@ -191,8 +213,38 @@ nonisolated final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelega
             throw ScreenRecordingError.writerSetupFailed("无法添加视频轨道")
         }
         writer.add(input)
+
+        // Audio is optional: when enabled the system-audio and microphone
+        // streams are mixed into one AAC track. The writer accepts PCM
+        // sample buffers and encodes them itself.
+        var audioInput: AVAssetWriterInput?
+        var audioMixer: RecordingAudioMixer?
+        var audioFormatDescription: CMAudioFormatDescription?
+        if options.capturesAnyAudio {
+            let audioSettings = RecordingAudioBuffers.outputSettings()
+            guard writer.canApply(outputSettings: audioSettings, forMediaType: .audio) else {
+                throw ScreenRecordingError.writerSetupFailed("当前设备不支持音频编码参数")
+            }
+            let audio = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+            audio.expectsMediaDataInRealTime = true
+            guard writer.canAdd(audio) else {
+                throw ScreenRecordingError.writerSetupFailed("无法添加音频轨道")
+            }
+            writer.add(audio)
+            guard let formatDescription = RecordingAudioBuffers.makeFormatDescription() else {
+                throw ScreenRecordingError.writerSetupFailed("无法创建音频格式")
+            }
+            audioInput = audio
+            audioMixer = RecordingAudioMixer(capturesSystemAudio: options.capturesSystemAudio,
+                                             capturesMicrophone: options.capturesMicrophone)
+            audioFormatDescription = formatDescription
+        }
+
         self.writer = writer
         self.input = input
+        self.audioInput = audioInput
+        self.audioMixer = audioMixer
+        self.audioFormatDescription = audioFormatDescription
         super.init()
     }
 
@@ -204,6 +256,13 @@ nonisolated final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelega
                      options: RecordingOptions,
                      outputURL: URL,
                      excludingWindowIDs: [CGWindowID] = []) async throws -> ScreenRecorder {
+        if options.capturesMicrophone {
+            if #available(macOS 15.0, *) {
+                try await ensureMicrophoneAccess()
+            } else {
+                throw ScreenRecordingError.microphoneUnsupported
+            }
+        }
         let content: SCShareableContent
         do {
             content = try await SCShareableContent.excludingDesktopWindows(false,
@@ -259,7 +318,18 @@ nonisolated final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelega
         configuration.minimumFrameInterval = CMTime(value: 1,
                                                    timescale: CMTimeScale(max(1, options.frameRate)))
         configuration.queueDepth = 8
-        configuration.capturesAudio = false
+        configuration.capturesAudio = options.capturesSystemAudio
+        if options.capturesAnyAudio {
+            configuration.sampleRate = Int(RecordingAudioFormat.sampleRate)
+            configuration.channelCount = RecordingAudioFormat.channelCount
+            // Never record JJType's own sounds (TTS, toasts…).
+            configuration.excludesCurrentProcessAudio = true
+        }
+        if options.capturesMicrophone {
+            if #available(macOS 15.0, *) {
+                configuration.captureMicrophone = true
+            }
+        }
 
         return try ScreenRecorder(filter: filter,
                                   configuration: configuration,
@@ -275,6 +345,12 @@ nonisolated final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelega
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            if options.capturesSystemAudio {
+                try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
+            }
+            if #available(macOS 15.0, *), options.capturesMicrophone {
+                try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue)
+            }
         } catch {
             throw ScreenRecordingError.captureFailed(error.localizedDescription)
         }
@@ -330,7 +406,21 @@ nonisolated final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelega
                 didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of outputType: SCStreamOutputType) {
         // Already on `queue`.
-        guard outputType == .screen, sampleBuffer.isValid else { return }
+        if outputType == .screen {
+            handleVideoSample(sampleBuffer)
+            return
+        }
+        if outputType == .audio {
+            handleAudioSample(sampleBuffer, source: .system)
+            return
+        }
+        if #available(macOS 15.0, *), outputType == .microphone {
+            handleAudioSample(sampleBuffer, source: .microphone)
+        }
+    }
+
+    private func handleVideoSample(_ sampleBuffer: CMSampleBuffer) {
+        guard sampleBuffer.isValid else { return }
         // Idle / blank frames arrive when the region does not change; they carry
         // no image buffer and must not start the session.
         if let raw = CMGetAttachment(sampleBuffer,
@@ -349,14 +439,97 @@ nonisolated final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelega
         }
         guard writer.status == .writing else { return }
 
-        if !sessionStarted {
-            writer.startSession(atSourceTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        let startedSessionNow = !sessionStarted
+        if startedSessionNow {
+            let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            sessionStartTime = timestamp
+            writer.startSession(atSourceTime: timestamp)
             sessionStarted = true
         }
         if input.append(sampleBuffer) {
             framesWritten += 1
         } else if writer.status == .failed {
             reportFailure(writer.error?.localizedDescription ?? "写入视频帧失败")
+        }
+        if startedSessionNow {
+            pumpAudioBacklog()
+        }
+    }
+
+    private func handleAudioSample(_ sampleBuffer: CMSampleBuffer, source: RecordingAudioMixer.Source) {
+        guard !finishRequested else { return }
+        guard writer.status == .writing else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        audioMixer?.ingest(sampleBuffer: sampleBuffer, source: source, now: now)
+        drainAudio(now: now, force: false)
+    }
+
+    private func drainAudio(now: TimeInterval, force: Bool) {
+        guard let mixer = audioMixer else { return }
+        for chunk in mixer.drain(now: now, force: force) {
+            appendAudioChunk(startFrame: chunk.startFrame, samples: chunk.samples)
+        }
+    }
+
+    private func appendAudioChunk(startFrame: Int64, samples: [Float]) {
+        guard audioInput != nil else { return }
+        let channels = RecordingAudioFormat.channelCount
+        let frames = samples.count / channels
+        guard frames > 0 else { return }
+
+        // Never let audio start the writer session: the session must begin at
+        // the first video frame's PTS, otherwise a slightly earlier video
+        // frame would land before the session start. Buffer until then.
+        audioBacklog.append((startFrame, samples))
+        audioBacklogFrames += frames
+        if audioBacklogFrames > Int(RecordingAudioFormat.sampleRate) * 10 {
+            while audioBacklogFrames > Int(RecordingAudioFormat.sampleRate) * 10,
+                  !audioBacklog.isEmpty {
+                let dropped = audioBacklog.removeFirst()
+                audioBacklogFrames -= dropped.samples.count / channels
+            }
+        }
+        pumpAudioBacklog()
+    }
+
+    private func pumpAudioBacklog() {
+        guard sessionStarted, let audioInput, let audioFormatDescription else { return }
+        let channels = RecordingAudioFormat.channelCount
+        while !audioBacklog.isEmpty {
+            guard audioInput.isReadyForMoreMediaData else { return }
+            var chunk = audioBacklog.removeFirst()
+            audioBacklogFrames -= chunk.samples.count / channels
+
+            // Drop frames before the session start so the writer never sees a
+            // backward timestamp.
+            let startSeconds = CMTimeGetSeconds(sessionStartTime)
+            let chunkSeconds = Double(chunk.startFrame) / RecordingAudioFormat.sampleRateDouble
+            if chunkSeconds < startSeconds - 0.000001 {
+                let dropFrames = Int(((startSeconds - chunkSeconds) * RecordingAudioFormat.sampleRateDouble).rounded(.up))
+                let totalFrames = chunk.samples.count / channels
+                guard dropFrames < totalFrames else { continue }
+                chunk.samples.removeFirst(dropFrames * channels)
+                chunk.startFrame += Int64(dropFrames)
+            }
+
+            guard let sampleBuffer = RecordingAudioBuffers.makeSampleBuffer(
+                startFrame: chunk.startFrame,
+                samples: chunk.samples,
+                formatDescription: audioFormatDescription) else { continue }
+            if audioInput.append(sampleBuffer) {
+                audioFramesWritten += chunk.samples.count / channels
+            } else if writer.status == .failed {
+                reportFailure(writer.error?.localizedDescription ?? "写入音频失败")
+                audioBacklog.removeAll()
+                audioBacklogFrames = 0
+                return
+            } else {
+                // Not an error, just not accepted now: put it back and retry
+                // when the next chunk arrives.
+                audioBacklog.insert(chunk, at: 0)
+                audioBacklogFrames += chunk.samples.count / channels
+                return
+            }
         }
     }
 
@@ -383,6 +556,18 @@ nonisolated final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelega
             continuation.resume(returning: .failure(error))
             return
         }
+        // Flush audio still waiting for a lagging source before closing.
+        drainAudio(now: ProcessInfo.processInfo.systemUptime, force: true)
+        if failureReported || writer.status == .failed {
+            if writer.status == .writing {
+                writer.cancelWriting()
+            }
+            cleanupFile()
+            continuation.resume(returning: .failure(
+                writer.error ?? ScreenRecordingError.writeFailed("写入失败")))
+            return
+        }
+        audioInput?.markAsFinished()
         input.markAsFinished()
         writer.finishWriting {
             if self.writer.status == .completed {
@@ -392,6 +577,20 @@ nonisolated final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelega
                 continuation.resume(returning: .failure(
                     self.writer.error ?? ScreenRecordingError.writeFailed("写入视频失败")))
             }
+        }
+    }
+
+    private static func ensureMicrophoneAccess() async throws {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            return
+        case .notDetermined:
+            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            if !granted {
+                throw ScreenRecordingError.microphonePermissionDenied
+            }
+        default:
+            throw ScreenRecordingError.microphonePermissionDenied
         }
     }
 

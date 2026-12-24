@@ -67,6 +67,8 @@ final class SettingsStore {
         static let recordingShowsCursor = "jjtype.recording.showsCursor"
         static let recordingRevealInFinder = "jjtype.recording.reveal"
         static let recordingIncludeOwnWindows = "jjtype.recording.includeOwnWindows"
+        static let recordingCapturesSystemAudio = "jjtype.recording.capturesSystemAudio"
+        static let recordingCapturesMicrophone = "jjtype.recording.capturesMicrophone"
         static let recordingDirectory = "jjtype.recording.directory"
         static let gifFrameRate = "jjtype.recording.gif.frameRate"
         static let gifMaxWidth = "jjtype.recording.gif.maxWidth"
@@ -566,6 +568,23 @@ final class SettingsStore {
         set { defaults.set(newValue, forKey: Key.recordingIncludeOwnWindows) }
     }
 
+    /// Capture the system's playing audio into the recording (off by default).
+    var recordingCapturesSystemAudio: Bool {
+        get { defaults.bool(forKey: Key.recordingCapturesSystemAudio) }
+        set { defaults.set(newValue, forKey: Key.recordingCapturesSystemAudio) }
+    }
+
+    /// Capture the microphone into the recording (off by default, macOS 15+).
+    var recordingCapturesMicrophone: Bool {
+        get {
+            if #available(macOS 15.0, *) {
+                return defaults.bool(forKey: Key.recordingCapturesMicrophone)
+            }
+            return false
+        }
+        set { defaults.set(newValue, forKey: Key.recordingCapturesMicrophone) }
+    }
+
     /// A dedicated recording folder; nil follows the screenshot directory.
     var recordingDirectory: URL? {
         get {
@@ -618,7 +637,9 @@ final class SettingsStore {
                          quality: recordingQuality,
                          codec: recordingCodec,
                          showsCursor: recordingShowsCursor,
-                         includeOwnWindows: recordingIncludeOwnWindows)
+                         includeOwnWindows: recordingIncludeOwnWindows,
+                         capturesSystemAudio: recordingCapturesSystemAudio,
+                         capturesMicrophone: recordingCapturesMicrophone)
     }
 
     var recordingConfiguration: RecordingConfiguration {

@@ -29,6 +29,11 @@
 	     stored or transmitted. -->
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>JJType 的网络守护需要读取当前 Wi-Fi 名称（SSID）：用于在 Cliq 通知中显示当前网络，以及判断是否已连接备用 Wi-Fi。仅读取 Wi-Fi 名称，不获取、不记录、不上传你的位置。</string>
+	<!-- Screen recording can optionally capture the microphone when the user
+	     turns on 「录制麦克风」; without this key macOS terminates the app the
+	     moment microphone capture starts. -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>JJType 的录屏功能需要访问麦克风，用于在开启「录制麦克风」时把麦克风声音和画面一起录下来。声音仅保存在你本地的录制文件中。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

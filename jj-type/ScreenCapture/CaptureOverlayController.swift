@@ -141,7 +141,7 @@ final class CaptureOverlayController {
             CaptureToast.shared.show("滚动截图：框选要滚动的内容区域", symbol: "scroll", duration: 2.2)
         }
         if recordingArmed {
-            CaptureToast.shared.show("录屏：框选要录制的区域（无声音）",
+            CaptureToast.shared.show("录屏：框选要录制的区域",
                                      symbol: "record.circle", duration: 2.2)
         }
     }

@@ -37,12 +37,20 @@ final class ResultPanelController: NSObject {
     private let closeButton = Theme.button("关闭")
     /// AI quick-action chips (built-ins + custom), shown in the result state.
     private let actionsRow = NSStackView()
+    /// Custom hover hints: this panel never becomes key, where the system
+    /// help tag renders clipped — our own tooltip always shows the full text.
+    private var persistentTooltipTargets: [ResultTooltipTarget] = []
+    private var chipTooltipTargets: [ResultTooltipTarget] = []
+    private weak var hoveredTooltipTarget: ResultTooltipTarget?
+    private var tooltipPanel: NSPanel?
+    private var tooltipLabel: NSTextField?
+    private var tooltipTask: Task<Void, Never>?
 
     /// Source text of the last capture: the speaker reads it, and its IPA is
     /// shown when it is a single English word. Set by AppDelegate before each
     /// show (the panel never displays the source itself).
     var sourceText: String = ""
-    private let sourceSpeakButton = Theme.iconButton(symbol: "speaker.wave.2", toolTip: "朗读原文")
+    private let sourceSpeakButton = Theme.iconButton(symbol: "speaker.wave.2")
     private let sourceCaption = NSTextField(labelWithString: "原文")
     private let sourcePhoneticLabel = NSTextField(labelWithString: "")
     private let sourceRow = NSStackView()
@@ -178,7 +186,6 @@ final class ResultPanelController: NSObject {
         // model produced one, the translation otherwise.
         replaceText = corrected.isEmpty ? result.translation : corrected
         replaceButton.isEnabled = replaceEnabled && !(replaceText ?? "").isEmpty
-        replaceButton.toolTip = replaceEnabled ? nil : "需要辅助功能权限才能替换原文"
         correctedCaption.isHidden = !hasCorrected
         correctedLabel.isHidden = !hasCorrected
         correctedScroll.isHidden = !hasCorrected
@@ -222,7 +229,6 @@ final class ResultPanelController: NSObject {
         translationLabel.stringValue = text
         replaceText = text
         replaceButton.isEnabled = replaceEnabled && !text.isEmpty
-        replaceButton.toolTip = replaceEnabled ? nil : "需要辅助功能权限才能替换原文"
         if !text.isEmpty {
             // Auto-copy parity with showResult (B3): result ready to paste.
             NSPasteboard.general.clearContents()
@@ -256,6 +262,7 @@ final class ResultPanelController: NSObject {
         cancelStreamPreview()
         cancelAutoDismiss()
         removeDismissMonitors()
+        hideTooltip()
         // The panel is the only stop control — never leave a voice talking to
         // a dismissed panel.
         SpeechService.shared.stop()
@@ -306,6 +313,15 @@ final class ResultPanelController: NSObject {
         configureActionButton(replaceButton, action: #selector(replaceClicked))
         configureActionButton(copyButton, action: #selector(copyClicked))
         configureActionButton(closeButton, action: #selector(closeClicked))
+        addHoverTooltip(to: replaceButton) { [weak self] in
+            guard let self else { return nil }
+            return self.replaceButton.isEnabled ? "替换为当前结果" : "需要辅助功能权限才能替换原文"
+        }
+        addHoverTooltip(to: copyButton) { [weak self] in
+            guard let self else { return nil }
+            return self.copyButton.title == "已复制" ? "结果已复制到剪贴板" : "复制结果到剪贴板"
+        }
+        addHoverTooltip(to: closeButton) { "关闭（Esc）" }
 
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -330,6 +346,13 @@ final class ResultPanelController: NSObject {
         // Source row: 原文 + speaker + IPA of the captured text (result only).
         sourceSpeakButton.target = self
         sourceSpeakButton.action = #selector(speakSourceClicked)
+        sourceSpeakButton.setAccessibilityLabel("朗读原文")
+        addHoverTooltip(to: sourceSpeakButton) { [weak self] in
+            guard let self else { return nil }
+            let text = self.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            return SpeechService.shared.isSpeaking(text) ? "停止朗读" : "朗读原文"
+        }
         sourceCaption.font = .systemFont(ofSize: 11, weight: .semibold)
         sourceCaption.textColor = Theme.accent
         sourcePhoneticLabel.font = .systemFont(ofSize: 11)
@@ -376,6 +399,9 @@ final class ResultPanelController: NSObject {
     /// QR chip (always present — generation needs no AI provider). Called on
     /// every result state so edits in Settings apply to the next show.
     private func rebuildQuickActionButtons() {
+        hideTooltip()
+        chipTooltipTargets.forEach { $0.uninstall() }
+        chipTooltipTargets.removeAll()
         actionsRow.arrangedSubviews.forEach { $0.removeFromSuperview() }
         for (index, action) in quickActions.enumerated() {
             let button = NSButton(title: action.name, target: self,
@@ -384,12 +410,14 @@ final class ResultPanelController: NSObject {
             button.bezelStyle = .rounded
             button.controlSize = .small
             actionsRow.addArrangedSubview(button)
+            chipTooltipTargets.append(makeHoverTooltipTarget(for: button) { action.name })
         }
         let qrButton = NSButton(title: "二维码", target: self,
                                 action: #selector(qrChipClicked))
         qrButton.bezelStyle = .rounded
         qrButton.controlSize = .small
         actionsRow.addArrangedSubview(qrButton)
+        chipTooltipTargets.append(makeHoverTooltipTarget(for: qrButton) { "生成二维码" })
     }
 
     @objc private func quickActionClicked(_ sender: NSButton) {
@@ -425,6 +453,7 @@ final class ResultPanelController: NSObject {
     }
 
     private func refit() {
+        hideTooltip()
         updateResultBlocks()
         panel.setContentSize(NSSize(width: panelWidth, height: stack.fittingSize.height))
         panel.contentView?.needsLayout = true
@@ -523,6 +552,7 @@ final class ResultPanelController: NSObject {
         // are outside the panel and must dismiss it too — global monitors do not see them.
         let localMouse = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             MainActor.assumeIsolated {
+                self?.hideTooltip()
                 self?.handleOutsideClick(event)
             }
             return event
@@ -559,7 +589,7 @@ final class ResultPanelController: NSObject {
         sourceSpeakButton.isEnabled = !text.isEmpty
         Theme.setSymbol(speech.isSpeaking(text) ? "stop.fill" : "speaker.wave.2",
                         on: sourceSpeakButton)
-        sourceSpeakButton.toolTip = speech.isSpeaking(text) ? "停止朗读" : "朗读原文"
+        sourceSpeakButton.setAccessibilityLabel(speech.isSpeaking(text) ? "停止朗读" : "朗读原文")
         guard text != phoneticSourceText else { return }
         phoneticSourceText = text
         sourcePhoneticLabel.stringValue = ""
@@ -616,5 +646,174 @@ final class ResultPanelController: NSObject {
         keyUp?.flags = CGEventFlags.maskCommand
         keyDown?.post(tap: .cgSessionEventTap)
         keyUp?.post(tap: .cgSessionEventTap)
+    }
+
+    // MARK: - Hover hints
+
+    private func addHoverTooltip(to button: NSButton, text: @escaping () -> String?) {
+        persistentTooltipTargets.append(makeHoverTooltipTarget(for: button, text: text))
+    }
+
+    /// Explicit tooltips AND expansion tooltips are both system help tags: on
+    /// this never-key panel they render clipped, so every button gets our own
+    /// wrapping tooltip instead (and expansion hints are switched off).
+    private func makeHoverTooltipTarget(for button: NSButton,
+                                       text: @escaping () -> String?) -> ResultTooltipTarget {
+        button.allowsExpansionToolTips = false
+        let target = ResultTooltipTarget(view: button, textProvider: text)
+        target.onEnter = { [weak self] target in self?.scheduleTooltip(for: target) }
+        target.onExit = { [weak self] target in self?.dismissTooltip(for: target) }
+        target.install()
+        return target
+    }
+
+    private func scheduleTooltip(for target: ResultTooltipTarget) {
+        if hoveredTooltipTarget !== target { tooltipPanel?.orderOut(nil) }
+        hoveredTooltipTarget = target
+        tooltipTask?.cancel()
+        tooltipTask = Task { [weak self, weak target] in
+            try? await Task.sleep(nanoseconds: 320_000_000)
+            guard !Task.isCancelled, let self, let target,
+                  self.hoveredTooltipTarget === target, self.panel.isVisible else { return }
+            self.presentTooltip(for: target)
+        }
+    }
+
+    private func dismissTooltip(for target: ResultTooltipTarget) {
+        guard hoveredTooltipTarget === target else { return }
+        hoveredTooltipTarget = nil
+        hideTooltip()
+    }
+
+    private func hideTooltip() {
+        tooltipTask?.cancel()
+        tooltipTask = nil
+        tooltipPanel?.orderOut(nil)
+    }
+
+    private func presentTooltip(for target: ResultTooltipTarget) {
+        guard let view = target.view, let window = view.window else { return }
+        guard let raw = target.textProvider()?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return }
+        let panel = tooltipPanel ?? makeTooltipPanel()
+        guard let label = tooltipLabel else { return }
+
+        let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        let maxTextWidth: CGFloat = 280
+        func measure(_ width: CGFloat) -> NSRect {
+            (raw as NSString).boundingRect(
+                with: NSSize(width: width, height: 10_000),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: font],
+                context: nil)
+        }
+        let textWidth = min(maxTextWidth, ceil(measure(maxTextWidth).width))
+        let textHeight = ceil(measure(textWidth).height)
+        let padH: CGFloat = 10
+        let padV: CGFloat = 7
+        let size = NSSize(width: max(40, textWidth + padH * 2),
+                          height: max(24, textHeight + padV * 2))
+        label.font = font
+        label.stringValue = raw
+        panel.setContentSize(size)
+        panel.contentView?.frame = NSRect(origin: .zero, size: size)
+        label.frame = NSRect(x: padH, y: padV, width: textWidth, height: textHeight)
+
+        let onScreen = window.convertToScreen(view.convert(view.bounds, to: nil))
+        let visible = window.screen?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? onScreen
+        var x = onScreen.midX - size.width / 2
+        var y = onScreen.maxY + 7
+        if y + size.height > visible.maxY - 4 {
+            y = onScreen.minY - 7 - size.height
+        }
+        y = max(y, visible.minY + 4)
+        x = min(max(x, visible.minX + 8),
+                max(visible.minX + 8, visible.maxX - size.width - 8))
+        panel.setFrameOrigin(CGPoint(x: x, y: y))
+        panel.orderFrontRegardless()
+    }
+
+    private func makeTooltipPanel() -> NSPanel {
+        let created = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 120, height: 28),
+                              styleMask: [.borderless, .nonactivatingPanel],
+                              backing: .buffered,
+                              defer: false)
+        created.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
+        created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        created.isOpaque = false
+        created.backgroundColor = .clear
+        created.hasShadow = true
+        created.isReleasedWhenClosed = false
+        created.hidesOnDeactivate = false
+        created.ignoresMouseEvents = true
+
+        let effect = NSVisualEffectView(frame: .zero)
+        effect.material = .hudWindow
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = 6
+        effect.layer?.masksToBounds = true
+        created.contentView = effect
+
+        let label = NSTextField(wrappingLabelWithString: "")
+        label.font = .systemFont(ofSize: 12, weight: .medium)
+        label.textColor = .labelColor
+        label.lineBreakMode = .byWordWrapping
+        label.maximumNumberOfLines = 0
+        label.isSelectable = false
+        label.cell?.wraps = true
+        label.cell?.isScrollable = false
+        effect.addSubview(label)
+        tooltipLabel = label
+        tooltipPanel = created
+        return created
+    }
+}
+
+/// Tracking-area owner for one button's hover hint. Kept alive by the panel
+/// controller; the view reference stays weak so rebuilt chips never leak.
+private final class ResultTooltipTarget: NSResponder {
+    weak var view: NSView?
+    let textProvider: () -> String?
+    var onEnter: ((ResultTooltipTarget) -> Void)?
+    var onExit: ((ResultTooltipTarget) -> Void)?
+    private var tracking: NSTrackingArea?
+
+    init(view: NSView, textProvider: @escaping () -> String?) {
+        self.view = view
+        self.textProvider = textProvider
+        super.init()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func install() {
+        guard let view else { return }
+        let area = NSTrackingArea(rect: .zero,
+                                  options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                  owner: self,
+                                  userInfo: nil)
+        view.addTrackingArea(area)
+        tracking = area
+    }
+
+    func uninstall() {
+        if let tracking {
+            view?.removeTrackingArea(tracking)
+        }
+        tracking = nil
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onEnter?(self)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onExit?(self)
     }
 }

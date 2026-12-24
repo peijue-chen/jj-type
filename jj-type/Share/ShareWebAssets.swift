@@ -497,6 +497,7 @@ nonisolated enum ShareWebAssets {
     color: #fff; font-size: 12.5px; padding: 10px 16px; border-radius: 12px;
     opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s;
     box-shadow: 0 12px 40px rgba(20,25,60,.30); text-align: center;
+    line-height: 1.5; overflow-wrap: anywhere; word-break: break-word;
   }
   #toast.show { opacity: 1; transform: translate(-50%, 0); }
 
