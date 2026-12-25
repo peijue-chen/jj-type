@@ -94,6 +94,11 @@ final class UpdateChecker {
         }
         var request = URLRequest(url: Self.apiURL)
         request.timeoutInterval = 12
+        // GitHub serves /releases/latest with max-age=60; URLSession.shared
+        // would otherwise reuse a pre-release response for up to a minute and
+        // report "up to date" right after a new version is published.
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("JJType/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
 
