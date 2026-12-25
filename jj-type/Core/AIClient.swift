@@ -311,6 +311,18 @@ final class AIClient {
                          onDelta: onDelta)
     }
 
+    /// Multi-turn streaming: the caller supplies the complete conversation
+    /// (system prompt included), which the result panel's follow-up questions
+    /// need to carry the source + result context and prior Q&A rounds.
+    func stream(provider: ProviderConfig, apiKey: String,
+                messages: [Message],
+                jsonMode: Bool = false,
+                onDelta: @escaping @MainActor (String) -> Void) async throws -> String {
+        try await stream(provider: provider, apiKey: apiKey, messages: messages,
+                         jsonMode: jsonMode, sendJSONFormat: jsonMode,
+                         onDelta: onDelta)
+    }
+
     /// `jsonMode` controls DECODING (what counts as an answer); `sendJSONFormat`
     /// controls whether response_format is sent at all. They are separate so a
     /// strict endpoint that rejects response_format (HTTP 400) can be retried
@@ -321,6 +333,15 @@ final class AIClient {
                         onDelta: @escaping @MainActor (String) -> Void) async throws -> String {
         let messages = [Message(role: "system", content: systemPrompt),
                         Message(role: "user", content: userPrompt)]
+        return try await stream(provider: provider, apiKey: apiKey, messages: messages,
+                                jsonMode: jsonMode, sendJSONFormat: sendJSONFormat,
+                                onDelta: onDelta)
+    }
+
+    private func stream(provider: ProviderConfig, apiKey: String,
+                        messages: [Message],
+                        jsonMode: Bool, sendJSONFormat: Bool,
+                        onDelta: @escaping @MainActor (String) -> Void) async throws -> String {
         let request = try makeRequest(provider: provider, apiKey: apiKey,
                                       messages: messages,
                                       responseFormat: sendJSONFormat ? .jsonObject : nil,
@@ -352,7 +373,7 @@ final class AIClient {
                 // discarded anyway, so a fresh request is safe).
                 DiagnosticLog.note("sse ↺ 400 — retrying without response_format")
                 return try await stream(provider: provider, apiKey: apiKey,
-                                        systemPrompt: systemPrompt, userPrompt: userPrompt,
+                                        messages: messages,
                                         jsonMode: jsonMode, sendJSONFormat: false,
                                         onDelta: onDelta)
             }
@@ -410,10 +431,14 @@ final class AIClient {
                     // (content stays empty) — accumulate it for recovery.
                     if let reasoning = delta.reasoning_content { rawReasoning += reasoning }
                 }
-                // Preview follows content; only before content arrives does the
-                // thinking stream supply it (JSON mode extracts the answer
-                // values, so no thinking prose leaks into the panel).
-                let previewSource = raw.isEmpty ? rawReasoning : raw
+                // Preview follows content. JSON mode may fall back to thinking
+                // (its answer values are extracted, so no prose leaks); plain
+                // mode MUST NOT preview reasoning_content — reasoning models
+                // expose raw thinking there and it would show up as the answer
+                // until content starts.
+                let previewSource = !jsonMode
+                    ? raw
+                    : (raw.isEmpty ? rawReasoning : raw)
                 if !previewSource.isEmpty {
                     let preview = Self.previewText(previewSource, jsonMode: jsonMode)
                     if preview != lastPreview {

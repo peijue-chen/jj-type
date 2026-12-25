@@ -14,6 +14,7 @@
 //  - `Task.isCancelled` is checked in every loop.
 //
 
+import CryptoKit
 import Foundation
 
 nonisolated enum CleanerScanner {
@@ -189,7 +190,9 @@ nonisolated enum CleanerScanner {
                 }
                 guard let values = try? child.resourceValues(forKeys: fastKeys) else { return }
                 if values.isSymbolicLink == true {
-                    enumerator.skipDescendants()
+                    // Never skipDescendants() on a symlink: it is not a
+                    // directory, and the pending skip swallows the NEXT real
+                    // directory's children.
                     return
                 }
                 guard values.isRegularFile == true else { return }
@@ -237,6 +240,280 @@ nonisolated enum CleanerScanner {
         return LargeFilesScanResult(items: items,
                                     truncated: heap.totalMatches > heap.capacity,
                                     scannedCount: scanned)
+    }
+
+    // MARK: - Duplicates
+
+    private static let duplicatePartialBytes: Int64 = 64 * 1024
+    private static let duplicateHashWorkers = 4
+    private static let duplicateMaxGroups = 300
+    /// Dependency / build folders hold tens of thousands of identical files
+    /// that belong to their project; deleting one copy breaks that project,
+    /// so the duplicate sweep never looks inside them.
+    private static let duplicateSkipDirectoryNames: Set<String> = [
+        "node_modules", "Pods", "Carthage", "DerivedData", "bower_components",
+    ]
+
+    private struct DuplicateEntry {
+        let url: URL
+        let size: Int64
+        let modification: Date?
+        let access: Date?
+    }
+
+    private struct DuplicateHashKey: Hashable {
+        let size: Int64
+        let digest: String
+    }
+
+    private static let duplicateFastKeys: Set<URLResourceKey> = [
+        .isDirectoryKey,
+        .isRegularFileKey,
+        .isSymbolicLinkKey,
+        .fileSizeKey,
+    ]
+
+    private static let duplicateMetaKeys: Set<URLResourceKey> = [
+        .contentModificationDateKey,
+        .contentAccessDateKey,
+    ]
+
+    /// Byte-identical duplicate finder. Stage 1 groups regular files by size;
+    /// stage 2 hashes the first 64 KB of every size collision; stage 3 hashes
+    /// the whole file only for files that survived the prefix check, so a file
+    /// is reported only when its FULL content matches (two videos sharing a
+    /// container header are never called duplicates). The home Library, hidden
+    /// paths, packages and dependency folders are skipped — they are app
+    /// resources or project files, not user duplicates.
+    static func scanDuplicates(minSize: Int64,
+                               progress: @escaping @Sendable (CleanProgress) -> Void)
+        -> DuplicatesScanResult {
+        let empty = DuplicatesScanResult(groups: [], totalGroups: 0, totalReclaimable: 0,
+                                         truncated: false, scannedCount: 0)
+        let emitter = ProgressEmitter(handler: progress)
+        let started = Date()
+        let homeURL = URL(fileURLWithPath: home, isDirectory: true)
+        let libraryRoot = home + "/Library"
+        let skippedRoots = skippedLargeFileRoots()
+
+        guard let enumerator = FileManager.default.enumerator(
+            at: homeURL,
+            includingPropertiesForKeys: Array(duplicateFastKeys),
+            options: [.skipsPackageDescendants, .skipsHiddenFiles],
+            errorHandler: { _, _ in true }
+        ) else {
+            emitter.finish()
+            return empty
+        }
+
+        var scanned = 0
+        var bySize: [Int64: [DuplicateEntry]] = [:]
+
+        while let child = enumerator.nextObject() as? URL {
+            if Task.isCancelled { break }
+            autoreleasepool {
+                let path = child.path
+                if path == libraryRoot || path.hasPrefix(libraryRoot + "/") {
+                    enumerator.skipDescendants()
+                    return
+                }
+                if skippedRoots.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
+                    enumerator.skipDescendants()
+                    return
+                }
+                guard let fast = try? child.resourceValues(forKeys: duplicateFastKeys) else {
+                    return
+                }
+                if fast.isSymbolicLink == true {
+                    // NO skipDescendants() here: a symlink is not a directory,
+                    // and the pending skip it leaves behind swallows the NEXT
+                    // real directory's children (observed: Desktop/sub/b.txt
+                    // vanished after a symlink sibling was rejected).
+                    return
+                }
+                if fast.isDirectory == true {
+                    if duplicateSkipDirectoryNames.contains(child.lastPathComponent) {
+                        enumerator.skipDescendants()
+                    }
+                    return
+                }
+                guard fast.isRegularFile == true else { return }
+                let size = Int64(fast.fileSize ?? 0)
+                guard size >= minSize else { return }
+                scanned += 1
+                // Access/modification dates are the expensive keys on APFS —
+                // only fetched for files that already cleared the size floor.
+                guard let meta = try? child.resourceValues(forKeys: duplicateMetaKeys) else {
+                    return
+                }
+                bySize[size, default: []].append(
+                    DuplicateEntry(url: child,
+                                   size: size,
+                                   modification: meta.contentModificationDate,
+                                   access: meta.contentAccessDate))
+                emitter.count(path: path)
+            }
+        }
+
+        guard !Task.isCancelled else {
+            emitter.finish()
+            return empty
+        }
+
+        // Only sizes shared by two or more files can ever be duplicates.
+        let candidates = bySize.values.filter { $0.count >= 2 }.flatMap { $0 }
+        guard !candidates.isEmpty else {
+            emitter.finish()
+            CleanerLog.note("duplicates scanned=\(scanned) candidates=0 groups=0")
+            return DuplicatesScanResult(groups: [], totalGroups: 0, totalReclaimable: 0,
+                                        truncated: false, scannedCount: scanned)
+        }
+
+        let partialKeys = hashInParallel(entries: candidates, emitter: emitter, partial: true)
+        guard !Task.isCancelled else {
+            emitter.finish()
+            return empty
+        }
+
+        var partialGroups: [DuplicateHashKey: [Int]] = [:]
+        for (index, entry) in candidates.enumerated() {
+            guard let digest = partialKeys[index] else { continue }
+            partialGroups[DuplicateHashKey(size: entry.size, digest: digest), default: []]
+                .append(index)
+        }
+        let promoted = partialGroups.values.filter { $0.count >= 2 }.flatMap { $0 }
+            .map { candidates[$0] }
+        guard !promoted.isEmpty else {
+            emitter.finish()
+            CleanerLog.note("duplicates scanned=\(scanned) candidates=\(candidates.count) groups=0")
+            return DuplicatesScanResult(groups: [], totalGroups: 0, totalReclaimable: 0,
+                                        truncated: false, scannedCount: scanned)
+        }
+
+        let fullKeys = hashInParallel(entries: promoted, emitter: emitter, partial: false)
+        guard !Task.isCancelled else {
+            emitter.finish()
+            return empty
+        }
+
+        var fullGroups: [DuplicateHashKey: [DuplicateEntry]] = [:]
+        for (index, entry) in promoted.enumerated() {
+            guard let digest = fullKeys[index] else { continue }
+            fullGroups[DuplicateHashKey(size: entry.size, digest: digest), default: []]
+                .append(entry)
+        }
+
+        var groups: [DuplicateGroup] = []
+        var totalReclaimable: Int64 = 0
+        for files in fullGroups.values where files.count >= 2 {
+            totalReclaimable += Int64(files.count - 1) * files[0].size
+            groups.append(makeDuplicateGroup(files))
+        }
+        groups.sort { lhs, rhs in
+            if lhs.reclaimableIfKeepOne != rhs.reclaimableIfKeepOne {
+                return lhs.reclaimableIfKeepOne > rhs.reclaimableIfKeepOne
+            }
+            if lhs.byteSize != rhs.byteSize { return lhs.byteSize > rhs.byteSize }
+            return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+        }
+
+        let totalGroups = groups.count
+        let truncated = groups.count > duplicateMaxGroups
+        if truncated { groups = Array(groups.prefix(duplicateMaxGroups)) }
+
+        emitter.finish()
+        CleanerLog.note("duplicates scanned=\(scanned) candidates=\(candidates.count) "
+                        + "promoted=\(promoted.count) groups=\(totalGroups) "
+                        + "reclaimable=\(totalReclaimable) cancelled=\(Task.isCancelled) "
+                        + "minSize=\(minSize) "
+                        + "elapsed=\(String(format: "%.1f", Date().timeIntervalSince(started)))s")
+        return DuplicatesScanResult(groups: groups,
+                                    totalGroups: totalGroups,
+                                    totalReclaimable: totalReclaimable,
+                                    truncated: truncated,
+                                    scannedCount: scanned)
+    }
+
+    /// Runs `sha256Hex` over a fixed pool of workers (not one task per file —
+    /// thousands of tiny concurrent reads thrash the disk) and records
+    /// progress for every file that finishes.
+    private static func hashInParallel(entries: [DuplicateEntry],
+                                       emitter: ProgressEmitter,
+                                       partial: Bool) -> [String?] {
+        guard !entries.isEmpty else { return [] }
+        let lock = NSLock()
+        var results = [String?](repeating: nil, count: entries.count)
+        let maxWorkers = min(duplicateHashWorkers,
+                             max(1, ProcessInfo.processInfo.activeProcessorCount))
+        let workerCount = min(entries.count, maxWorkers)
+
+        DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+            var index = worker
+            while index < entries.count {
+                if Task.isCancelled { break }
+                autoreleasepool {
+                    let entry = entries[index]
+                    let digest: String?
+                    if partial {
+                        let limit = Int(min(entry.size, duplicatePartialBytes))
+                        digest = sha256Hex(of: entry.url, limit: limit)
+                    } else {
+                        digest = sha256Hex(of: entry.url)
+                    }
+                    if let digest {
+                        lock.lock()
+                        results[index] = digest
+                        lock.unlock()
+                    }
+                    emitter.bump(path: entry.url.path)
+                }
+                index += workerCount
+            }
+        }
+        return results
+    }
+
+    /// Streaming SHA-256 so multi-GB videos never load into memory. `limit`
+    /// hashes only the first N bytes (the cheap prefix filter).
+    private static func sha256Hex(of url: URL, limit: Int? = nil) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        var remaining = limit ?? Int.max
+        while remaining > 0 {
+            if Task.isCancelled { return nil }
+            let chunk = min(remaining, 1024 * 1024)
+            guard let data = try? handle.read(upToCount: chunk), !data.isEmpty else { break }
+            hasher.update(data: data)
+            remaining -= data.count
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Builds one duplicate group. The oldest modification date is the
+    /// recommended copy to keep (ties break on the path so results stay
+    /// deterministic); every other copy starts checked for the Trash.
+    private static func makeDuplicateGroup(_ files: [DuplicateEntry]) -> DuplicateGroup {
+        let sorted = files.sorted { lhs, rhs in
+            let left = lhs.modification ?? .distantFuture
+            let right = rhs.modification ?? .distantFuture
+            if left != right { return left < right }
+            return lhs.url.path < rhs.url.path
+        }
+        let items = sorted.enumerated().map { index, entry -> CleanItem in
+            let folder = abbreviate(entry.url.deletingLastPathComponent().path)
+            let isRecommendedKeep = index == 0
+            return CleanItem(url: entry.url,
+                             displayName: entry.url.lastPathComponent,
+                             detail: isRecommendedKeep ? "推荐保留" : "重复副本",
+                             byteSize: entry.size,
+                             isDirectory: false,
+                             lastAccess: entry.access,
+                             policy: .trash,
+                             hint: (isRecommendedKeep ? "推荐保留（最早修改） · " : "") + folder,
+                             isSelected: !isRecommendedKeep)
+        }
+        return DuplicateGroup(byteSize: files.first?.size ?? 0, items: items)
     }
 
     static func scanApplications(runningBundleIDs: Set<String>,
@@ -850,8 +1127,12 @@ nonisolated enum CleanerScanner {
 
 /// Throttles progress to 10 Hz so a 200k-file scan cannot flood the main
 /// thread with UI updates.
-nonisolated private final class ProgressEmitter {
+/// All mutable state is guarded by `lock`, so cross-thread use is safe.
+nonisolated private final class ProgressEmitter: @unchecked Sendable {
     private let handler: @Sendable (CleanProgress) -> Void
+    /// The duplicate finder hashes on several worker threads at once; every
+    /// other scan calls from one thread, so the lock is uncontended there.
+    private let lock = NSLock()
     private var lastEmit = Date.distantPast
     private var scanned = 0
     private var bytes: Int64 = 0
@@ -861,21 +1142,29 @@ nonisolated private final class ProgressEmitter {
     }
 
     func count(path: String) {
+        lock.lock()
+        defer { lock.unlock() }
         scanned += 1
         emitIfNeeded(path: path)
     }
 
     func addFoundBytes(_ delta: Int64) {
+        lock.lock()
+        defer { lock.unlock() }
         bytes += delta
     }
 
     func bump(path: String, bytes delta: Int64 = 0) {
+        lock.lock()
+        defer { lock.unlock() }
         scanned += 1
         bytes += delta
         emitIfNeeded(path: path)
     }
 
     func finish() {
+        lock.lock()
+        defer { lock.unlock() }
         handler(CleanProgress(phase: .scanning,
                               scannedCount: scanned,
                               foundBytes: bytes,

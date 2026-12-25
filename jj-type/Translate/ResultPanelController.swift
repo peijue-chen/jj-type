@@ -23,15 +23,21 @@ final class ResultPanelController: NSObject {
     private let correctedLabel = NSTextField(wrappingLabelWithString: "")
     private let translationCaption = NSTextField(labelWithString: "翻译")
     private let translationLabel = NSTextField(wrappingLabelWithString: "")
+    private let sourceTextLabel = NSTextField(wrappingLabelWithString: "")
     /// Result text lives in a capped viewport instead of a per-line limit: a
     /// long translation used to be clipped by `maximumNumberOfLines` mid-text
     /// with no way to read the rest ("最底下一行被挡住"). The label keeps its
     /// full height as the scroll view's document view.
     private let correctedScroll = NSScrollView()
     private let translationScroll = NSScrollView()
+    private let sourceScroll = NSScrollView()
     private var correctedHeightConstraint: NSLayoutConstraint?
     private var translationHeightConstraint: NSLayoutConstraint?
+    private var sourceHeightConstraint: NSLayoutConstraint?
     private static let maxBlockHeight: CGFloat = 240
+    /// Source block cap: the original is context, not the answer — it scrolls
+    /// past a few lines instead of shoving the result off the panel.
+    private static let sourceMaxBlockHeight: CGFloat = 120
     private let replaceButton = Theme.primaryButton("替换原文")
     private let copyButton = Theme.button("复制")
     private let closeButton = Theme.button("关闭")
@@ -46,10 +52,22 @@ final class ResultPanelController: NSObject {
     private var tooltipLabel: NSTextField?
     private var tooltipTask: Task<Void, Never>?
 
-    /// Source text of the last capture: the speaker reads it, and its IPA is
-    /// shown when it is a single English word. Set by AppDelegate before each
-    /// show (the panel never displays the source itself).
-    var sourceText: String = ""
+    /// Source text of the last capture: displayed as the 原文 block, read by
+    /// the speaker, and its IPA is shown when it is a single English word.
+    /// Set by AppDelegate (cleared by `showLoading` before a new capture).
+    var sourceText: String = "" {
+        didSet {
+            guard sourceText != oldValue else { return }
+            sourceTextLabel.stringValue =
+                sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+            refreshSourceRow()
+            applyStateVisibility()
+            if panel.isVisible { refit() }
+        }
+    }
+    /// Text the source block was last measured for — the source stays fixed
+    /// while a reply streams, so refits never re-measure it.
+    private var measuredSourceText = ""
     private let sourceSpeakButton = Theme.iconButton(symbol: "speaker.wave.2")
     private let sourceCaption = NSTextField(labelWithString: "原文")
     private let sourcePhoneticLabel = NSTextField(labelWithString: "")
@@ -64,6 +82,37 @@ final class ResultPanelController: NSObject {
     var onQuickAction: ((QuickAction) -> Void)?
     /// QR chip: generates a code for the captured source text (utils-5).
     var onGenerateQR: (() -> Void)?
+    /// Follow-up question submitted (Enter or 发送). The panel has already
+    /// appended the question and entered its busy state; AppDelegate answers
+    /// via `showFollowUpPreview` / `showFollowUpAnswer` / `showFollowUpError`.
+    var onFollowUp: ((String) -> Void)?
+    /// Fired on every dismissal, so AppDelegate can cancel an in-flight
+    /// follow-up request (the panel has no other teardown hook).
+    var onDismissed: (() -> Void)?
+
+    // Follow-up ("继续追问") section: a question field at the bottom of the
+    // result state plus a transcript block showing every question/answer.
+    private let followUpScroll = NSScrollView()
+    private let followUpTranscriptLabel = NSTextField(wrappingLabelWithString: "")
+    private var followUpHeightConstraint: NSLayoutConstraint?
+    /// Transcript cap: past a few rounds the Q&A log scrolls instead of
+    /// pushing the result off the top of the panel.
+    private static let followUpMaxBlockHeight: CGFloat = 220
+    private let followUpSpinner = NSProgressIndicator()
+    private let followUpStatusLabel = NSTextField(labelWithString: "正在回答…")
+    private let followUpLoadingRow = NSStackView()
+    private let followUpErrorLabel = NSTextField(wrappingLabelWithString: "")
+    private let followUpField = ResultFollowUpField()
+    private let followUpSendButton = NSButton(title: "发送", target: nil, action: nil)
+    private let followUpInputRow = NSStackView()
+    private struct FollowUpRound {
+        let question: String
+        var answer: String
+    }
+    private var followUpRounds: [FollowUpRound] = []
+    private var followUpBusy = false
+    private var followUpPreviewWorkItem: DispatchWorkItem?
+    private var lastFollowUpPreview = ""
 
     private var replaceText: String?
     private var globalMonitors: [Any] = []
@@ -72,9 +121,9 @@ final class ResultPanelController: NSObject {
     private let panelWidth: CGFloat = 380
 
     override init() {
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: 120),
-                        styleMask: [.borderless, .nonactivatingPanel],
-                        backing: .buffered, defer: false)
+        panel = ResultPanel(contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: 120),
+                            styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
         super.init()
         panel.isFloatingPanel = true
         panel.level = .floating
@@ -109,6 +158,10 @@ final class ResultPanelController: NSObject {
     func showLoading(near point: NSPoint, mode: TranslateMode, onDismiss: @escaping () -> Void) {
         self.onDismiss = onDismiss
         cancelAutoDismiss()
+        // The capture runs after this call: never show the previous flow's
+        // source while the new one is still being captured.
+        sourceText = ""
+        resetFollowUp()
         statusLabel.stringValue = mode == .translate ? "正在翻译…" : "正在纠正并翻译…"
         // Chips show DURING loading too (utils-3 follow-up): the actions are
         // visible the moment the panel appears, and clicking one cancels the
@@ -168,6 +221,7 @@ final class ResultPanelController: NSObject {
 
     func showResult(_ result: GrammarResult, replaceEnabled: Bool) {
         cancelStreamPreview()
+        resetFollowUp()
         // A copy click schedules an auto-dismiss; a late result (e.g. the
         // stream's final frame) must not be torn down by it.
         cancelAutoDismiss()
@@ -209,6 +263,7 @@ final class ResultPanelController: NSObject {
     /// it must present itself near the cursor or the action looks dead.
     func showQuickLoading(actionName: String, near point: NSPoint? = nil) {
         cancelAutoDismiss()
+        resetFollowUp()
         statusLabel.stringValue = "正在\(actionName)…"
         rebuildQuickActionButtons()
         setState(.loading)
@@ -223,6 +278,7 @@ final class ResultPanelController: NSObject {
     /// same replace / copy affordances as the grammar result.
     func showQuickResult(title: String, text: String, replaceEnabled: Bool) {
         cancelStreamPreview()
+        resetFollowUp()
         cancelAutoDismiss()
         correctedLabel.stringValue = ""
         translationCaption.stringValue = title
@@ -243,6 +299,169 @@ final class ResultPanelController: NSObject {
         refit()
     }
 
+    // MARK: - Follow-ups ("继续追问")
+
+    /// Streamed preview of the pending follow-up answer.
+    func showFollowUpPreview(_ text: String) {
+        guard followUpBusy else { return }
+        lastFollowUpPreview = text
+        guard followUpPreviewWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.followUpPreviewWorkItem = nil
+            self.applyFollowUpPreview()
+        }
+        followUpPreviewWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.streamRefitInterval, execute: work)
+    }
+
+    private func applyFollowUpPreview() {
+        guard followUpBusy, !followUpRounds.isEmpty else { return }
+        followUpRounds[followUpRounds.count - 1].answer = lastFollowUpPreview
+        refreshFollowUp()
+        if panel.isVisible { refit(preserveMainScrolls: true) }
+    }
+
+    /// Final answer for the pending question.
+    func showFollowUpAnswer(_ text: String) {
+        cancelFollowUpPreview()
+        guard followUpBusy, !followUpRounds.isEmpty else { return }
+        followUpBusy = false
+        followUpSendButton.isEnabled = true
+        followUpRounds[followUpRounds.count - 1].answer = text
+        refreshFollowUp()
+        if panel.isVisible { refit(preserveMainScrolls: true) }
+    }
+
+    /// Follow-up failed: the pending question goes back into the field so it
+    /// can be retried without retyping. This also drops any half-streamed
+    /// preview text — it is not a finished answer and must not stay in the
+    /// transcript as if it were one.
+    func showFollowUpError(_ message: String) {
+        cancelFollowUpPreview()
+        // A late error from a superseded request (or after the answer already
+        // landed) must not touch the transcript or panel state.
+        guard followUpBusy else { return }
+        followUpBusy = false
+        followUpSendButton.isEnabled = true
+        followUpErrorLabel.stringValue = message
+        if let last = followUpRounds.last {
+            followUpRounds.removeLast()
+            if followUpField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                followUpField.stringValue = last.question
+            }
+        }
+        refreshFollowUp()
+        if panel.isVisible { refit(preserveMainScrolls: true) }
+    }
+
+    /// Fresh result context: drops the transcript, restores the field and
+    /// cancels any half-streamed preview. Called whenever a main flow starts
+    /// or replaces the result.
+    private func resetFollowUp() {
+        cancelFollowUpPreview()
+        releaseKeyFocus()
+        followUpRounds = []
+        followUpBusy = false
+        lastFollowUpPreview = ""
+        followUpField.stringValue = ""
+        followUpSendButton.isEnabled = true
+        followUpErrorLabel.stringValue = ""
+        refreshFollowUp()
+    }
+
+    /// Typing a follow-up keys this borderless panel (so the field can accept
+    /// keystrokes). Ending that interaction must hand key status back — a
+    /// hidden or superseded panel left keyed would keep eating keystrokes.
+    private func releaseKeyFocus() {
+        guard panel.isKeyWindow else { return }
+        panel.makeFirstResponder(nil)
+        panel.resignKey()
+    }
+
+    private func cancelFollowUpPreview() {
+        followUpPreviewWorkItem?.cancel()
+        followUpPreviewWorkItem = nil
+        lastFollowUpPreview = ""
+    }
+
+    private func refreshFollowUp() {
+        updateFollowUpTranscript()
+        applyFollowUpVisibility()
+        updateFollowUpBlock()
+    }
+
+    private func applyFollowUpVisibility() {
+        let inResult = currentState == .result
+        followUpScroll.isHidden = !(inResult && !followUpRounds.isEmpty)
+        // Once tokens stream in, the growing answer itself is the progress
+        // indicator; keeping the spinner row would make the panel shrink
+        // by that row's height the moment the final answer lands.
+        let hasAnswerText = followUpRounds.last.map {
+            !$0.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        } ?? false
+        followUpLoadingRow.isHidden = !(inResult && followUpBusy && !hasAnswerText)
+        followUpErrorLabel.isHidden =
+            !(inResult && !followUpErrorLabel.stringValue.isEmpty)
+        followUpInputRow.isHidden = !inResult
+    }
+
+    private func updateFollowUpTranscript() {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 2
+        paragraph.paragraphSpacing = 6
+        let prefixFont = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        let questionFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+        let answerFont = NSFont.systemFont(ofSize: 13)
+        let builder = NSMutableAttributedString()
+        for (index, round) in followUpRounds.enumerated() {
+            if index > 0 {
+                builder.append(NSAttributedString(string: "\n", attributes: [
+                    .font: answerFont, .paragraphStyle: paragraph,
+                ]))
+            }
+            builder.append(NSAttributedString(string: "追问：", attributes: [
+                .font: prefixFont,
+                .foregroundColor: Theme.accent,
+                .paragraphStyle: paragraph,
+            ]))
+            builder.append(NSAttributedString(string: round.question, attributes: [
+                .font: questionFont,
+                .foregroundColor: NSColor.labelColor,
+                .paragraphStyle: paragraph,
+            ]))
+            if !round.answer.isEmpty {
+                builder.append(NSAttributedString(string: "\n" + round.answer, attributes: [
+                    .font: answerFont,
+                    .foregroundColor: NSColor.labelColor,
+                    .paragraphStyle: paragraph,
+                ]))
+            }
+        }
+        followUpTranscriptLabel.attributedStringValue = builder
+    }
+
+    @objc private func followUpSubmitted() {
+        submitFollowUp()
+    }
+
+    @objc private func followUpSendClicked() {
+        submitFollowUp()
+    }
+
+    private func submitFollowUp() {
+        let question = followUpField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard currentState == .result, !question.isEmpty, !followUpBusy else { return }
+        followUpField.stringValue = ""
+        followUpErrorLabel.stringValue = ""
+        followUpBusy = true
+        followUpSendButton.isEnabled = false
+        followUpRounds.append(FollowUpRound(question: question, answer: ""))
+        refreshFollowUp()
+        if panel.isVisible { refit(preserveMainScrolls: true) }
+        onFollowUp?(question)
+    }
+
     func showError(_ message: String) {
         cancelStreamPreview()
         cancelAutoDismiss()
@@ -260,20 +479,25 @@ final class ResultPanelController: NSObject {
 
     func dismiss() {
         cancelStreamPreview()
+        cancelFollowUpPreview()
         cancelAutoDismiss()
         removeDismissMonitors()
         hideTooltip()
+        releaseKeyFocus()
         // The panel is the only stop control — never leave a voice talking to
         // a dismissed panel.
         SpeechService.shared.stop()
         panel.orderOut(nil)
         onDismiss?()
         onDismiss = nil
+        onDismissed?()
     }
 
     // MARK: - Layout & states
 
     private enum PanelState { case loading, error, result }
+
+    private var currentState: PanelState = .loading
 
     private func buildLayout(in view: NSView) {
         spinner.style = .spinning
@@ -299,8 +523,29 @@ final class ResultPanelController: NSObject {
             label.translatesAutoresizingMaskIntoConstraints = true
             label.autoresizingMask = []
         }
-        for (scroll, label) in [(correctedScroll, correctedLabel),
-                                (translationScroll, translationLabel)] {
+        sourceTextLabel.font = .systemFont(ofSize: 12)
+        sourceTextLabel.textColor = .secondaryLabelColor
+        sourceTextLabel.isSelectable = true
+        sourceTextLabel.lineBreakMode = .byWordWrapping
+        sourceTextLabel.preferredMaxLayoutWidth = panelWidth - 32
+        sourceTextLabel.maximumNumberOfLines = 0
+        sourceTextLabel.translatesAutoresizingMaskIntoConstraints = true
+        sourceTextLabel.autoresizingMask = []
+        sourceTextLabel.stringValue = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        followUpTranscriptLabel.font = .systemFont(ofSize: 13)
+        // Not selectable: a selectable NSTextField hands itself to the shared
+        // field editor on click, which flattens the attributed styling (accent
+        // "追问：" prefix, question/answer type scale) and keys the panel.
+        followUpTranscriptLabel.isSelectable = false
+        followUpTranscriptLabel.lineBreakMode = .byWordWrapping
+        followUpTranscriptLabel.preferredMaxLayoutWidth = panelWidth - 32
+        followUpTranscriptLabel.maximumNumberOfLines = 0
+        followUpTranscriptLabel.translatesAutoresizingMaskIntoConstraints = true
+        followUpTranscriptLabel.autoresizingMask = []
+        for (scroll, label) in [(sourceScroll, sourceTextLabel),
+                                (correctedScroll, correctedLabel),
+                                (translationScroll, translationLabel),
+                                (followUpScroll, followUpTranscriptLabel)] {
             scroll.borderType = .noBorder
             scroll.drawsBackground = false
             scroll.hasVerticalScroller = true
@@ -309,6 +554,57 @@ final class ResultPanelController: NSObject {
             scroll.translatesAutoresizingMaskIntoConstraints = false
             scroll.documentView = label
         }
+        followUpScroll.isHidden = true
+
+        followUpErrorLabel.font = .systemFont(ofSize: 12)
+        followUpErrorLabel.textColor = .systemRed
+        followUpErrorLabel.lineBreakMode = .byWordWrapping
+        followUpErrorLabel.preferredMaxLayoutWidth = panelWidth - 32
+        followUpErrorLabel.isHidden = true
+
+        followUpSpinner.style = .spinning
+        followUpSpinner.controlSize = .small
+        followUpSpinner.startAnimation(nil)
+        followUpStatusLabel.font = .systemFont(ofSize: 11)
+        followUpStatusLabel.textColor = .secondaryLabelColor
+        followUpLoadingRow.orientation = .horizontal
+        followUpLoadingRow.alignment = .centerY
+        followUpLoadingRow.spacing = 6
+        followUpLoadingRow.addArrangedSubview(followUpSpinner)
+        followUpLoadingRow.addArrangedSubview(followUpStatusLabel)
+        followUpLoadingRow.isHidden = true
+
+        followUpField.placeholderString = "继续追问…"
+        followUpField.font = .systemFont(ofSize: 12)
+        followUpField.controlSize = .small
+        followUpField.isEditable = true
+        followUpField.isSelectable = true
+        followUpField.isBezeled = true
+        followUpField.bezelStyle = .roundedBezel
+        followUpField.drawsBackground = true
+        followUpField.backgroundColor = .textBackgroundColor
+        followUpField.usesSingleLineMode = true
+        followUpField.target = self
+        followUpField.action = #selector(followUpSubmitted)
+        followUpField.cell?.sendsActionOnEndEditing = false
+        followUpField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        followUpField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        followUpField.setAccessibilityLabel("继续追问")
+        followUpSendButton.bezelStyle = .rounded
+        followUpSendButton.controlSize = .small
+        followUpSendButton.font = .systemFont(ofSize: 12)
+        followUpSendButton.target = self
+        followUpSendButton.action = #selector(followUpSendClicked)
+        followUpSendButton.setContentHuggingPriority(.required, for: .horizontal)
+        followUpSendButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        addHoverTooltip(to: followUpSendButton) { "发送追问（回车）" }
+        followUpInputRow.orientation = .horizontal
+        followUpInputRow.alignment = .centerY
+        followUpInputRow.spacing = 8
+        followUpInputRow.distribution = .fill
+        followUpInputRow.addArrangedSubview(followUpField)
+        followUpInputRow.addArrangedSubview(followUpSendButton)
+        followUpInputRow.isHidden = true
 
         configureActionButton(replaceButton, action: #selector(replaceClicked))
         configureActionButton(copyButton, action: #selector(copyClicked))
@@ -373,24 +669,38 @@ final class ResultPanelController: NSObject {
         sourceRow.widthAnchor.constraint(lessThanOrEqualToConstant: panelWidth - 32)
             .isActive = true
 
+        let sourceBlockHeight = sourceScroll.heightAnchor.constraint(equalToConstant: 0)
         let blockHeight = correctedScroll.heightAnchor.constraint(equalToConstant: 0)
         let translationBlockHeight = translationScroll.heightAnchor.constraint(equalToConstant: 0)
+        let followUpBlockHeight = followUpScroll.heightAnchor.constraint(equalToConstant: 0)
+        sourceHeightConstraint = sourceBlockHeight
         correctedHeightConstraint = blockHeight
         translationHeightConstraint = translationBlockHeight
+        followUpHeightConstraint = followUpBlockHeight
         NSLayoutConstraint.activate([
+            sourceScroll.widthAnchor.constraint(equalToConstant: panelWidth - 32),
             correctedScroll.widthAnchor.constraint(equalToConstant: panelWidth - 32),
             translationScroll.widthAnchor.constraint(equalToConstant: panelWidth - 32),
+            followUpScroll.widthAnchor.constraint(equalToConstant: panelWidth - 32),
+            followUpInputRow.widthAnchor.constraint(equalToConstant: panelWidth - 32),
+            sourceBlockHeight,
             blockHeight,
             translationBlockHeight,
+            followUpBlockHeight,
         ])
 
         stack.addArrangedSubview(loadingRow)
         stack.addArrangedSubview(sourceRow)
+        stack.addArrangedSubview(sourceScroll)
         stack.addArrangedSubview(errorLabel)
         stack.addArrangedSubview(correctedCaption)
         stack.addArrangedSubview(correctedScroll)
         stack.addArrangedSubview(translationCaption)
         stack.addArrangedSubview(translationScroll)
+        stack.addArrangedSubview(followUpScroll)
+        stack.addArrangedSubview(followUpLoadingRow)
+        stack.addArrangedSubview(followUpErrorLabel)
+        stack.addArrangedSubview(followUpInputRow)
         stack.addArrangedSubview(actionsRow)
         stack.addArrangedSubview(buttonsRow)
     }
@@ -435,10 +745,22 @@ final class ResultPanelController: NSObject {
     }
 
     private func setState(_ state: PanelState) {
+        currentState = state
+        applyStateVisibility()
+    }
+
+    /// Shows/hides each block for `currentState`. The source block follows
+    /// only whether a captured source exists: it shows up as soon as the
+    /// selection is captured (loading/streaming/result alike) so the user can
+    /// read the original here instead of looking back at the covered selection.
+    private func applyStateVisibility() {
+        let state = currentState
+        let hasSource = !sourceTextLabel.stringValue.isEmpty
         let loading = stack.arrangedSubviews.count > 0 ? stack.arrangedSubviews[0] : nil
         let buttons = stack.arrangedSubviews.last
         loading?.isHidden = state != .loading
-        sourceRow.isHidden = state != .result || sourceText.isEmpty
+        sourceRow.isHidden = !hasSource
+        sourceScroll.isHidden = !hasSource
         errorLabel.isHidden = state != .error
         correctedCaption.isHidden = state != .result || correctedLabel.stringValue.isEmpty
         correctedLabel.isHidden = state != .result || correctedLabel.stringValue.isEmpty
@@ -450,14 +772,20 @@ final class ResultPanelController: NSObject {
         // them) — the panel must show its action options immediately.
         actionsRow.isHidden = state == .error
         buttons?.isHidden = state == .loading
+        applyFollowUpVisibility()
     }
 
-    private func refit() {
+    private func refit(preserveMainScrolls: Bool = false) {
         hideTooltip()
         updateResultBlocks()
+        fitBlocksToScreen()
         panel.setContentSize(NSSize(width: panelWidth, height: stack.fittingSize.height))
         panel.contentView?.needsLayout = true
-        scrollResultBlocksToTop()
+        panel.contentView?.layoutSubtreeIfNeeded()
+        if !preserveMainScrolls {
+            scrollMainBlocksToTop()
+        }
+        scrollFollowUpToBottom()
         // The origin stays fixed while the height grows: re-clamp vertically
         // so a tall result (arriving after the panel was positioned) never
         // crosses the top of the screen.
@@ -472,12 +800,75 @@ final class ResultPanelController: NSObject {
         }
     }
 
+    /// With 原文 + 纠正后 + 翻译 + 追问记录 all at their caps the stack can
+    /// grow taller than the screen, pushing the top (原文) off-screen and
+    /// letting the origin clamp park the panel half outside the visible frame.
+    /// Shrink the scroll viewports (the labels keep their full document height,
+    /// so the hidden text stays scrollable) until the panel fits.
+    private func fitBlocksToScreen() {
+        let screen = panel.screen ?? screenContaining(panel.frame.origin) ?? NSScreen.main
+        let visibleHeight = screen?.visibleFrame.height ?? 900
+        let maxHeight = max(200, visibleHeight - 20)
+        var overflow = stack.fittingSize.height - maxHeight
+        guard overflow > 0 else { return }
+        // Shrink the newest / least-primary blocks first.
+        let blocks: [(NSScrollView, NSLayoutConstraint?, CGFloat)] = [
+            (followUpScroll, followUpHeightConstraint, 44),
+            (translationScroll, translationHeightConstraint, 44),
+            (correctedScroll, correctedHeightConstraint, 44),
+            (sourceScroll, sourceHeightConstraint, 36),
+        ]
+        for (scroll, constraint, minimum) in blocks where !scroll.isHidden {
+            guard overflow > 0, let constraint else { continue }
+            let reducible = max(0, constraint.constant - minimum)
+            let cut = min(overflow, reducible)
+            constraint.constant -= cut
+            overflow -= cut
+        }
+        // Pathological tiny screen: let viewports collapse completely rather
+        // than leave the panel hanging off-screen.
+        if overflow > 0 {
+            for (scroll, constraint, _) in blocks where !scroll.isHidden {
+                guard overflow > 0, let constraint else { continue }
+                let cut = min(overflow, constraint.constant)
+                constraint.constant -= cut
+                overflow -= cut
+            }
+        }
+    }
+
     /// Sizes each result block: the label (document view) gets its FULL text
     /// height so everything is scrollable, while the viewport is capped so a
     /// long translation never grows the panel off-screen.
     private func updateResultBlocks() {
+        updateSourceBlock()
+        updateFollowUpBlock()
         updateBlock(label: correctedLabel, constraint: correctedHeightConstraint)
         updateBlock(label: translationLabel, constraint: translationHeightConstraint)
+    }
+
+    private func updateFollowUpBlock() {
+        let width = panelWidth - 32
+        followUpTranscriptLabel.preferredMaxLayoutWidth = width
+        let hasText = followUpTranscriptLabel.attributedStringValue.length > 0
+        let contentHeight = hasText
+            ? ceil(followUpTranscriptLabel.intrinsicContentSize.height) : 0
+        followUpHeightConstraint?.constant = min(contentHeight, Self.followUpMaxBlockHeight)
+        followUpTranscriptLabel.frame = NSRect(x: 0, y: 0, width: width, height: contentHeight)
+    }
+
+    /// The source text stays fixed while a reply streams, so it is measured
+    /// only when it changes instead of on every stream-preview refit.
+    private func updateSourceBlock() {
+        let width = panelWidth - 32
+        let text = sourceTextLabel.stringValue
+        guard text != measuredSourceText else { return }
+        measuredSourceText = text
+        sourceTextLabel.preferredMaxLayoutWidth = width
+        let contentHeight = text.isEmpty
+            ? 0 : ceil(sourceTextLabel.intrinsicContentSize.height)
+        sourceHeightConstraint?.constant = min(contentHeight, Self.sourceMaxBlockHeight)
+        sourceTextLabel.frame = NSRect(x: 0, y: 0, width: width, height: contentHeight)
     }
 
     private func updateBlock(label: NSTextField, constraint: NSLayoutConstraint?) {
@@ -490,12 +881,26 @@ final class ResultPanelController: NSObject {
     }
 
     /// New content always reads from its first line (the labels are flipped,
-    /// so zero is the top).
-    private func scrollResultBlocksToTop() {
-        for scroll in [correctedScroll, translationScroll] {
+    /// so zero is the top). Follow-up updates leave the main blocks where the
+    /// user scrolled them and only keep the transcript pinned to its newest
+    /// round.
+    private func scrollMainBlocksToTop() {
+        for scroll in [sourceScroll, correctedScroll, translationScroll] {
             scroll.contentView.scroll(to: .zero)
             scroll.reflectScrolledClipView(scroll.contentView)
         }
+    }
+
+    /// The transcript is flipped (0 = top), so the newest round is at the
+    /// bottom: scroll to `contentHeight - clipHeight`. Scrolling to the raw
+    /// document height overshot the viewport and left the whole transcript
+    /// blank. The scroll is clamped so the view stays at 0 while it fits.
+    private func scrollFollowUpToBottom() {
+        let clipHeight = followUpScroll.contentView.bounds.height
+        let contentHeight = followUpTranscriptLabel.frame.height
+        let bottom = max(0, contentHeight - clipHeight)
+        followUpScroll.contentView.scroll(to: NSPoint(x: 0, y: bottom))
+        followUpScroll.reflectScrolledClipView(followUpScroll.contentView)
     }
 
     private func present(near point: NSPoint) {
@@ -608,6 +1013,18 @@ final class ResultPanelController: NSObject {
         guard let text = replaceText, !text.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        if panel.isKeyWindow {
+            // A typed follow-up made this panel the key window: drop key
+            // status FIRST and give the system a beat to restore the target
+            // app's window, or the synthetic ⌘V would land in the panel.
+            panel.orderOut(nil)
+            panel.resignKey()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.postCommandV()
+                self?.dismiss()
+            }
+            return
+        }
         // Small delay so the target app regains paste readiness after panel interaction.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
             self?.postCommandV()
@@ -770,6 +1187,27 @@ final class ResultPanelController: NSObject {
         tooltipLabel = label
         tooltipPanel = created
         return created
+    }
+}
+
+/// Borderless panels cannot become key by default, and without key status the
+/// follow-up field never receives keystrokes. `.nonactivatingPanel` still
+/// applies: the panel takes keys without activating the app, so the selection's
+/// app stays frontmost and paste-back keeps landing there.
+private final class ResultPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Follow-up question field: a click must pull keyboard focus into this
+/// non-activating panel (borderless panels do not do that on their own).
+private final class ResultFollowUpField: NSTextField {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeKey()
+        window?.makeFirstResponder(self)
+        super.mouseDown(with: event)
     }
 }
 

@@ -108,8 +108,23 @@ nonisolated enum CleanerSafety {
 
     /// Depth is depth: `~/Library/Caches/<id>` sits one level below a
     /// protected root, so it counts as a safe hotspot even though it is only
-    /// 4 segments deep. Everything else needs 5+ segments.
-    private static var shortcuts: [String] { [home + "/Library/Caches/"] }
+    /// 4 segments deep. The standard user folders are hotspots for the same
+    /// reason — files sitting DIRECTLY in Desktop / Documents / Downloads /
+    /// Pictures / Movies / Music are ordinary user data, and the old 5-segment
+    /// floor rejected every one of them ("未通过安全检查"). Everything else
+    /// still needs 5+ segments.
+    private static var shortcuts: [String] {
+        [
+            home + "/Library/Caches/",
+            home + "/Desktop/",
+            home + "/Documents/",
+            home + "/Downloads/",
+            home + "/Pictures/",
+            home + "/Movies/",
+            home + "/Music/",
+            home + "/Public/",
+        ]
+    }
 
     // MARK: - Validation
 
@@ -171,6 +186,25 @@ nonisolated enum CleanerSafety {
             guard depth >= 4, path.hasSuffix(".app") else { return false }
         } else if shortcuts.contains(where: { path.hasPrefix($0) }) {
             guard depth >= 4 else { return false }
+            // A direct child of a standard user folder must be a plain file:
+            // a folder sitting right on the Desktop (a project, an app
+            // folder) stays protected, deeper descendants keep the normal
+            // 5-segment rule.
+            let isDirectChildOfUserFolder = ["Desktop", "Documents", "Downloads",
+                                             "Pictures", "Movies", "Music", "Public"].contains {
+                standardized.deletingLastPathComponent().path == home + "/" + $0
+            }
+            if isDirectChildOfUserFolder {
+                guard (try? standardized.resourceValues(forKeys: [.isRegularFileKey]))?
+                    .isRegularFile == true else { return false }
+            }
+        } else if path.hasPrefix(home + "/"),
+                  depth == home.split(separator: "/").count + 1 {
+            // A plain FILE sitting directly in the home folder (the duplicate
+            // finder can surface ~/report copy.pdf): top-level FOLDERS such as
+            // ~/Projects stay off-limits, plain files are ordinary user data.
+            guard (try? standardized.resourceValues(forKeys: [.isRegularFileKey]))?
+                .isRegularFile == true else { return false }
         } else {
             guard depth >= 5 else { return false }
         }

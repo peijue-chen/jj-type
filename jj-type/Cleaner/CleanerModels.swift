@@ -15,6 +15,7 @@ import Foundation
 nonisolated enum CleanCategory: String, CaseIterable {
     case smart
     case largeFiles
+    case duplicates
     case uninstaller
     case privacy
     case trash
@@ -23,6 +24,7 @@ nonisolated enum CleanCategory: String, CaseIterable {
         switch self {
         case .smart: return "智能清理"
         case .largeFiles: return "大文件"
+        case .duplicates: return "重复文件"
         case .uninstaller: return "应用卸载"
         case .privacy: return "隐私清理"
         case .trash: return "废纸篓"
@@ -33,6 +35,7 @@ nonisolated enum CleanCategory: String, CaseIterable {
         switch self {
         case .smart: return "缓存、日志、Xcode 派生数据与旧备份"
         case .largeFiles: return "按体积与最后访问时间找出占空间的文件"
+        case .duplicates: return "按内容比对，找出完全相同的多个副本"
         case .uninstaller: return "卸载应用并清理关联的偏好与缓存"
         case .privacy: return "浏览器缓存与历史记录"
         case .trash: return "查看并清空废纸篓"
@@ -46,13 +49,14 @@ nonisolated enum CleanCategory: String, CaseIterable {
         case .uninstaller: return "xmark.app.fill"
         case .smart: return "sparkles"
         case .largeFiles: return "externaldrive.fill"
+        case .duplicates: return "doc.on.doc.fill"
         case .privacy: return "hand.raised.fill"
         case .trash: return "trash.fill"
         }
     }
 
     /// Sidebar / card gradient. Every category gets its own hue so the
-    /// sidebar reads as five distinct places instead of one long violet list
+    /// sidebar reads as distinct places instead of one long violet list
     /// (the CleanMyMac look), while `smart` keeps the brand violet.
     @MainActor var colors: [NSColor] {
         switch self {
@@ -61,6 +65,9 @@ nonisolated enum CleanCategory: String, CaseIterable {
         case .largeFiles:
             return [NSColor(srgbRed: 0.22, green: 0.60, blue: 0.98, alpha: 1),
                     NSColor(srgbRed: 0.15, green: 0.78, blue: 0.85, alpha: 1)]
+        case .duplicates:
+            return [NSColor(srgbRed: 0.88, green: 0.36, blue: 0.72, alpha: 1),
+                    NSColor(srgbRed: 0.56, green: 0.34, blue: 0.94, alpha: 1)]
         case .uninstaller:
             return [NSColor(srgbRed: 0.98, green: 0.55, blue: 0.22, alpha: 1),
                     NSColor(srgbRed: 0.95, green: 0.32, blue: 0.42, alpha: 1)]
@@ -357,6 +364,39 @@ nonisolated struct SmartScanResult {
 
 nonisolated struct LargeFilesScanResult {
     var items: [CleanItem]
+    var truncated: Bool
+    var scannedCount: Int
+}
+
+// MARK: - Duplicates
+
+/// One set of byte-identical files. Every item carries the same policy
+/// (`.trash`) and the same byte size; the page guarantees at least one copy
+/// stays unchecked so a group can never be deleted completely.
+nonisolated struct DuplicateGroup: Identifiable {
+    let id: UUID
+    let byteSize: Int64
+    var items: [CleanItem]
+
+    init(id: UUID = UUID(), byteSize: Int64, items: [CleanItem]) {
+        self.id = id
+        self.byteSize = byteSize
+        self.items = items
+    }
+
+    var displayName: String { items.first?.displayName ?? "" }
+    var selectedItems: [CleanItem] { items.filter(\.isSelected) }
+    var selectedSize: Int64 { selectedItems.reduce(0) { $0 + $1.byteSize } }
+    /// Space freed when one copy is kept and every other copy is removed.
+    var reclaimableIfKeepOne: Int64 { byteSize * Int64(max(0, items.count - 1)) }
+}
+
+nonisolated struct DuplicatesScanResult {
+    /// Sorted by reclaimable space, capped by the scanner (`truncated` true
+    /// when more groups existed than are shown).
+    var groups: [DuplicateGroup]
+    var totalGroups: Int
+    var totalReclaimable: Int64
     var truncated: Bool
     var scannedCount: Int
 }

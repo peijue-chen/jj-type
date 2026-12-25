@@ -21,6 +21,7 @@ enum ScanOutput {
     case empty
     case smart(SmartScanResult)
     case largeFiles(LargeFilesScanResult)
+    case duplicates(DuplicatesScanResult)
     case uninstaller(UninstallerScanResult)
     case privacy(PrivacyScanResult)
     case trash(TrashScanResult)
@@ -46,6 +47,8 @@ enum CleanerPages {
             return CleanerSmartPage(presenter: presenter)
         case .largeFiles:
             return CleanerLargeFilesPage(presenter: presenter)
+        case .duplicates:
+            return CleanerDuplicatesPage(presenter: presenter)
         case .uninstaller:
             return CleanerUninstallerPage(presenter: presenter)
         case .privacy:

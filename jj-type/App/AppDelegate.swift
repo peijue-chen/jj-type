@@ -45,6 +45,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Source text of the last successful ⌥+E capture — the input for the
     /// result panel's AI quick actions.
     private var lastCapturedSourceText: String?
+    /// Context for the result panel's follow-up conversation: the source and
+    /// displayed result of the current flow, plus the Q&A accumulated for it.
+    private var followUpContext: (source: String, result: String)?
+    private var followUpHistory: [AIClient.Message] = []
+    private var followUpTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         FinderTerminal.note("didFinishLaunching frontmost="
@@ -55,6 +60,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         resultPanel?.onGenerateQR = { [weak self] in
             self?.generateQRFromSelection()
+        }
+        resultPanel?.onFollowUp = { [weak self] question in
+            self?.runFollowUp(question)
+        }
+        resultPanel?.onDismissed = { [weak self] in
+            self?.followUpTask?.cancel()
+            self?.followUpTask = nil
         }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -1476,6 +1488,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     panel.showError("AI 返回异常（未包含有效结果，可能被截断），请重试")
                     return
                 }
+                beginFollowUpContext(source: text,
+                                     result: Self.followUpResultContext(source: text, result: result))
                 panel.showResult(result, replaceEnabled: AccessibilityPermission.isGranted)
                 let stored = result.translation.isEmpty ? result.corrected : result.translation
                 recordTranslation(input: text, output: stored)
@@ -1699,6 +1713,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         panel.showError("AI 返回为空（可能被截断），请重试或更换模型")
                     } else {
                         DiagnosticLog.note("quick[\(action.name)] showing result \(translated.count) chars")
+                        beginFollowUpContext(source: source, result: translated)
                         panel.showQuickResult(title: action.name, text: translated,
                                               replaceEnabled: AccessibilityPermission.isGranted)
                         // The 翻译 chip is a real translation: it belongs in the
@@ -1743,6 +1758,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     panel.showError("AI 返回为空（可能被截断），请重试或更换模型")
                 } else {
                     DiagnosticLog.note("quick[\(action.name)] showing result \(cleaned.count) chars")
+                    beginFollowUpContext(source: source, result: cleaned)
                     panel.showQuickResult(title: action.name, text: cleaned,
                                           replaceEnabled: AccessibilityPermission.isGranted)
                 }
@@ -1750,6 +1766,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard !Task.isCancelled else { return }
                 DiagnosticLog.note("quick[\(action.name)] error: \(error.localizedDescription)")
                 panel.showError(Self.errorMessage(for: error))
+            }
+        }
+    }
+
+    // MARK: - Result panel follow-ups
+
+    private static let followUpSystemPrompt = """
+    You are a helpful assistant answering follow-up questions about a text and \
+    the AI result produced from it. Use the original text and the result below \
+    as context. Answer the user's question directly and concisely in the same \
+    language as the question. Output plain text only — no explanations, no \
+    markdown fences, no JSON.
+    """
+
+    /// The grammar pipeline's result as follow-up context, labelled the way
+    /// the panel displays it (a "correction" identical to the source is noise).
+    private static func followUpResultContext(source: String,
+                                              result: GrammarResult) -> String {
+        let trimmedSource = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let corrected = result.corrected.trimmingCharacters(in: .whitespacesAndNewlines)
+        let translation = result.translation.trimmingCharacters(in: .whitespacesAndNewlines)
+        var parts: [String] = []
+        if !corrected.isEmpty, corrected != trimmedSource {
+            parts.append("纠正后：\n\(corrected)")
+        }
+        if !translation.isEmpty {
+            parts.append("翻译：\n\(translation)")
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    /// Snapshots a freshly shown result as follow-up context and starts a new
+    /// conversation (a still-running follow-up belongs to the prior result).
+    private func beginFollowUpContext(source: String, result: String) {
+        followUpTask?.cancel()
+        followUpTask = nil
+        followUpContext = (source, result)
+        followUpHistory = []
+    }
+
+    private func runFollowUp(_ question: String) {
+        guard let panel = resultPanel else { return }
+        guard let context = followUpContext else {
+            panel.showFollowUpError("当前结果已失效，请重新划词翻译")
+            return
+        }
+        guard let provider = settingsStore.activeProvider else {
+            panel.showFollowUpError("尚未选择当前使用的 AI 服务，请在菜单栏图标或设置… 中选择")
+            return
+        }
+        guard let apiKey = KeychainStore.loadAPIKey(for: provider.id), !apiKey.isEmpty else {
+            panel.showFollowUpError("该服务未配置 API Key，请在设置中填写")
+            return
+        }
+        var system = Self.followUpSystemPrompt
+        let source = context.source.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !source.isEmpty {
+            system += "\n\nOriginal text:\n\"\"\"\n\(source)\n\"\"\""
+        }
+        system += "\n\nResult:\n\"\"\"\n\(context.result)\n\"\"\""
+        var messages: [AIClient.Message] = [AIClient.Message(role: "system", content: system)]
+        messages.append(contentsOf: followUpHistory)
+        messages.append(AIClient.Message(role: "user", content: question))
+        followUpTask?.cancel()
+        DiagnosticLog.note("followup start provider=\(provider.model) q=\(question.prefix(40))")
+        followUpTask = Task { [aiClient, panel] in
+            do {
+                let reply = try await aiClient.stream(provider: provider, apiKey: apiKey,
+                                                      messages: messages,
+                                                      jsonMode: false) { preview in
+                    guard !Task.isCancelled else { return }
+                    panel.showFollowUpPreview(preview)
+                }
+                guard !Task.isCancelled else { return }
+                let cleaned = PromptBuilder.extractPlainText(reply)
+                guard !cleaned.isEmpty else {
+                    DiagnosticLog.note("followup empty reply")
+                    panel.showFollowUpError("AI 返回为空（可能被截断），请重试或更换模型")
+                    return
+                }
+                DiagnosticLog.note("followup ✓ \(cleaned.count) chars")
+                followUpHistory.append(AIClient.Message(role: "user", content: question))
+                followUpHistory.append(AIClient.Message(role: "assistant", content: cleaned))
+                panel.showFollowUpAnswer(cleaned)
+            } catch {
+                guard !Task.isCancelled else { return }
+                DiagnosticLog.note("followup error: \(error.localizedDescription)")
+                panel.showFollowUpError(Self.errorMessage(for: error))
             }
         }
     }
@@ -1945,6 +2049,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if cleaned.isEmpty {
                     self?.resultPanel?.showError("AI 返回为空，请重试或更换支持视觉的模型")
                 } else {
+                    self?.beginFollowUpContext(source: "", result: cleaned)
                     self?.resultPanel?.showQuickResult(title: task.displayName, text: cleaned,
                                                        replaceEnabled: false)
                 }
@@ -2012,6 +2117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     panel.showError("AI 返回为空（可能被截断），请重试或更换模型")
                     return
                 }
+                beginFollowUpContext(source: source, result: translated)
                 panel.showQuickResult(title: "翻译", text: translated,
                                       replaceEnabled: AccessibilityPermission.isGranted)
                 recordTranslation(input: source, output: translated)
