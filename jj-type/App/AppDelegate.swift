@@ -42,8 +42,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Holds the create/unlock sheet while it is on screen.
     private var vaultSheet: NSWindowController?
     private var inFlightTask: Task<Void, Never>?
-    /// A manual 检查更新… from the status menu: report the outcome with an alert.
-    private var pendingManualUpdateCheck = false
     /// Source text of the last successful ⌥+E capture — the input for the
     /// result panel's AI quick actions.
     private var lastCapturedSourceText: String?
@@ -249,8 +247,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated { self?.performWindowAction(action) }
         }
 
-        // Update checker: daily automatic check + manual check from the menu /
-        // Settings → 通用. State changes rebuild the menu (new-version row).
+        // Update checker: daily automatic check + manual check from Settings →
+        // 通用. State changes rebuild the menu (new-version row).
         NotificationCenter.default.addObserver(
             self, selector: #selector(updateStateChanged(_:)),
             name: UpdateChecker.didChangeNotification, object: nil)
@@ -500,9 +498,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             update.image = NSImage(systemSymbolName: "arrow.down.circle.fill",
                                    accessibilityDescription: nil)
             menu.addItem(update)
-        } else {
-            menu.addItem(withTitle: "检查更新…", action: #selector(checkForUpdatesFromMenu),
-                         keyEquivalent: "").target = self
         }
         menu.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: ",").target = self
         // Guides appear only while their grant is missing, so an authorized
@@ -830,11 +825,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         SystemMonitor.shared.reload()
     }
 
-    @objc private func checkForUpdatesFromMenu() {
-        pendingManualUpdateCheck = true
-        UpdateChecker.shared.check(manual: true)
-    }
-
     @objc private func openUpdateRelease(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? URL else { return }
         NSWorkspace.shared.open(url)
@@ -842,30 +832,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func updateStateChanged(_ notification: Notification) {
         rebuildStatusMenu()
-        guard pendingManualUpdateCheck else { return }
-        switch UpdateChecker.shared.state {
-        case .checking, .idle:
-            return
-        case .available(let version, let url):
-            pendingManualUpdateCheck = false
-            let alert = NSAlert()
-            alert.messageText = "发现新版本 \(version)"
-            alert.informativeText = "当前版本 \(UpdateChecker.currentVersion)。是否前往 GitHub Releases 页面下载？"
-            alert.addButton(withTitle: "前往下载")
-            alert.addButton(withTitle: "稍后")
-            if alert.runModal() == .alertFirstButtonReturn {
-                NSWorkspace.shared.open(url)
-            }
-        case .upToDate(let version):
-            pendingManualUpdateCheck = false
-            CaptureToast.shared.show("已是最新版本（\(version)）", symbol: "checkmark.circle.fill")
-        case .failed(let message):
-            pendingManualUpdateCheck = false
-            let alert = NSAlert()
-            alert.messageText = "检查更新失败"
-            alert.informativeText = message
-            alert.runModal()
-        }
     }
 
     @objc private func windowActionClicked(_ sender: NSMenuItem) {

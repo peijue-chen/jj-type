@@ -43,6 +43,9 @@ final class ShareService {
     private var locationWatcher: DispatchSourceFileSystemObject?
     private var locationWatcherFD: Int32 = -1
     private var locationRefreshScheduled = false
+    /// Polls configured items for deleted/moved sources so stale shares clean
+    /// themselves up without a manual action.
+    private var missingItemsTimer: Timer?
 
     var isRunning: Bool { runningPort != nil }
 
@@ -59,6 +62,70 @@ final class ShareService {
     func configure(vaultManager: VaultManager) {
         self.vaultManager = vaultManager
         restartLocationWatcher()
+        startMissingItemsWatcher()
+    }
+
+    private func startMissingItemsWatcher() {
+        missingItemsTimer?.invalidate()
+        pruneMissingItems()
+        weak var service = self
+        let timer = Timer(timeInterval: 2.0, repeats: true) { _ in
+            Task { @MainActor in service?.pruneMissingItems() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        missingItemsTimer = timer
+    }
+
+    /// Drops configured items whose backing file is gone for good. COPY
+    /// payloads gone from the share location and LINK targets deleted from
+    /// disk both disappear on their own; a merely locked vault stays listed,
+    /// and an ejected external volume is treated as temporarily away rather
+    /// than deleted so remounting restores its shares.
+    func pruneMissingItems() {
+        guard vaultManager != nil else { return }
+        var names: [String] = []
+        var ids: [UUID] = []
+        for item in store.items {
+            guard !preparingIDs.contains(item.id) else { continue }
+            guard resolveRoot(for: item).missing else { continue }
+            guard !isTransientlyUnavailable(item) else { continue }
+            ids.append(item.id)
+            names.append(item.name)
+        }
+        guard !ids.isEmpty else { return }
+        removeItems(ids)
+        for name in names {
+            DiagnosticLog.note("auto-removed missing share item: \(name)", file: "share.log")
+        }
+    }
+
+    private func isTransientlyUnavailable(_ item: ShareItem) -> Bool {
+        if let path = item.storagePath ?? item.sourcePath {
+            return Self.isOnUnmountedVolume(path: path)
+        }
+        guard let vaultID = item.vaultID,
+              let vault = vaultManager?.vaults.first(where: { $0.id == vaultID }) else {
+            return false
+        }
+        if Self.isOnUnmountedVolume(path: vault.imagePath) { return true }
+        // A stale mount map right after an eject/auto-lock makes the mounted
+        // root vanish before VaultManager reconciles. Keep the share item:
+        // reconcile will flip the vault to locked (preserved) instead of
+        // losing the configured share.
+        if let mount = vaultManager?.mountPoint(for: vault),
+           !FileManager.default.fileExists(atPath: mount) {
+            return true
+        }
+        return false
+    }
+
+    private static func isOnUnmountedVolume(path: String) -> Bool {
+        let prefix = "/Volumes/"
+        guard path.hasPrefix(prefix) else { return false }
+        let remainder = path.dropFirst(prefix.count)
+        guard let volumeName = remainder.split(separator: "/", maxSplits: 1).first,
+              !volumeName.isEmpty else { return false }
+        return !FileManager.default.fileExists(atPath: "/Volumes/\(volumeName)")
     }
 
     // MARK: - Share location
@@ -161,6 +228,7 @@ final class ShareService {
             try? await Task.sleep(nanoseconds: 600_000_000)
             guard let self else { return }
             self.locationRefreshScheduled = false
+            self.pruneMissingItems()
             self.refreshCopySizes()
             self.pushSnapshot()
             self.broadcast()
@@ -273,6 +341,7 @@ final class ShareService {
         Task { @MainActor [weak self] in
             await self?.restart()
         }
+        pruneMissingItems()
         refreshCopySizes()
         pushSnapshot()
         broadcast()
@@ -282,6 +351,7 @@ final class ShareService {
     /// vault immediately disappears from the web listing (and comes back on
     /// unlock).
     func vaultStateDidChange() {
+        pruneMissingItems()
         pushSnapshot()
         broadcast()
     }
@@ -522,22 +592,34 @@ final class ShareService {
 
     func removeItem(_ id: UUID) {
         guard let item = store.items.first(where: { $0.id == id }) else { return }
-        if item.mode == .copy, let storagePath = item.storagePath {
-            // Default storage wraps each payload in a per-item uuid folder;
-            // in a user-chosen location the payload sits among the user's
-            // files, so only the payload itself may be moved.
-            let payload = URL(fileURLWithPath: storagePath).standardizedFileURL
-            let container = payload.deletingLastPathComponent()
-            let defaultRoot = ShareStore.storageRoot.standardizedFileURL
-            let victim = container.deletingLastPathComponent().path == defaultRoot.path
-                ? container : payload
-            if FileManager.default.fileExists(atPath: victim.path) {
-                var trashed: NSURL?
-                try? FileManager.default.trashItem(at: victim, resultingItemURL: &trashed)
-            }
-        }
+        discardPayload(of: item)
         store.removeItem(id: id)
         broadcast()
+    }
+
+    func removeItems(_ ids: [UUID]) {
+        let targets = ids.compactMap { id in store.items.first(where: { $0.id == id }) }
+        guard !targets.isEmpty else { return }
+        for item in targets { discardPayload(of: item) }
+        // One store mutation = one persisted write and one final snapshot,
+        // instead of an intermediate snapshot per removed item.
+        store.removeItems(ids: Set(targets.map(\.id)))
+    }
+
+    private func discardPayload(of item: ShareItem) {
+        guard item.mode == .copy, let storagePath = item.storagePath else { return }
+        // Default storage wraps each payload in a per-item uuid folder;
+        // in a user-chosen location the payload sits among the user's
+        // files, so only the payload itself may be moved.
+        let payload = URL(fileURLWithPath: storagePath).standardizedFileURL
+        let container = payload.deletingLastPathComponent()
+        let defaultRoot = ShareStore.storageRoot.standardizedFileURL
+        let victim = container.deletingLastPathComponent().path == defaultRoot.path
+            ? container : payload
+        if FileManager.default.fileExists(atPath: victim.path) {
+            var trashed: NSURL?
+            try? FileManager.default.trashItem(at: victim, resultingItemURL: &trashed)
+        }
     }
 
     // MARK: - Helpers

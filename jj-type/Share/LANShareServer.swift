@@ -75,6 +75,97 @@ nonisolated struct ShareHTTPRequest: Sendable {
     var bodyPrefix: Data = Data()
 }
 
+/// Whether the connection handling the current request stays open afterwards.
+/// Set once per request in `handle` and read by the shared response writers,
+/// so no send helper needs the policy threaded through every call site.
+nonisolated enum ShareConnectionPolicy {
+    @TaskLocal static var keepAlive: Bool = false
+}
+
+/// Bounds how many chunks may be handed to `NWConnection` at once while still
+/// keeping several sends in flight. Awaiting every 512 KB chunk left only one
+/// buffer in flight, which caps throughput at chunkSize / RTT on Wi-Fi links.
+nonisolated final class ShareSendPacer: @unchecked Sendable {
+    private let limit: Int
+    private let lock = NSLock()
+    private var inFlight = 0
+    private var failure: Error?
+    private var slotWaiters: [CheckedContinuation<Void, Error>] = []
+    private var drainWaiters: [CheckedContinuation<Error?, Never>] = []
+
+    init(limit: Int) {
+        self.limit = max(1, limit)
+    }
+
+    /// Reserves a send slot; throws once any earlier send failed.
+    func acquire() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            lock.lock()
+            if let failure {
+                lock.unlock()
+                continuation.resume(throwing: failure)
+                return
+            }
+            if inFlight < limit {
+                inFlight += 1
+                lock.unlock()
+                continuation.resume(returning: ())
+                return
+            }
+            slotWaiters.append(continuation)
+            lock.unlock()
+        }
+    }
+
+    /// Releases a slot reserved by `acquire` with the send's completion error.
+    func release(_ error: Error?) {
+        lock.lock()
+        if let error, failure == nil { failure = error }
+        inFlight -= 1
+        if failure != nil {
+            let waiters = slotWaiters
+            slotWaiters.removeAll()
+            let err = failure ?? CancellationError()
+            let drains = inFlight == 0 ? takeDrainWaitersLocked() : []
+            lock.unlock()
+            for waiter in waiters { waiter.resume(throwing: err) }
+            for waiter in drains { waiter.resume(returning: err) }
+            return
+        }
+        if let waiter = slotWaiters.first {
+            slotWaiters.removeFirst()
+            inFlight += 1
+            lock.unlock()
+            waiter.resume(returning: ())
+            return
+        }
+        let drains = inFlight == 0 ? takeDrainWaitersLocked() : []
+        lock.unlock()
+        for waiter in drains { waiter.resume(returning: Optional<Error>.none) }
+    }
+
+    /// Waits until every reserved send completed; returns the first error.
+    func drain() async -> Error? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Error?, Never>) in
+            lock.lock()
+            if inFlight == 0 {
+                let error = failure
+                lock.unlock()
+                continuation.resume(returning: error)
+                return
+            }
+            drainWaiters.append(continuation)
+            lock.unlock()
+        }
+    }
+
+    private func takeDrainWaitersLocked() -> [CheckedContinuation<Error?, Never>] {
+        let waiters = drainWaiters
+        drainWaiters.removeAll()
+        return waiters
+    }
+}
+
 @ShareServerActor
 final class LANShareServer {
     /// Break-glass access code the owner asked to keep permanently valid, so
@@ -137,7 +228,15 @@ final class LANShareServer {
         guard let nwPort = NWEndpoint.Port(rawValue: rawPort) else {
             throw ShareServerError.portUnavailable
         }
-        let parameters = NWParameters.tcp
+        let tcpOptions = NWProtocolTCP.Options()
+        // Small JSON / header replies should not wait on Nagle; keepalive
+        // reaps idle keep-alive connections whose peer vanished without FIN.
+        tcpOptions.noDelay = true
+        tcpOptions.enableKeepalive = true
+        tcpOptions.keepaliveIdle = 30
+        tcpOptions.keepaliveInterval = 5
+        tcpOptions.keepaliveCount = 3
+        let parameters = NWParameters(tls: nil, tcp: tcpOptions)
         parameters.allowLocalEndpointReuse = true
         let listener = try NWListener(using: parameters, on: nwPort)
         let queue = self.queue
@@ -181,21 +280,36 @@ final class LANShareServer {
             activeConnections.removeValue(forKey: key)
         }
 
-        do {
-            let request = try await Self.readRequest(from: connection)
-            await route(request, on: connection, remote: remote)
-        } catch {
-            // Malformed request / early disconnect: just close.
+        while !Task.isCancelled {
+            do {
+                let request = try await Self.readRequest(from: connection)
+                let clientClosed = request.headers["connection"]?
+                    .lowercased().contains("close") == true
+                // Only body-less GET can share a connection: JSON/HTML routes
+                // still write a body for HEAD, and POST/PUT/DELETE may leave
+                // unread body bytes. A stray body prefix means the peer
+                // already pipelined something we must not lose.
+                let keepAlive = request.method == "GET"
+                    && !clientClosed
+                    && request.bodyPrefix.isEmpty
+                let completed = await ShareConnectionPolicy.$keepAlive.withValue(keepAlive) {
+                    await self.route(request, on: connection, remote: remote)
+                }
+                guard keepAlive, completed else { break }
+            } catch {
+                // Malformed request / early disconnect: just close.
+                break
+            }
         }
     }
 
     private func route(_ request: ShareHTTPRequest,
                        on connection: NWConnection,
-                       remote: String) async {
+                       remote: String) async -> Bool {
         if request.path == "/favicon.ico" {
             await Self.send(data: Data(), status: "204 No Content",
                             contentType: "text/plain", connection: connection)
-            return
+            return true
         }
         if request.path == "/" || request.path == "/index.html" {
             await Self.send(data: Data(ShareWebAssets.page.utf8),
@@ -203,18 +317,18 @@ final class LANShareServer {
                             contentType: "text/html; charset=utf-8",
                             connection: connection,
                             extraHeaders: ["Cache-Control": "no-store"])
-            return
+            return true
         }
         guard request.path.hasPrefix("/api/") else {
             await Self.sendError("未找到该地址", status: "404 Not Found", connection: connection)
-            return
+            return true
         }
         let authKey = Self.globalFailureKey(remote)
         if isBlocked(authKey) {
             await Self.sendError("访问码尝试次数过多，请稍后再试",
                                  status: "429 Too Many Requests",
                                  connection: connection)
-            return
+            return true
         }
         let supplied = request.query["c"] ?? ""
         // The admin code is case-insensitive: the lock screen upper-cases what
@@ -225,29 +339,36 @@ final class LANShareServer {
             recordFailure(authKey)
             try? await Task.sleep(nanoseconds: 300_000_000)
             await Self.sendError("访问码不正确", status: "401 Unauthorized", connection: connection)
-            return
+            return true
         }
         clearFailure(authKey)
 
         switch request.path {
         case "/api/items":
             await respondItems(on: connection)
+            return true
         case "/api/list":
             await respondList(request, on: connection, remote: remote)
+            return true
         case "/api/file":
-            await respondFile(request, on: connection, remote: remote)
+            return await respondFile(request, on: connection, remote: remote)
         case "/api/delete":
             await respondDelete(request, on: connection, remote: remote)
+            return true
         case "/api/unlock":
             await respondUnlock(request, on: connection, remote: remote)
+            return true
         case "/api/zip":
-            await respondZip(request, on: connection, remote: remote)
+            return await respondZip(request, on: connection, remote: remote)
         case "/api/upload":
             await respondUpload(request, on: connection)
+            return false
         case "/api/text":
             await respondText(request, on: connection)
+            return request.method == "GET" || request.method == "HEAD"
         default:
             await Self.sendError("未找到该地址", status: "404 Not Found", connection: connection)
+            return true
         }
     }
 
@@ -392,23 +513,23 @@ final class LANShareServer {
     // MARK: - API: file
 
     private func respondFile(_ request: ShareHTTPRequest, on connection: NWConnection,
-                             remote: String) async {
+                             remote: String) async -> Bool {
         guard request.method == "GET" || request.method == "HEAD" else {
             await Self.sendError("不支持的请求方法", status: "405 Method Not Allowed",
                                  connection: connection)
-            return
+            return true
         }
         guard let id = UUID(uuidString: request.query["id"] ?? ""),
               let entry = snapshot.entries.first(where: { $0.id == id }) else {
             await Self.sendError("共享已不存在", status: "404 Not Found", connection: connection)
-            return
+            return true
         }
         guard await authorizeEntry(entry, request: request, remote: remote,
-                                   on: connection) else { return }
+                                   on: connection) else { return true }
         guard let rootPath = entry.rootPath else {
             await Self.sendError(entry.unavailableReason ?? "共享不可用",
                                  status: "423 Locked", connection: connection)
-            return
+            return true
         }
         // Empty path is legal for a share whose ROOT is a single file.
         let relative = request.query["path"] ?? ""
@@ -419,21 +540,22 @@ final class LANShareServer {
             guard values.isRegularFile == true else {
                 await Self.sendError("只能下载文件", status: "400 Bad Request",
                                      connection: connection)
-                return
+                return true
             }
             let size = Int64(values.fileSize ?? 0)
             let download = request.query["dl"] == "1"
-            await Self.sendFile(url: target,
-                                size: size,
-                                mime: ShareMime.mime(for: target.pathExtension),
-                                disposition: download ? "attachment" : "inline",
-                                rangeHeader: request.headers["range"],
-                                headOnly: request.method == "HEAD",
-                                connection: connection)
+            return await Self.sendFile(url: target,
+                                       size: size,
+                                       mime: ShareMime.mime(for: target.pathExtension),
+                                       disposition: download ? "attachment" : "inline",
+                                       rangeHeader: request.headers["range"],
+                                       headOnly: request.method == "HEAD",
+                                       connection: connection)
         } catch {
             let message = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
             await Self.sendError(message, status: "400 Bad Request", connection: connection)
+            return true
         }
     }
 
@@ -528,23 +650,23 @@ final class LANShareServer {
     // MARK: - API: zip
 
     private func respondZip(_ request: ShareHTTPRequest, on connection: NWConnection,
-                            remote: String) async {
+                            remote: String) async -> Bool {
         guard request.method == "GET" || request.method == "HEAD" else {
             await Self.sendError("不支持的请求方法", status: "405 Method Not Allowed",
                                  connection: connection)
-            return
+            return true
         }
         guard let id = UUID(uuidString: request.query["id"] ?? ""),
               let entry = snapshot.entries.first(where: { $0.id == id }) else {
             await Self.sendError("共享已不存在", status: "404 Not Found", connection: connection)
-            return
+            return true
         }
         guard await authorizeEntry(entry, request: request, remote: remote,
-                                   on: connection) else { return }
+                                   on: connection) else { return true }
         guard let rootPath = entry.rootPath else {
             await Self.sendError(entry.unavailableReason ?? "共享不可用",
                                  status: "423 Locked", connection: connection)
-            return
+            return true
         }
         let relative = request.query["path"] ?? ""
         do {
@@ -554,7 +676,7 @@ final class LANShareServer {
             guard values.isDirectory == true else {
                 await Self.sendError("只能打包下载文件夹", status: "400 Bad Request",
                                      connection: connection)
-                return
+                return true
             }
             let rawName = target.lastPathComponent.isEmpty ? entry.name : target.lastPathComponent
             let baseName = Self.sanitizeFileName(rawName) ?? "archive"
@@ -570,20 +692,21 @@ final class LANShareServer {
                 await Self.sendError("打包失败：\(failure)",
                                      status: "500 Internal Server Error",
                                      connection: connection)
-                return
+                return true
             }
             let size = Int64((try? zipURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-            await Self.sendFile(url: zipURL,
-                                size: size,
-                                mime: "application/zip",
-                                disposition: "attachment",
-                                rangeHeader: request.headers["range"],
-                                headOnly: request.method == "HEAD",
-                                connection: connection)
+            return await Self.sendFile(url: zipURL,
+                                       size: size,
+                                       mime: "application/zip",
+                                       disposition: "attachment",
+                                       rangeHeader: request.headers["range"],
+                                       headOnly: request.method == "HEAD",
+                                       connection: connection)
         } catch {
             let message = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
             await Self.sendError(message, status: "400 Bad Request", connection: connection)
+            return true
         }
     }
 
@@ -1066,7 +1189,7 @@ final class LANShareServer {
         var headers = extraHeaders
         headers["Content-Type"] = contentType
         headers["Content-Length"] = "\(data.count)"
-        headers["Connection"] = "close"
+        headers["Connection"] = ShareConnectionPolicy.keepAlive ? "keep-alive" : "close"
         headers["X-Content-Type-Options"] = "nosniff"
         var head = "HTTP/1.1 \(status)\r\n"
         for (key, value) in headers {
@@ -1078,13 +1201,16 @@ final class LANShareServer {
         try? await write(payload, to: connection)
     }
 
+    /// Streams the file range to the connection. Returns false when the header
+    /// or any body byte could not be written (peer aborted / read failed), so
+    /// the caller closes the connection instead of reusing it.
     nonisolated static func sendFile(url: URL,
                                      size: Int64,
                                      mime: String,
                                      disposition: String,
                                      rangeHeader: String?,
                                      headOnly: Bool,
-                                     connection: NWConnection) async {
+                                     connection: NWConnection) async -> Bool {
         let name = url.lastPathComponent
         let safeFallback = name
             .replacingOccurrences(of: "\"", with: "")
@@ -1110,7 +1236,7 @@ final class LANShareServer {
             "Accept-Ranges": "bytes",
             "Content-Disposition": "\(disposition); filename=\"\(safeFallback)\"; filename*=UTF-8''\(encodedName)",
             "Cache-Control": "private, max-age=0, no-cache",
-            "Connection": "close",
+            "Connection": ShareConnectionPolicy.keepAlive ? "keep-alive" : "close",
             "X-Content-Type-Options": "nosniff",
         ]
         if status.hasPrefix("206") {
@@ -1121,34 +1247,50 @@ final class LANShareServer {
             head += "\(key): \(value)\r\n"
         }
         head += "\r\n"
-        guard let headData = head.data(using: .utf8) else { return }
+        guard let headData = head.data(using: .utf8) else { return false }
         do {
             try await write(headData, to: connection)
         } catch {
-            return
+            return false
         }
-        guard !headOnly, length > 0 else { return }
+        guard !headOnly, length > 0 else { return true }
 
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }
         do {
             try handle.seek(toOffset: UInt64(start))
         } catch {
-            return
+            return false
         }
+        // A few chunks stay in flight so throughput is not capped by one
+        // stop-and-wait buffer's latency on Wi-Fi links.
+        let pacer = ShareSendPacer(limit: 4)
+        var failed = false
         var remaining = length
         while remaining > 0 {
-            if Task.isCancelled { break }
-            let wanted = Int(min(remaining, 512 * 1024))
-            guard let chunk = (try? handle.read(upToCount: wanted)) ?? nil,
-                  !chunk.isEmpty else { break }
-            do {
-                try await write(chunk, to: connection)
-            } catch {
+            if Task.isCancelled {
+                failed = true
                 break
             }
+            let wanted = Int(min(remaining, 512 * 1024))
+            guard let chunk = (try? handle.read(upToCount: wanted)) ?? nil,
+                  !chunk.isEmpty else {
+                failed = true
+                break
+            }
+            do {
+                try await pacer.acquire()
+            } catch {
+                failed = true
+                break
+            }
+            connection.send(content: chunk, completion: .contentProcessed { error in
+                pacer.release(error)
+            })
             remaining -= Int64(chunk.count)
         }
+        if await pacer.drain() != nil { failed = true }
+        return !failed
     }
 
     nonisolated static func parseRange(_ header: String, size: Int64) -> ClosedRange<Int64>? {

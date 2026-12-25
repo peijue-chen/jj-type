@@ -1013,6 +1013,7 @@ function showLock(message) {
   }
   closeOverlays();
   state.lockVisible = true;
+  resetPreviewObserver();
   app.replaceChildren();
   footer.hidden = true;
 
@@ -1109,6 +1110,7 @@ function footerNote() {
 }
 
 function showLoading(label) {
+  resetPreviewObserver();
   app.replaceChildren(topbar('', false));
   const box = h('div', 'loading');
   box.appendChild(h('div', 'spinner'));
@@ -1300,6 +1302,7 @@ function textShareSection() {
 function renderHome() {
   closeOverlays();
   state.lockVisible = false;
+  resetPreviewObserver();
   app.replaceChildren();
   app.appendChild(topbar('当前局域网'));
   const share = state.shareFolder;
@@ -1504,6 +1507,7 @@ async function openItem(id, path, pushHistory = true, retried = false) {
 }
 
 function renderBrowser() {
+  resetPreviewObserver();
   app.replaceChildren();
   app.appendChild(topbar('文件夹浏览', true));
   const crumbs = h('div', 'crumbs');
@@ -1580,6 +1584,69 @@ function activateEntry(owner, entries, entry) {
   download(owner.id, entry.path, entry.modified);
 }
 
+// Video poster frames are requested only as a card nears the viewport, and
+// are unloaded while the player overlay is open: eager previews for every
+// large video in a folder burst Range requests at once and starved playback
+// on Wi-Fi.
+let previewObserver = null;
+// True while the full-screen media player is up: card previews must not
+// start loading over the video that is currently streaming.
+let previewsSuspended = false;
+
+function loadPreview(preview) {
+  if (previewsSuspended) return;
+  if (preview.getAttribute('src')) return;
+  if (preview.dataset.src) preview.src = preview.dataset.src;
+  if (previewObserver) previewObserver.unobserve(preview);
+}
+
+function observePreview(preview) {
+  if (!('IntersectionObserver' in window)) { loadPreview(preview); return; }
+  if (!previewObserver) {
+    previewObserver = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        if (previewsSuspended) continue;
+        previewObserver.unobserve(entry.target);
+        loadPreview(entry.target);
+      }
+    }, { rootMargin: '240px' });
+  }
+  previewObserver.observe(preview);
+}
+
+function resetPreviewObserver() {
+  if (previewObserver) {
+    previewObserver.disconnect();
+    previewObserver = null;
+  }
+}
+
+function unloadPreviews() {
+  document.querySelectorAll('.thumb video').forEach(preview => {
+    preview.pause();
+    preview.removeAttribute('src');
+    preview.load();
+    preview.classList.remove('ready');
+    // Previews loaded before were unobserved; watch them again so they
+    // reload when scrolled back into view after the player closes.
+    observePreview(preview);
+  });
+}
+
+function restoreVisiblePreviews() {
+  if (previewsSuspended) return;
+  const height = window.innerHeight || 0;
+  const lazy = 'IntersectionObserver' in window;
+  document.querySelectorAll('.thumb video').forEach(preview => {
+    if (preview.getAttribute('src')) return;
+    const rect = preview.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    if (lazy && (rect.bottom < -240 || rect.top > height + 240)) return;
+    loadPreview(preview);
+  });
+}
+
 function fileCard(entry, owner, entries) {
   const item = owner || state.item;
   const card = h('div', 'card');
@@ -1600,9 +1667,10 @@ function fileCard(entry, owner, entries) {
     preview.muted = true;
     preview.playsInline = true;
     preview.preload = 'metadata';
-    preview.src = fileURL(item.id, entry.path, false, entry.modified) + '#t=0.1';
+    preview.dataset.src = fileURL(item.id, entry.path, false, entry.modified) + '#t=0.1';
     preview.addEventListener('loadeddata', () => preview.classList.add('ready'));
     thumb.appendChild(preview);
+    observePreview(preview);
   } else {
     thumb.innerHTML = ICONS[KIND_ICON[kind] || 'file'];
   }
@@ -1734,6 +1802,8 @@ function openPlayer(index) {
   state.mediaIndex = Math.max(0, index);
   player.classList.remove('hidden');
   document.body.classList.add('locked');
+  previewsSuspended = true;
+  unloadPreviews();
   loadMedia();
 }
 
@@ -1911,11 +1981,16 @@ function closeOverlays() {
     playerState.seeking = false;
     setBuffering(false);
     player.classList.add('hidden');
+    previewsSuspended = false;
+    // Deferred so a re-render that called closeOverlays() first has already
+    // replaced the cards before visible previews are re-requested.
+    setTimeout(restoreVisiblePreviews, 0);
   }
   document.body.classList.remove('locked');
 }
 
 function showError(message) {
+  resetPreviewObserver();
   app.replaceChildren(topbar('', false));
   const empty = h('div', 'empty');
   empty.innerHTML = ICONS.file;

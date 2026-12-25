@@ -278,16 +278,17 @@ final class ShareSettingsPage: NSObject, NSTextViewDelegate {
         let card = Theme.card()
         card.content.addArrangedSubview(header("共享内容"))
 
-        let addFile = Theme.button("添加文件…", symbol: "doc.badge.plus")
-        addFile.target = self
-        addFile.action = #selector(addFiles)
-        let addFolder = Theme.button("添加文件夹…", symbol: "folder.badge.plus")
-        addFolder.target = self
-        addFolder.action = #selector(addFolders)
-        let buttons = NSStackView(views: [addFile, addFolder])
-        buttons.orientation = .horizontal
-        buttons.spacing = 8
-        card.content.addArrangedSubview(buttons)
+        let dropZone = ShareDropZoneView()
+        dropZone.translatesAutoresizingMaskIntoConstraints = false
+        dropZone.widthAnchor.constraint(equalToConstant: Self.cardContentWidth - 2).isActive = true
+        dropZone.heightAnchor.constraint(equalToConstant: 86).isActive = true
+        dropZone.onDrop = { [weak self] urls in
+            self?.addWithModeChoice(urls)
+        }
+        dropZone.onPick = { [weak self] in
+            self?.chooseSources()
+        }
+        card.content.addArrangedSubview(dropZone)
 
         itemsStack.orientation = .vertical
         itemsStack.alignment = .leading
@@ -296,9 +297,10 @@ final class ShareSettingsPage: NSObject, NSTextViewDelegate {
         card.content.addArrangedSubview(itemsStack)
 
         card.content.addArrangedSubview(hint(
-            "共享位置里手动放入的文件会自动列在这张卡片里（实时更新，也可以在行尾点删除按钮移到废纸篓）。"
+            "可以直接把文件或文件夹拖到上方虚线框，或点击虚线框选择（支持一次多个），松开后选择复制或仅链接。"
+            + "共享位置里手动放入的文件会自动列在这张卡片里（实时更新，也可以在行尾点删除按钮移到废纸篓）。"
             + "「复制」会把副本放进共享目录：不占原文件位置、原文件删除后仍可共享，访客可以在网页上删除副本（会移入共享废纸篓）。"
-            + "「链接」只共享原文件的访问入口：不占额外空间，但访客只能浏览 / 下载 / 播放，不能删除；原文件移走后共享失效。"
+            + "「链接」只共享原文件的访问入口：不占额外空间，但访客只能浏览 / 下载 / 播放，不能删除；原文件被删除或移走后，该共享项会自动移除。"
             + "每项共享还可以点钥匙图标设置单独的访问密码和有效期；支持打包下载文件夹（ZIP）。"))
         return card
     }
@@ -322,6 +324,7 @@ final class ShareSettingsPage: NSObject, NSTextViewDelegate {
     // MARK: - Refresh
 
     func refresh(triggerScan: Bool = true) {
+        service.pruneMissingItems()
         toggle.state = service.store.isEnabled ? .on : .off
         uploadsToggle.state = service.store.uploadsEnabled ? .on : .off
         refreshLocationRow()
@@ -496,7 +499,7 @@ final class ShareSettingsPage: NSObject, NSTextViewDelegate {
             hasContent = true
         }
         if !hasContent {
-            itemsStack.addArrangedSubview(hint("还没有共享内容。点击上方按钮添加文件或文件夹。"))
+            itemsStack.addArrangedSubview(hint("还没有共享内容。拖入或点击上方虚线框添加文件或文件夹。"))
         }
     }
 
@@ -894,20 +897,12 @@ final class ShareSettingsPage: NSObject, NSTextViewDelegate {
         }
     }
 
-    @objc private func addFiles() {
-        chooseSources(folder: false)
-    }
-
-    @objc private func addFolders() {
-        chooseSources(folder: true)
-    }
-
-    private func chooseSources(folder: Bool) {
+    private func chooseSources() {
         let panel = NSOpenPanel()
-        panel.canChooseFiles = !folder
-        panel.canChooseDirectories = folder
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
-        panel.message = folder ? "选择要共享的文件夹" : "选择要共享的文件"
+        panel.message = "选择要共享的文件或文件夹"
         panel.prompt = "添加"
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
         addWithModeChoice(panel.urls)

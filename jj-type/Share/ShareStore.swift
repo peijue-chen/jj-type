@@ -157,6 +157,14 @@ final class ShareStore {
         persist()
     }
 
+    func removeItems(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        let before = items.count
+        items.removeAll { ids.contains($0.id) }
+        guard items.count != before else { return }
+        persist()
+    }
+
     func setEnabled(_ enabled: Bool) {
         guard isEnabled != enabled else { return }
         isEnabled = enabled

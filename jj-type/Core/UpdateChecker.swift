@@ -5,8 +5,8 @@
 //  Lightweight GitHub Releases check (no Sparkle, no third-party dependency):
 //  GET the latest release, compare its tag with the bundle version, and let
 //  the caller open the release page. The manual check runs from Settings →
-//  通用 and the status menu; an automatic check runs at most once per day and
-//  only surfaces a non-intrusive menu row when a newer version exists.
+//  通用; an automatic check runs at most once per day and only surfaces a
+//  non-intrusive menu row when a newer version exists.
 //
 
 import AppKit
@@ -46,8 +46,11 @@ final class UpdateChecker {
 
     private var inFlight = false
     private var pendingManualCheck = false
+    private var upToDateResetTask: Task<Void, Never>?
 
     static let didChangeNotification = Notification.Name("jjTypeUpdateStateChanged")
+    /// "已是最新版本" is a transient confirmation, not a permanent status.
+    private static let upToDateResetDelay: TimeInterval = 4
 
     private func publish() {
         onChange?()
@@ -68,6 +71,10 @@ final class UpdateChecker {
     /// `manual` checks report failures / up-to-date state through `state`;
     /// automatic checks only publish a result when a newer release exists.
     func check(manual: Bool) {
+        if manual {
+            upToDateResetTask?.cancel()
+            upToDateResetTask = nil
+        }
         if inFlight {
             // An automatic check may already be running; a manual click must
             // not be swallowed silently. Queue it and show the checking state.
@@ -92,11 +99,6 @@ final class UpdateChecker {
 
         Task { [weak self] in
             guard let self else { return }
-            // A manual check requested while this (automatic) request is in
-            // flight joins it: report this result as manual instead of firing
-            // a second request or flashing an intermediate state.
-            let reportAsManual = manual || self.pendingManualCheck
-            if self.pendingManualCheck { self.pendingManualCheck = false }
             do {
                 let (data, response) = try await URLSession.shared.data(for: request)
                 guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
@@ -105,6 +107,10 @@ final class UpdateChecker {
                 }
                 let payload = try JSONDecoder().decode(ReleasePayload.self, from: data)
                 UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastCheckKey)
+                // Read after the await: a manual click may have joined while
+                // the request was in flight and must still get a visible result.
+                let reportAsManual = manual || self.pendingManualCheck
+                if self.pendingManualCheck { self.pendingManualCheck = false }
                 let latest = payload.tagName.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
                 let current = Self.currentVersion
                 if Self.compareVersions(latest, current) > 0,
@@ -112,10 +118,13 @@ final class UpdateChecker {
                     self.state = .available(version: latest, url: url)
                 } else if reportAsManual {
                     self.state = .upToDate(current)
+                    self.scheduleUpToDateReset()
                 } else {
                     self.state = .idle
                 }
             } catch {
+                let reportAsManual = manual || self.pendingManualCheck
+                if self.pendingManualCheck { self.pendingManualCheck = false }
                 if reportAsManual {
                     self.state = .failed(error.localizedDescription)
                 }
@@ -123,6 +132,24 @@ final class UpdateChecker {
             self.inFlight = false
             // If a manual click arrived while the request was awaiting the
             // network, it was already included in `reportAsManual` above.
+            self.publish()
+        }
+    }
+
+    /// Clears the transient "已是最新版本" status back to idle so it does not
+    /// stay on the settings card forever.
+    private func scheduleUpToDateReset() {
+        upToDateResetTask?.cancel()
+        upToDateResetTask = Task { [weak self] in
+            do {
+                try await Task.sleep(
+                    nanoseconds: UInt64(Self.upToDateResetDelay * 1_000_000_000))
+            } catch {
+                return
+            }
+            guard let self, case .upToDate = self.state else { return }
+            self.state = .idle
+            self.upToDateResetTask = nil
             self.publish()
         }
     }
