@@ -16,6 +16,13 @@
 	<string>public.app-category.utilities</string>
 	<key>LSUIElement</key>
 	<true/>
+	<!-- The API request tool is a local dev/testing client: plain HTTP endpoints,
+	     localhost servers and LAN IPs must be reachable, so ATS is disabled. -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
 	<!-- REQUIRED for Automation (Apple Events). Without this key macOS denies
 	     every Apple event for good (errAEEventNotPermitted, -1743) and never
 	     shows the system prompt — which is why the Finder-toolbar "open

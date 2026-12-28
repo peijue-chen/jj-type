@@ -43,6 +43,9 @@ struct Hotkey: Codable, Equatable {
     /// Paste as plain text: ⌥⇧V (⌥V is the clipboard panel).
     static let defaultPastePlainText = Hotkey(keyCode: UInt32(kVK_ANSI_V),
                                               modifierFlags: NSEvent.ModifierFlags([.option, .shift]).rawValue)
+    /// API request window: ⌥A ("API").
+    static let defaultAPIClient = Hotkey(keyCode: UInt32(kVK_ANSI_A),
+                                         modifierFlags: NSEvent.ModifierFlags.option.rawValue)
 
     // Window tiling: ⌃⌥ + arrow, the Rectangle/Magnet convention. macOS ships
     // these combos free (Mission Control uses ⌃↑/↓ alone).
@@ -154,6 +157,7 @@ final class HotkeyManager {
         case windowBottomRight = 26
         case windowToggleOnTop = 27
         case windowRestorePrevious = 28
+        case apiClient = 29
     }
 
     /// Dynamic ids (launch items) start here so they can never collide with the
@@ -176,6 +180,7 @@ final class HotkeyManager {
     var onRecording: (() -> Void)?
     var onDownloader: (() -> Void)?
     var onPastePlainText: (() -> Void)?
+    var onAPIClient: (() -> Void)?
     /// Window tiling fires with the action itself — one callback, five ids.
     var onWindowAction: ((WindowAction) -> Void)?
     /// Fires with the launch item's own hotkey slot (see `launchItemSlotRange`).
@@ -283,6 +288,8 @@ final class HotkeyManager {
                     onDownloader?()
                 case .pastePlainText:
                     onPastePlainText?()
+                case .apiClient:
+                    onAPIClient?()
                 case .windowLeft:
                     onWindowAction?(.leftHalf)
                 case .windowRight:

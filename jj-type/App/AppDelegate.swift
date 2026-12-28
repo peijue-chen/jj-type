@@ -36,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var clipboardPanel: ClipboardHistoryPanelController?
     private var qrWindow: QRWindowController?
     private var devToolWindow: DevToolWindowController?
+    private var apiWindow: APIWindowController?
     private var cleanerWindow: CleanerWindowController?
     private var downloadWindow: DownloadWindowController?
     private var historyPanel: TranslationHistoryPanelController?
@@ -251,6 +252,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         hotkeyManager.onPastePlainText = { [weak self] in
             MainActor.assumeIsolated { self?.pastePlainTextFromClipboard() }
+        }
+        hotkeyManager.onAPIClient = { [weak self] in
+            MainActor.assumeIsolated { self?.toggleAPIWindow() }
         }
         hotkeyManager.onLaunchItem = { [weak self] slot in
             MainActor.assumeIsolated { self?.openLaunchItem(slot: slot) }
@@ -772,6 +776,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ("下载器", settingsStore.downloaderHotkey, #selector(openDownloaderWindow)),
             ("清理", settingsStore.cleanerHotkey, #selector(openCleanerWindow)),
             ("开发工具", settingsStore.devToolHotkey, #selector(openDevToolWindow)),
+            ("API 请求", settingsStore.apiClientHotkey, #selector(openAPIWindow)),
         ]
         for (title, hotkey, action) in entries {
             submenu.addItem(withTitle: "\(title)  \(hotkey.displayText)",
@@ -1270,6 +1275,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.devToolWindow = nil
         }
         devToolWindow = controller
+        return controller
+    }
+
+    // MARK: - API request window
+
+    /// ⌥A toggles the Postman-style API request window: only a focused window
+    /// closes; a visible-but-buried one is raised.
+    private func toggleAPIWindow() {
+        if let apiWindow, apiWindow.window?.isVisible == true,
+           NSApp.isActive, apiWindow.window?.isKeyWindow == true {
+            apiWindow.closeAndRelease()
+        } else {
+            apiWindowIfNeeded().present()
+        }
+    }
+
+    @objc private func openAPIWindow() {
+        apiWindowIfNeeded().present()
+    }
+
+    private func apiWindowIfNeeded() -> APIWindowController {
+        if let apiWindow { return apiWindow }
+        let controller = APIWindowController()
+        controller.onClosed = { [weak self] in
+            self?.apiWindow = nil
+        }
+        apiWindow = controller
         return controller
     }
 
@@ -2366,6 +2398,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             HotkeyManager.HotkeyID.recording.rawValue: settingsStore.recordingHotkey,
             HotkeyManager.HotkeyID.downloader.rawValue: settingsStore.downloaderHotkey,
             HotkeyManager.HotkeyID.pastePlainText.rawValue: settingsStore.pastePlainTextHotkey,
+            HotkeyManager.HotkeyID.apiClient.rawValue: settingsStore.apiClientHotkey,
             HotkeyManager.HotkeyID.windowLeft.rawValue: settingsStore.windowLeftHotkey,
             HotkeyManager.HotkeyID.windowRight.rawValue: settingsStore.windowRightHotkey,
             HotkeyManager.HotkeyID.windowMaximize.rawValue: settingsStore.windowMaximizeHotkey,
@@ -2403,6 +2436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             HotkeyManager.HotkeyID.recording.rawValue: "录屏",
             HotkeyManager.HotkeyID.downloader.rawValue: "下载器",
             HotkeyManager.HotkeyID.pastePlainText.rawValue: "粘贴为纯文本",
+            HotkeyManager.HotkeyID.apiClient.rawValue: "API 请求",
             HotkeyManager.HotkeyID.windowLeft.rawValue: "窗口左半屏",
             HotkeyManager.HotkeyID.windowRight.rawValue: "窗口右半屏",
             HotkeyManager.HotkeyID.windowMaximize.rawValue: "窗口最大化",

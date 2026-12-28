@@ -153,6 +153,7 @@ final class SettingsWindowController: NSWindowController {
     private var devToolRecorder: HotkeyRecorderView?
     private var cleanerRecorder: HotkeyRecorderView?
     private var downloaderRecorder: HotkeyRecorderView?
+    private var apiRecorder: HotkeyRecorderView?
     private var pastePlainTextRecorder: HotkeyRecorderView?
     private var selectionBarRecorder: HotkeyRecorderView?
     /// 1.33.0 window actions with optional (initially unassigned) bindings.
@@ -869,6 +870,7 @@ final class SettingsWindowController: NSWindowController {
         devToolRecorder?.setHotkey(store.devToolHotkey)
         cleanerRecorder?.setHotkey(store.cleanerHotkey)
         downloaderRecorder?.setHotkey(store.downloaderHotkey)
+        apiRecorder?.setHotkey(store.apiClientHotkey)
         pastePlainTextRecorder?.setHotkey(store.pastePlainTextHotkey)
         selectionBarRecorder?.setHotkey(store.selectionBarHotkey)
         for (action, recorder) in extraWindowRecorders {
@@ -1064,6 +1066,7 @@ final class SettingsWindowController: NSWindowController {
             ("开发工具", store.devToolHotkey, .devTool),
             ("清理", store.cleanerHotkey, .cleaner),
             ("下载器", store.downloaderHotkey, .downloader),
+            ("API 请求", store.apiClientHotkey, .apiClient),
             ("粘贴为纯文本", store.pastePlainTextHotkey, .pastePlainText),
             ("窗口左半屏", store.windowLeftHotkey, .windowLeft),
             ("窗口右半屏", store.windowRightHotkey, .windowRight),
@@ -1091,6 +1094,7 @@ final class SettingsWindowController: NSWindowController {
             case .devTool: devToolRecorder = recorder
             case .cleaner: cleanerRecorder = recorder
             case .downloader: downloaderRecorder = recorder
+            case .apiClient: apiRecorder = recorder
             case .pastePlainText: pastePlainTextRecorder = recorder
             case .selectionBar: selectionBarRecorder = recorder
             case .windowLeft, .windowRight, .windowMaximize, .windowCenter, .windowNextDisplay,
@@ -2876,6 +2880,7 @@ final class SettingsWindowController: NSWindowController {
         case .devTool: return store.devToolHotkey
         case .cleaner: return store.cleanerHotkey
         case .downloader: return store.downloaderHotkey
+        case .apiClient: return store.apiClientHotkey
         case .pastePlainText: return store.pastePlainTextHotkey
         case .selectionBar: return store.selectionBarHotkey
         case .windowLeft: return store.windowLeftHotkey
@@ -2922,6 +2927,7 @@ final class SettingsWindowController: NSWindowController {
         case .devTool: store.devToolHotkey = hotkey
         case .cleaner: store.cleanerHotkey = hotkey
         case .downloader: store.downloaderHotkey = hotkey
+        case .apiClient: store.apiClientHotkey = hotkey
         case .pastePlainText: store.pastePlainTextHotkey = hotkey
         case .selectionBar:
             store.selectionBarHotkey = hotkey
@@ -2960,6 +2966,7 @@ final class SettingsWindowController: NSWindowController {
         case .devTool: return devToolRecorder
         case .cleaner: return cleanerRecorder
         case .downloader: return downloaderRecorder
+        case .apiClient: return apiRecorder
         case .pastePlainText: return pastePlainTextRecorder
         case .selectionBar: return selectionBarRecorder
         // Window rows are created on the fly and never refreshed afterwards,
@@ -3173,6 +3180,7 @@ final class SettingsWindowController: NSWindowController {
         if store.devToolHotkey == hotkey { return "开发工具" }
         if store.cleanerHotkey == hotkey { return "清理" }
         if store.downloaderHotkey == hotkey { return "下载器" }
+        if store.apiClientHotkey == hotkey { return "API 请求" }
         if store.pastePlainTextHotkey == hotkey { return "粘贴为纯文本" }
         if store.selectionBarHotkey == hotkey { return "划词动作条" }
         if store.windowLeftHotkey == hotkey { return "左半屏" }

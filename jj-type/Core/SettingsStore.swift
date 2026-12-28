@@ -47,6 +47,7 @@ final class SettingsStore {
         static let hotkeyWindowNextDisplay = "jjtype.hotkey.windowNextDisplay"
         static let hotkeyRecording = "jjtype.hotkey.recording"
         static let hotkeyDownloader = "jjtype.hotkey.downloader"
+        static let hotkeyAPIClient = "jjtype.hotkey.apiClient"
         static let hotkeyPastePlain = "jjtype.hotkey.pastePlain"
         static let hotkeyWindowLeftThird = "jjtype.hotkey.windowLeftThird"
         static let hotkeyWindowLeftTwoThirds = "jjtype.hotkey.windowLeftTwoThirds"
@@ -347,6 +348,12 @@ final class SettingsStore {
     var downloaderHotkey: Hotkey {
         get { hotkey(forKey: Key.hotkeyDownloader) ?? .defaultDownloader }
         set { saveHotkey(newValue, forKey: Key.hotkeyDownloader); onHotkeyChanged?() }
+    }
+
+    /// ⌥A — opens (or raises) the API request window.
+    var apiClientHotkey: Hotkey {
+        get { hotkey(forKey: Key.hotkeyAPIClient) ?? .defaultAPIClient }
+        set { saveHotkey(newValue, forKey: Key.hotkeyAPIClient); onHotkeyChanged?() }
     }
 
     // MARK: - Window tiling hotkeys
