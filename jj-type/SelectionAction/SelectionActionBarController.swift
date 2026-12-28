@@ -18,7 +18,6 @@
 
 import AppKit
 import Carbon.HIToolbox
-import ObjectiveC
 
 final class SelectionActionBarController {
     static let shared = SelectionActionBarController()
@@ -251,12 +250,7 @@ final class SelectionActionBarController {
     }
 
     private func chip(title: String, handler: @escaping () -> Void) -> NSButton {
-        let button = NSButton(title: title, target: nil, action: nil)
-        button.bezelStyle = .rounded
-        button.controlSize = .small
-        button.font = .systemFont(ofSize: 12)
-        button.onAction = { _ in handler() }
-        return button
+        ChipButton(title: title, handler: handler)
     }
 
     /// Below the selection end point; when there is not enough room below
@@ -309,23 +303,30 @@ final class SelectionActionBarController {
     }
 }
 
-/// Compact target/action-through-closure extension (keeps chip wiring local).
-private extension NSButton {
-    typealias ActionHandler = (NSButton) -> Void
-    private struct AssociatedKey {
-        static var handler = "jjtype.actionHandler"
+/// Chip button that runs a closure on click.
+///
+/// This is deliberately a subclass rather than an `NSButton` extension backed by
+/// `objc_setAssociatedObject`: the old key was `&AssociatedKey.handler` on a
+/// `static var String`, and taking the address of a String exposes its internal
+/// representation instead of a stable address (the compiler warns about exactly
+/// this), so the getter could fail to find the handler and a chip click did
+/// nothing at all.
+private final class ChipButton: NSButton {
+    private let handler: () -> Void
+
+    init(title: String, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(frame: .zero)
+        self.title = title
+        bezelStyle = .rounded
+        controlSize = .small
+        font = .systemFont(ofSize: 12)
+        target = self
+        action = #selector(clickHandler)
     }
 
-    var onAction: ActionHandler? {
-        get { objc_getAssociatedObject(self, &AssociatedKey.handler) as? ActionHandler }
-        set {
-            objc_setAssociatedObject(self, &AssociatedKey.handler, newValue, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-            target = self
-            action = #selector(invokeAssociatedHandler)
-        }
-    }
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    @objc private func invokeAssociatedHandler() {
-        onAction?(self)
-    }
+    @objc private func clickHandler() { handler() }
 }

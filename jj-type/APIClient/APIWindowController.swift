@@ -205,6 +205,10 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
     }
 
     func windowWillClose(_ notification: Notification) {
+        // AppKit fires this BEFORE the close animation finishes, and the shrinking window
+        // keeps emitting move/resize callbacks — without the latch the animation's end
+        // geometry would overwrite the good rect.
+        persistsFrame = false
         releaseHeavyState()
         DispatchQueue.main.async { [weak self] in self?.onClosed?() }
     }
@@ -1179,7 +1183,17 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
                APICollectionStore.findRequest(collections, id: id) == nil { return nil }
             let tab = APIOpenTab(spec: state.spec)
             tab.savedRequestID = state.savedRequestID
-            tab.name = state.name
+            // An UNBOUND tab took its name from the old default that included the
+            // method; the badge already shows it, so the prefix goes. A tab bound
+            // to a saved request keeps its record name so title and sidebar agree.
+            var restoredName = state.savedRequestID == nil
+                ? APIRequestSpec.strippingMethodPrefix(state.name)
+                : state.name
+            // The pre-1.42.2 default for an EMPTY url was 「GET 请求」; stripped it reads
+            // 「请求」, which is not the current default 「新建请求」, so a brand-new restored
+            // tab would wear the unsaved-dot and 关闭 would ask whether to keep nothing.
+            if state.savedRequestID == nil, restoredName == "请求" { restoredName = "新建请求" }
+            tab.name = restoredName
             return tab
         }
     }
@@ -1990,36 +2004,86 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         presentSaveAs(targetTab: tab)
     }
 
+    /// `base`, suffixed with ` 2` / ` 3` … when that title is already held by ANOTHER
+    /// request in the given container. Titles no longer embed the method (the badge paints
+    /// it), so two requests on one path collide on the same default name, and saving
+    /// reuses a same-name record — without this the older request would be retired silently.
+    private func uniqueSaveName(_ base: String, collectionID: UUID, folderID: UUID?,
+                                except id: UUID?) -> String {
+        let taken = Set(collectionRequests(collectionID: collectionID, folderID: folderID)
+            .filter { $0.id != id }
+            .map { $0.name.lowercased() })
+        guard taken.contains(base.lowercased()) else { return base }
+        var index = 2
+        while taken.contains("\(base) \(index)".lowercased()) { index += 1 }
+        return "\(base) \(index)"
+    }
+
     private func presentSaveAs(targetTab tab: APIOpenTab) {
         guard !collections.isEmpty || ensureMyCollection() else { return }
         let alert = NSAlert()
         alert.messageText = "保存请求"
-        alert.informativeText = "同名请求会被覆盖。"
-        let nameField = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
-        nameField.stringValue = editingRequestName ?? tab.spec.suggestedName
+        alert.informativeText = "同名且同方法的请求会被覆盖；同名为其他方法的请求会另存新名称。"
+        let nameField = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
         nameField.placeholderString = "请求名称"
-        let location = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 300, height: 26))
+        let location = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 340, height: 26))
         location.pullsDown = false
         populateSaveTargets(location, preferred: tab.savedRequestID)
-        let stack = NSStackView(views: [nameField, location])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 8
-        alert.accessoryView = stack
+        var defaultName = editingRequestName ?? tab.spec.suggestedName
+        // A title no longer carries the method (the badge paints it), so a GET and a POST
+        // of one path share the same default name — and the save below overwrites a
+        // same-name record. Only a clash with a DIFFERENT method is dodged: re-saving over
+        // the same-method record is the update the user asked for, and the dialog says so.
+        if editingRequestName == nil,
+           let target = location.selectedItem?.representedObject as? APISaveTarget,
+           collectionRequests(collectionID: target.collectionID, folderID: target.folderID)
+               .contains(where: {
+                   $0.name == defaultName
+                       && $0.id != tab.savedRequestID
+                       && $0.spec.method != tab.spec.method
+               }) {
+            defaultName = uniqueSaveName(defaultName, collectionID: target.collectionID,
+                                         folderID: target.folderID, except: tab.savedRequestID)
+        }
+        nameField.stringValue = defaultName
+        // The accessory is placed by FRAME. An Auto-Layout `NSStackView` here
+        // arrives with a zero frame, so NSAlert derives no geometry from it and
+        // the field ends up painted over the message text (what the 保存 dialog
+        // looked like). Container coordinates are bottom-up, so the name field
+        // sits above the collection popup.
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 62))
+        nameField.frame = NSRect(x: 0, y: 36, width: 340, height: 24)
+        location.frame = NSRect(x: 0, y: 2, width: 340, height: 26)
+        accessory.addSubview(nameField)
+        accessory.addSubview(location)
+        alert.accessoryView = accessory
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "取消")
         alert.window.initialFirstResponder = nameField
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
-        let name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        var name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let typedName = name
         guard !name.isEmpty else {
             setRequestStatus("请求名称不能为空", color: .systemRed)
             return
         }
         guard let target = location.selectedItem?.representedObject as? APISaveTarget else { return }
-        // Same-name request in the chosen folder → overwrite it in place.
-        let existing = collectionRequests(collectionID: target.collectionID, folderID: target.folderID)
-            .first { $0.name == name }
+        // Same-name request in the chosen folder → overwrite it in place, which is what
+        // the dialog announces. A record that shares only the NAME but uses a DIFFERENT
+        // method is a different endpoint, so it is not silently retired — it gets its own
+        // title. The prefill covers the folder open when the dialog appeared; this covers
+        // a folder the user switches to or types over.
+        let siblings = collectionRequests(collectionID: target.collectionID, folderID: target.folderID)
+        let sameName = siblings.first { $0.name == name }
+        var existing = sameName
+        if let clash = sameName,
+           clash.id != tab.savedRequestID,
+           clash.spec.method != tab.spec.method {
+            name = uniqueSaveName(name, collectionID: target.collectionID,
+                                  folderID: target.folderID, except: nil)
+            existing = nil
+        }
         let saved = APISavedRequest(id: existing?.id ?? UUID(), name: name, spec: tab.spec)
         if existing != nil {
             collections = APICollectionStore.updatingRequest(collections, saved)
@@ -2031,7 +2095,12 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         tab.savedRequestID = saved.id
         tab.name = saved.name
         editingRequestName = saved.name
-        finishSave(tab: tab, request: saved, message: "已保存到「\(target.title)」")
+        // An auto-rename must be visible: otherwise the entry appears under a title the
+        // user never typed and the overwrite they expected simply does not happen.
+        let message = name == typedName
+            ? "已保存到「\(target.title)」"
+            : "已保存为「\(saved.name)」（同名请求已存在）"
+        finishSave(tab: tab, request: saved, message: message)
     }
 
     private func finishSave(tab: APIOpenTab, request: APISavedRequest, message: String) {
@@ -2231,6 +2300,7 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         isLoading = true
         hasResponse = false
         updateSendButton(title: "取消", symbol: "xmark")
+        responseStatusLabel.isHidden = false
         responseStatusLabel.stringValue = "请求中…"
         responseStatusLabel.textColor = .secondaryLabelColor
         responseMetaLabel.stringValue = ""
@@ -2261,6 +2331,10 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         hasResponse = false
         isLoading = false
         responseTreeRoot = nil
+        // No response yet ⇒ no status. Left visible, 「尚未发送」 sat in the same
+        // 13-pt semibold row as the Body / Headers tabs and read as a third tab.
+        responseStatusLabel.isHidden = true
+        responseMetaLabel.isHidden = true
         responseStatusLabel.stringValue = "尚未发送"
         responseStatusLabel.textColor = .secondaryLabelColor
         responseMetaLabel.stringValue = ""
@@ -2298,6 +2372,8 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
     private func apply(presentation: APIResponsePresentation) {
         hasResponse = true
         responseTreeRoot = presentation.jsonRoot.map { APIJSONNode(key: nil, value: $0) }
+        responseStatusLabel.isHidden = false
+        responseMetaLabel.isHidden = false
         responseStatusLabel.stringValue = "\(presentation.statusCode) \(presentation.statusText)"
         responseStatusLabel.textColor = Self.statusColor(presentation.statusCode)
         var meta = "耗时 \(Self.durationText(presentation.duration)) · \(Self.sizeText(presentation.byteCount))"
@@ -2327,6 +2403,7 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         hasResponse = false
         isLoading = false
         responseTreeRoot = nil
+        responseStatusLabel.isHidden = false
         responseStatusLabel.stringValue = status
         responseStatusLabel.textColor = statusColor
         responseMetaLabel.stringValue = ""
@@ -2392,7 +2469,16 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
 
     @objc private func copyResponseClicked() {
         guard let response = activeTab()?.response else { return }
-        let text = responseTab == 1 ? response.headersText : (response.bodyRawText ?? "")
+        let headers = responseTab == 1
+        let text = headers ? response.headersText : (response.bodyRawText ?? "")
+        // A whole-response copy of nothing would still clear the pasteboard — the user
+        // loses what they had copied and gets 「已复制响应」. Single JSON values are allowed
+        // to be empty (复制值 on `{"note": ""}`), so this guard lives at this call site.
+        guard !text.isEmpty else {
+            CaptureToast.shared.show(headers ? "没有响应头可复制" : "响应体为空",
+                                     symbol: "exclamationmark.triangle")
+            return
+        }
         copyResponseText(text, toast: "已复制响应")
     }
 
@@ -2675,9 +2761,13 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
 
     // MARK: - Frame persistence
 
+    /// Flipped false in `windowWillClose`; a window that has begun closing must not
+    /// rewrite its rect from the animation's intermediate geometry.
+    private var persistsFrame = true
+
     private func saveFrame() {
-        guard let frame = window?.frame else { return }
-        UserDefaults.standard.set(NSStringFromRect(frame), forKey: Self.frameKey)
+        guard persistsFrame, let window, !window.isMiniaturized else { return }
+        UserDefaults.standard.set(NSStringFromRect(window.frame), forKey: Self.frameKey)
     }
 
     private static func clampFrameToVisibleScreen(_ window: NSWindow) {
@@ -2694,6 +2784,12 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         }
         guard let visible = best, visible != frame else { return }
         var clamped = frame
+        // A rect wider/taller than the display (saved on a bigger monitor, then unplugged)
+        // makes the origin clamp below resolve PAST the visible minimum: `maxX - width`
+        // goes negative, so the title bar itself lands off-screen and the window cannot be
+        // dragged back. Fit it first, then re-position.
+        clamped.size.width = min(clamped.size.width, visible.width)
+        clamped.size.height = min(clamped.size.height, visible.height)
         clamped.origin.x = min(max(clamped.origin.x, visible.minX), visible.maxX - clamped.width)
         clamped.origin.y = min(max(clamped.origin.y, visible.minY), visible.maxY - clamped.height)
         window.setFrame(clamped, display: false)

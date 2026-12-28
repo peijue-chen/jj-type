@@ -29,7 +29,12 @@ enum QRError: LocalizedError {
 enum QRService {
     /// Generates a QR code for `text`. `modulePixels` controls crispness —
     /// 10 px per module keeps a pinned 25-module code sharp at 250 pt.
-    static func generateQR(for text: String, modulePixels: Int = 10) throws -> CGImage {
+    ///
+    /// `nonisolated` (like `recognizeQR`): CoreImage needs no main-actor state,
+    /// and the ⌥Q window renders on every keystroke from a detached task — under
+    /// the project's MainActor default this function inherited the actor, so that
+    /// call was an unsynchronized cross-actor hop (a Swift 6 hard error).
+    nonisolated static func generateQR(for text: String, modulePixels: Int = 10) throws -> CGImage {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(text.utf8)
         filter.correctionLevel = "M"

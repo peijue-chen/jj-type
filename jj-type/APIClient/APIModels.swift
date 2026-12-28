@@ -296,17 +296,27 @@ nonisolated struct APIRequestSpec: Codable, Equatable, Sendable {
         }
     }
 
+    /// Default title for a tab / saved request. Deliberately WITHOUT the method:
+    /// every surface that shows this name paints a method badge next to it, so
+    /// "POST intent.json" read as "POST POST intent.json".
     var suggestedName: String {
         let trimmed = trimmedURL
         let candidate = trimmed.contains("://") ? trimmed : "http://" + trimmed
-        guard let url = URL(string: candidate) else {
-            return "\(method.rawValue) 请求"
-        }
+        guard let url = URL(string: candidate) else { return "新建请求" }
         let last = url.lastPathComponent
-        if !last.isEmpty, last != "/" {
-            return "\(method.rawValue) \(last)"
+        if !last.isEmpty, last != "/" { return last }
+        return url.host ?? "新建请求"
+    }
+
+    /// Drops a leading method token from a name produced by the older
+    /// `suggestedName`, which baked the method in while every surface also draws
+    /// a method badge — the two together read as "POST POST intent.json".
+    static func strippingMethodPrefix(_ name: String) -> String {
+        for method in HTTPMethod.allCases where name.hasPrefix(method.rawValue + " ") {
+            let rest = name.dropFirst(method.rawValue.count + 1)
+            if !rest.isEmpty { return String(rest) }
         }
-        return "\(method.rawValue) \(url.host ?? "请求")"
+        return name
     }
 }
 

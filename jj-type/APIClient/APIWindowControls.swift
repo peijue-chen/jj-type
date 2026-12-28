@@ -677,8 +677,15 @@ enum APISidebarTree {
                 || request.name.lowercased().contains(needle)
                 || request.spec.method.rawValue.lowercased().contains(needle)
                 || request.spec.url.lowercased().contains(needle)
-        }.map { APITreeNode(kind: .request($0), children: [], searchText: $0.name.lowercased(),
-                            collectionID: collectionID, folderID: folderID) }
+        }.map { request in
+            // `searchText` feeds NSOutlineView's type-ahead, which the sidebar search
+            // field does NOT go through — and a title no longer carries the method, so
+            // typing "post" would have found nothing here.
+            let haystack = "\(request.name) \(request.spec.method.rawValue) \(request.spec.url)"
+            return APITreeNode(kind: .request(request), children: [],
+                               searchText: haystack.lowercased(),
+                               collectionID: collectionID, folderID: folderID)
+        }
     }
 }
 
