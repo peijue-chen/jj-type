@@ -509,6 +509,9 @@ final class SettingsWindowController: NSWindowController {
         table.headerView = nil
         table.selectionHighlightStyle = .regular
         table.backgroundColor = .clear
+        // `.automatic` resolves to the inset style on macOS 11+, which indents
+        // every row ~16pt away from the card edge it is supposed to align with.
+        table.style = .plain
         table.rowHeight = 44
         table.intercellSpacing = .zero
         scroll.documentView = table
@@ -1146,7 +1149,7 @@ final class SettingsWindowController: NSWindowController {
         launchTable.addTableColumn(tableColumn)
         launchTable.delegate = self
         launchTable.dataSource = self
-        let scroll = makeListScrollView(for: launchTable, rows: 3)
+        let scroll = makeListScrollView(for: launchTable, rows: 5)
 
         let addButton = Theme.primaryButton("新建", symbol: "plus")
         addButton.target = self
@@ -3232,7 +3235,7 @@ extension SettingsWindowController: NSTableViewDataSource, NSTableViewDelegate {
                 ?? item.kind.displayName
             cell.configure(title: item.name, detail: detail,
                            symbol: Self.symbol(for: item.kind), tint: .secondaryLabelColor,
-                           badge: nil)
+                           badge: nil, icon: item.icon, iconSide: 26)
             return cell
         }
         guard row < store.providers.count else { return nil }
@@ -3391,6 +3394,8 @@ final class SettingsListCell: NSTableCellView {
     private let titleLabel = NSTextField(labelWithString: "")
     private let detailLabel = NSTextField(labelWithString: "")
     private let badgeLabel = NSTextField(labelWithString: "")
+    /// Held so a row showing a real bundle icon can widen the tile.
+    private var iconSideConstraints: [NSLayoutConstraint] = []
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -3420,11 +3425,14 @@ final class SettingsListCell: NSTableCellView {
         addSubview(iconView)
         addSubview(textStack)
         addSubview(badgeLabel)
+        let iconWidth = iconView.widthAnchor.constraint(equalToConstant: 18)
+        let iconHeight = iconView.heightAnchor.constraint(equalToConstant: 18)
+        iconSideConstraints = [iconWidth, iconHeight]
         NSLayoutConstraint.activate([
             iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: 18),
-            iconView.heightAnchor.constraint(equalToConstant: 18),
+            iconWidth,
+            iconHeight,
 
             textStack.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 9),
             textStack.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -3438,9 +3446,15 @@ final class SettingsListCell: NSTableCellView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    func configure(title: String, detail: String, symbol: String, tint: NSColor, badge: String?) {
-        iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-        iconView.contentTintColor = tint
+    /// `icon` (a real bundle/folder image) wins over the generic `symbol` glyph.
+    /// Only template images get tinted — painting a colorful app icon with
+    /// `secondaryLabelColor` would render it as a gray silhouette.
+    func configure(title: String, detail: String, symbol: String, tint: NSColor,
+                   badge: String?, icon: NSImage? = nil, iconSide: CGFloat = 18) {
+        let image = icon ?? NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        iconView.image = image
+        iconView.contentTintColor = (image?.isTemplate ?? false) ? tint : nil
+        for constraint in iconSideConstraints { constraint.constant = iconSide }
         titleLabel.stringValue = title
         detailLabel.stringValue = detail
         badgeLabel.stringValue = badge ?? ""
