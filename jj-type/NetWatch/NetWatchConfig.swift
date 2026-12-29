@@ -9,12 +9,105 @@
 
 import Foundation
 
+/// One backup Wi-Fi network, together with the web-authentication credentials
+/// that network needs (if any).
+///
+/// Credentials are never stored here: the Wi-Fi password lives under the SSID
+/// and the portal password under `portal:<SSID>` in the Keychain, so a network
+/// can only be signed in to from the machine that saved it.
+struct BackupNetwork: Equatable {
+    var ssid: String = ""
+
+    /// Address of the login page this network puts in front of the internet, e.g.
+    /// `http://192.168.1.1`. Joining such a Wi-Fi succeeds and still leaves every
+    /// request landing on the portal, so the network is only usable once the
+    /// credentials are posted too. Empty = no web authentication.
+    ///
+    /// A full login endpoint is accepted as well (see `NetWatchProbe.portalEndpoint`).
+    var portalURL: String = ""
+    /// The account typed into the portal's 账号 field.
+    var portalUser: String = ""
+
+    /// True when this network has a portal the watchdog could sign in to.
+    var hasPortalLogin: Bool {
+        !portalURL.isEmpty && !portalUser.isEmpty
+    }
+
+    /// Trims every text field — a name copied from a router page routinely
+    /// carries a trailing space, and SSID matching is exact.
+    func normalized() -> BackupNetwork {
+        var copy = self
+        copy.ssid = copy.ssid.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.portalURL = copy.portalURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.portalUser = copy.portalUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        return copy
+    }
+}
+
+extension BackupNetwork: Codable {
+    /// Hand-written defaults: the synthesized decoder treats every key as
+    /// REQUIRED, so one entry without the optional portal fields would fail the
+    /// whole config decode and silently reset all watchdog settings.
+    private enum CodingKeys: String, CodingKey {
+        case ssid
+        case portalURL
+        case portalUser
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ssid = try container.decodeIfPresent(String.self, forKey: .ssid) ?? ""
+        portalURL = try container.decodeIfPresent(String.self, forKey: .portalURL) ?? ""
+        portalUser = try container.decodeIfPresent(String.self, forKey: .portalUser) ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(ssid, forKey: .ssid)
+        try container.encode(portalURL, forKey: .portalURL)
+        try container.encode(portalUser, forKey: .portalUser)
+    }
+}
+
 struct NetWatchConfig: Equatable {
     var enabled: Bool = false
 
     // MARK: - Backup Wi-Fi
 
-    var backupSSID: String = ""
+    /// Networks to fall back to, MOST PREFERRED FIRST. On an outage the
+    /// watchdog joins them in this order and moves to the next one only when
+    /// the previous cannot be joined or cannot actually carry traffic — so a
+    /// portal that rejects the credentials, a powered-off radio or a dead AP
+    /// costs one network, not the whole fallback chain.
+    ///
+    /// The FIRST entry is also the network the guard-Wi-Fi return path restores
+    /// to when moving back to the guard network fails.
+    var backupNetworks: [BackupNetwork] = []
+
+    /// SSID of the preferred backup network (empty = none configured).
+    var primaryBackupSSID: String {
+        backupNetworks.first?.ssid ?? ""
+    }
+    /// True when the machine should treat `ssid` as one of its own backup
+    /// networks (used by the guard poll, which must not "return" from a network
+    /// the watchdog deliberately switched to).
+    func isBackupSSID(_ ssid: String) -> Bool {
+        !ssid.isEmpty && backupNetworks.contains { $0.ssid == ssid }
+    }
+
+    /// Network entry carrying the portal credentials for `ssid`, if configured.
+    func backupNetwork(for ssid: String) -> BackupNetwork? {
+        guard !ssid.isEmpty else { return nil }
+        return backupNetworks.first { $0.ssid == ssid }
+    }
+
+    /// True when any configured network needs a web login.
+    var hasAnyPortal: Bool {
+        backupNetworks.contains { $0.hasPortalLogin }
+    }
+
+    // MARK: - Wi-Fi interface
+
     /// Empty means "auto-detect the Wi-Fi interface" (usually en0).
     var wifiInterface: String = ""
 
@@ -37,9 +130,10 @@ struct NetWatchConfig: Equatable {
     var guardCheckIntervalSeconds: Int = 3_600
 
     /// True when a usable guard Wi-Fi is configured and switched on (needs a
-    /// backup network to return from, and must differ from it).
+    /// backup network to return from, and must not be one of them).
     var hasGuardWiFi: Bool {
-        guardEnabled && !backupSSID.isEmpty && !guardSSID.isEmpty && guardSSID != backupSSID
+        guardEnabled && !backupNetworks.isEmpty && !guardSSID.isEmpty
+            && !isBackupSSID(guardSSID)
     }
 
     // MARK: - Detection
@@ -122,7 +216,14 @@ struct NetWatchConfig: Equatable {
         copy.recoveryNoticeMinSeconds = min(max(copy.recoveryNoticeMinSeconds, 0), 86_400)
         // 5 minutes .. 24 hours. A shorter heartbeat would just be noise.
         copy.heartbeatIntervalSeconds = min(max(copy.heartbeatIntervalSeconds, 300), 86_400)
-        copy.backupSSID = copy.backupSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.backupNetworks = copy.backupNetworks
+            .map { $0.normalized() }
+            .filter { !$0.ssid.isEmpty }
+        // Two entries for the same network would double the join attempts and make
+        // the password/portal ownership rules ambiguous; keep the first mention,
+        // which is also the one the fallback order already points at.
+        var seenSSIDs = Set<String>()
+        copy.backupNetworks = copy.backupNetworks.filter { seenSSIDs.insert($0.ssid).inserted }
         copy.guardSSID = copy.guardSSID.trimmingCharacters(in: .whitespacesAndNewlines)
         copy.guardCheckDelaySeconds = min(max(copy.guardCheckDelaySeconds, 60), 86_400)
         copy.guardCheckIntervalSeconds = min(max(copy.guardCheckIntervalSeconds, 300), 86_400)
@@ -143,7 +244,7 @@ struct NetWatchConfig: Equatable {
 
     /// True when the watchdog has enough information to do its job.
     var isRunnable: Bool {
-        enabled && !backupSSID.isEmpty
+        enabled && !backupNetworks.isEmpty
     }
 }
 
@@ -152,7 +253,7 @@ struct NetWatchConfig: Equatable {
 extension NetWatchConfig: Codable {
     private enum CodingKeys: String, CodingKey {
         case enabled
-        case backupSSID
+        case backupNetworks
         case wifiInterface
         case guardEnabled
         case guardSSID
@@ -178,13 +279,33 @@ extension NetWatchConfig: Codable {
         case heartbeatIntervalSeconds
     }
 
+    /// Keys written by builds that supported only ONE backup network.
+    private enum LegacyBackupKeys: String, CodingKey {
+        case backupSSID
+        case portalURL
+        case portalUser
+    }
+
     /// Decode with per-field fallbacks so a config written by an older build
     /// (missing newer keys) never fails to load.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let fallback = NetWatchConfig.default
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? fallback.enabled
-        backupSSID = try container.decodeIfPresent(String.self, forKey: .backupSSID) ?? fallback.backupSSID
+        var networks = try container.decodeIfPresent([BackupNetwork].self, forKey: .backupNetworks) ?? []
+        // A config from before backup networks existed carries one flat
+        // SSID + portal pair; promote it so an upgrade keeps working.
+        if networks.isEmpty,
+           let legacy = try? decoder.container(keyedBy: LegacyBackupKeys.self),
+           let ssid = (try? legacy.decodeIfPresent(String.self, forKey: .backupSSID)) ?? nil,
+           !ssid.isEmpty {
+            networks = [BackupNetwork(
+                ssid: ssid,
+                portalURL: (try? legacy.decodeIfPresent(String.self, forKey: .portalURL)) ?? nil ?? "",
+                portalUser: (try? legacy.decodeIfPresent(String.self, forKey: .portalUser)) ?? nil ?? ""
+            )]
+        }
+        backupNetworks = networks
         wifiInterface = try container.decodeIfPresent(String.self, forKey: .wifiInterface) ?? fallback.wifiInterface
         guardEnabled = try container.decodeIfPresent(Bool.self, forKey: .guardEnabled) ?? fallback.guardEnabled
         guardSSID = try container.decodeIfPresent(String.self, forKey: .guardSSID) ?? fallback.guardSSID

@@ -35,7 +35,9 @@ nonisolated struct CommandResult {
 ///   .noLink       — 物理链路都不通 (no interface, or gateway unreachable).
 ///                   不要先打 API；直接走「备用网络 + OpenVPN」。
 ///   .localOnly    — 国内通、国外不通。出国的那条路断了。
-///                   直接重启 OpenVPN（关掉再打开），不要切网络。
+///                   在备用 Wi-Fi 上 = 隧道掉了 → 直接重启 OpenVPN（关掉再打开），
+///                   不要切网络；在坚守 Wi-Fi 上 = 这个网络本身不能用了（坚守不跑
+///                   OpenVPN）→ 当成断网走备用网络链路，见 `handleGuardOverseasBlock`。
 ///   .overseasOK   — 国外链接真的能访问。这才是「VPN 通了」的实证。
 ///
 /// `overseasOK` is deliberately based on a real HTTPS request rather than
@@ -768,6 +770,100 @@ nonisolated enum NetWatchProbe {
             Thread.sleep(forTimeInterval: 0.5)
         }
         return false
+    }
+
+    // MARK: - Captive-portal web login
+
+    /// RC4 keystream over `src`, lowercase hex — byte-for-byte what the portal's
+    /// own `do_encrypt_rc4` produces for an ASCII password (the JS works on UTF-16
+    /// code units, this on UTF-8 bytes, so a non-ASCII password would diverge).
+    ///
+    /// Sangfor AC does not encrypt the password for security; it only keeps it
+    /// out of the URL bar. The key is the same millisecond timestamp sent back
+    /// as `auth_tag`, so both halves have to come from one clock read.
+    static func rc4Hex(_ src: String, key: String) -> String {
+        let password = Array(key.utf8)
+        guard !password.isEmpty else { return "" }
+        var box = Array(0...255)
+        var j = 0
+        for i in 0..<256 {
+            j = (j + box[i] + Int(password[i % password.count])) % 256
+            box.swapAt(i, j)
+        }
+        var out = ""
+        out.reserveCapacity(src.utf8.count * 2)
+        var a = 0
+        var b = 0
+        for byte in src.utf8 {
+            a = (a + 1) % 256
+            b = (b + box[a]) % 256
+            box.swapAt(a, b)
+            out += String(format: "%02x", Int(byte) ^ Int(box[(box[a] + box[b]) % 256]))
+        }
+        return out
+    }
+
+    /// Turns the address the user types (the one they open in a browser) into the
+    /// login endpoint. A path that already names `login.php` is kept as typed.
+    static func portalEndpoint(_ address: String) -> String {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let withScheme = trimmed.contains("://") ? trimmed : "http://\(trimmed)"
+        guard let url = URL(string: withScheme) else { return withScheme }
+        if url.lastPathComponent == "login.php" { return withScheme }
+        return withScheme.hasSuffix("/")
+            ? withScheme + "ac_portal/login.php"
+            : withScheme + "/ac_portal/login.php"
+    }
+
+    struct PortalLoginResult {
+        let success: Bool
+        /// The portal's own message ("logon success" / 注销失败…), or the curl
+        /// failure when the request never got an answer.
+        let message: String
+    }
+
+    /// Signs in to a Sangfor AC web-auth portal (`/ac_portal/login.php`).
+    ///
+    /// Verified live against a Sangfor AC deployment (2026-12-28): one cookie-less POST
+    /// answers `{"success":true,"msg":"logon success"}` in ~70 ms and the link is
+    /// usable immediately — no session cookie, captcha or JS handshake needed.
+    /// The portal keys the session to the client IP + MAC, so the request is
+    /// BOUND to the Wi-Fi interface: an unbound one may leave through a working
+    /// wired default route and authenticate the wrong host.
+    static func loginPortal(endpoint: String,
+                           user: String,
+                           password: String,
+                           interface: String?) -> PortalLoginResult {
+        let url = portalEndpoint(endpoint)
+        guard !url.isEmpty, !user.isEmpty, !password.isEmpty else {
+            return PortalLoginResult(success: false, message: "认证地址 / 账号 / 密码不完整")
+        }
+        let tag = String(Int64(Date().timeIntervalSince1970 * 1000))
+        var arguments = ["-s", "--max-time", "10", "-X", "POST",
+                         "--data-urlencode", "opr=pwdLogin",
+                         "--data-urlencode", "userName=\(user)",
+                         "--data-urlencode", "pwd=\(rc4Hex(password, key: tag))",
+                         "--data-urlencode", "auth_tag=\(tag)",
+                         "--data-urlencode", "rememberPwd=1"]
+        if let interface, !interface.isEmpty {
+            arguments.append(contentsOf: ["--interface", interface])
+        }
+        arguments.append(url)
+        let result = run("/usr/bin/curl", arguments, timeout: 13)
+        let body = result.trimmedOut
+        guard !body.isEmpty else {
+            return PortalLoginResult(success: false,
+                                     message: "无响应（\(result.stderr.isEmpty ? "exit \(result.exitCode)" : result.stderr))")
+        }
+        if let data = body.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let message = (json["msg"] as? String) ?? body
+            // `success` is a real boolean in every observed reply; a missing key
+            // counts as a failure rather than guessing from the text.
+            return PortalLoginResult(success: (json["success"] as? Bool) ?? false, message: message)
+        }
+        return PortalLoginResult(success: false, message: "响应无法解析：\(body.prefix(120))")
     }
 
     // MARK: - VPN actions

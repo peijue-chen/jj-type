@@ -124,6 +124,8 @@ struct SettingsBackup: Codable {
     var apiKeys: [String: String]?
     /// NetWatch Wi-Fi SSID → password (plaintext).
     var wifiPasswords: [String: String]?
+    /// NetWatch SSID → 网页认证 password (plaintext, same file rules).
+    var portalPasswords: [String: String]?
 }
 
 enum SettingsBackupService {
@@ -183,12 +185,17 @@ enum SettingsBackupService {
             }
         }
         var wifiPasswords: [String: String] = [:]
+        var portalPasswords: [String: String] = [:]
         if let data = defaults.data(forKey: SettingsStore.Key.netWatchConfig),
            let net = try? JSONDecoder().decode(NetWatchConfig.self, from: data) {
-            let ssids = [net.backupSSID, net.guardSSID].filter { !$0.isEmpty }
-            for ssid in ssids {
+            // Every configured network: backup lists hold several entries now.
+            let ssids = net.backupNetworks.map(\.ssid) + [net.guardSSID]
+            for ssid in ssids where !ssid.isEmpty {
                 if let password = KeychainStore.loadWiFiPassword(ssid: ssid), !password.isEmpty {
                     wifiPasswords[ssid] = password
+                }
+                if let password = KeychainStore.loadPortalPassword(ssid: ssid), !password.isEmpty {
+                    portalPasswords[ssid] = password
                 }
             }
         }
@@ -200,7 +207,8 @@ enum SettingsBackupService {
                               exportedAt: Date(),
                               defaults: exported,
                               apiKeys: apiKeys.isEmpty ? nil : apiKeys,
-                              wifiPasswords: wifiPasswords.isEmpty ? nil : wifiPasswords)
+                              wifiPasswords: wifiPasswords.isEmpty ? nil : wifiPasswords,
+                              portalPasswords: portalPasswords.isEmpty ? nil : portalPasswords)
     }
 
     static func encode(_ backup: SettingsBackup) throws -> Data {
@@ -243,7 +251,7 @@ enum SettingsBackupService {
         var oldSSIDs: [String] = []
         if let data = defaults.data(forKey: SettingsStore.Key.netWatchConfig),
            let net = try? JSONDecoder().decode(NetWatchConfig.self, from: data) {
-            oldSSIDs = [net.backupSSID, net.guardSSID].filter { !$0.isEmpty }
+            oldSSIDs = (net.backupNetworks.map(\.ssid) + [net.guardSSID]).filter { !$0.isEmpty }
         }
 
         // Overwrite only keys present in this backup. Removing every current
@@ -275,6 +283,14 @@ enum SettingsBackupService {
             }
             for (ssid, password) in passwords where !ssid.isEmpty {
                 KeychainStore.saveWiFiPassword(password, ssid: ssid)
+            }
+        }
+        if let passwords = backup.portalPasswords {
+            for ssid in oldSSIDs {
+                KeychainStore.deletePortalPassword(ssid: ssid)
+            }
+            for (ssid, password) in passwords where !ssid.isEmpty {
+                KeychainStore.savePortalPassword(password, ssid: ssid)
             }
         }
     }

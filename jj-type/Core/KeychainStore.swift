@@ -34,11 +34,44 @@ enum KeychainStore {
     }
 
     private static func netWatchQuery(ssid: String) -> [String: Any] {
+        netWatchQuery(account: ssid)
+    }
+
+    private static func netWatchQuery(account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: netWatchService,
-            kSecAttrAccount as String: ssid,
+            kSecAttrAccount as String: account,
         ]
+    }
+
+    private static func saveNetWatchSecret(_ secret: String, account: String) -> Bool {
+        guard !account.isEmpty else { return false }
+        let data = Data(secret.utf8)
+        let query = netWatchQuery(account: account)
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if updateStatus == errSecSuccess { return true }
+        guard updateStatus == errSecItemNotFound else { return false }
+
+        var addQuery = query
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+    }
+
+    private static func loadNetWatchSecret(account: String) -> String? {
+        guard !account.isEmpty else { return nil }
+        var query = netWatchQuery(account: account)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     /// Saves (insert or update) the API key for a provider. Throws on Keychain failure
@@ -90,36 +123,38 @@ enum KeychainStore {
     /// Returns false when the Keychain rejects the write.
     @discardableResult
     static func saveWiFiPassword(_ password: String, ssid: String) -> Bool {
-        guard !ssid.isEmpty else { return false }
-        let data = Data(password.utf8)
-        let query = netWatchQuery(ssid: ssid)
-        let attributes: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-        ]
-        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if updateStatus == errSecSuccess { return true }
-        guard updateStatus == errSecItemNotFound else { return false }
-
-        var addQuery = query
-        addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        saveNetWatchSecret(password, account: ssid)
     }
 
     static func loadWiFiPassword(ssid: String) -> String? {
-        guard !ssid.isEmpty else { return nil }
-        var query = netWatchQuery(ssid: ssid)
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        loadNetWatchSecret(account: ssid)
     }
 
     static func deleteWiFiPassword(ssid: String) {
         guard !ssid.isEmpty else { return }
         SecItemDelete(netWatchQuery(ssid: ssid) as CFDictionary)
+    }
+
+    // MARK: - NetWatch captive-portal (网页认证) password
+
+    /// Keyed by the Wi-Fi it belongs to, so changing the backup SSID retires the
+    /// credential rather than pointing a live password at a different network's
+    /// login page.
+    @discardableResult
+    static func savePortalPassword(_ password: String, ssid: String) -> Bool {
+        saveNetWatchSecret(password, account: portalAccount(ssid: ssid))
+    }
+
+    static func loadPortalPassword(ssid: String) -> String? {
+        loadNetWatchSecret(account: portalAccount(ssid: ssid))
+    }
+
+    static func deletePortalPassword(ssid: String) {
+        guard !ssid.isEmpty else { return }
+        SecItemDelete(netWatchQuery(account: portalAccount(ssid: ssid)) as CFDictionary)
+    }
+
+    private static func portalAccount(ssid: String) -> String {
+        "portal:\(ssid)"
     }
 }

@@ -12,15 +12,170 @@ import CoreLocation
 import UniformTypeIdentifiers
 
 @MainActor
+/// Text-field width inside a card form column: the 300 pt every other field uses,
+/// minus the 22 pt reveal button and the 6 pt gap, so a password row is exactly as
+/// wide as the rows above it.
+private let netWatchPasswordFieldWidth: CGFloat = 272
+
+/// Total width of a password slot (field + gap + reveal button).
+private let netWatchPasswordSlotWidth: CGFloat = 300
+
+/// A password input that can be shown in plaintext.
+///
+/// A live `NSSecureTextField` cannot be un-masked (its cell exposes no `isSecure`), so
+/// the slot holds a secure field and a plain twin and shows exactly one of them. The
+/// text is carried across on every swap: revealing never drops what was typed, and
+/// editing while revealed still lands in the value the page reads and saves.
+///
+/// The two halves are pinned to the SAME frame inside a fixed-width host instead of
+/// sitting in an `NSStackView`: a stack view changes its own fitting width when an
+/// arranged subview is hidden, and the form grid — which stretches this cell to the
+/// full row width — then re-divides the slack between its columns, which moved every
+/// field in that row sideways by ~146 pt on each click. Fixed geometry cannot move.
+@MainActor
+final class PasswordField: NSObject {
+    let slot = NSView()
+    let secure = NSSecureTextField()
+    let plain = NSTextField()
+    private let eye: NSButton
+    private(set) var isRevealed = false
+
+    /// The field on screen right now.
+    var visibleField: NSTextField { isRevealed ? plain : secure }
+
+    var stringValue: String {
+        get { visibleField.stringValue }
+        set {
+            secure.stringValue = newValue
+            plain.stringValue = newValue
+        }
+    }
+
+    init(placeholder: String) {
+        eye = Theme.iconButton(symbol: "eye", toolTip: "显示明文")
+        super.init()
+        for field in [secure, plain] {
+            field.placeholderString = placeholder
+            field.translatesAutoresizingMaskIntoConstraints = false
+            slot.addSubview(field)
+        }
+        slot.translatesAutoresizingMaskIntoConstraints = false
+        slot.addSubview(eye)
+        NSLayoutConstraint.activate([
+            // Every anchor pair here shares `slot` as the common ancestor, so all of
+            // them are created AFTER the subviews were added.
+            secure.widthAnchor.constraint(equalToConstant: netWatchPasswordFieldWidth),
+            plain.widthAnchor.constraint(equalToConstant: netWatchPasswordFieldWidth),
+            secure.leadingAnchor.constraint(equalTo: slot.leadingAnchor),
+            plain.leadingAnchor.constraint(equalTo: slot.leadingAnchor),
+            slot.widthAnchor.constraint(equalToConstant: netWatchPasswordSlotWidth),
+            // The secure half defines the slot height; the plain twin copies it so the
+            // swap never changes the row height either.
+            secure.topAnchor.constraint(equalTo: slot.topAnchor),
+            secure.bottomAnchor.constraint(equalTo: slot.bottomAnchor),
+            plain.centerYAnchor.constraint(equalTo: slot.centerYAnchor),
+            plain.heightAnchor.constraint(equalTo: secure.heightAnchor),
+            eye.leadingAnchor.constraint(
+                equalTo: slot.leadingAnchor, constant: netWatchPasswordFieldWidth + 6),
+            eye.trailingAnchor.constraint(equalTo: slot.trailingAnchor),
+            eye.centerYAnchor.constraint(equalTo: slot.centerYAnchor),
+        ])
+        plain.isHidden = true
+        eye.target = self
+        eye.action = #selector(toggleReveal)
+    }
+
+    func useDelegate(_ delegate: NSTextFieldDelegate) {
+        secure.delegate = delegate
+        plain.delegate = delegate
+    }
+
+    /// True for either half of this input — only one is ever on screen, so the page's
+    /// text-change routing has to accept both.
+    func owns(_ field: NSTextField?) -> Bool {
+        field === secure || field === plain
+    }
+
+    @objc private func toggleReveal() {
+        let value = visibleField.stringValue
+        let responder = slot.window?.firstResponder
+        let wasEditing = responder === secure.currentEditor() || responder === plain.currentEditor()
+        isRevealed.toggle()
+        secure.stringValue = value
+        plain.stringValue = value
+        secure.isHidden = isRevealed
+        plain.isHidden = !isRevealed
+        Theme.setSymbol(isRevealed ? "eye.slash" : "eye", on: eye)
+        let tip = isRevealed ? "隐藏明文" : "显示明文"
+        eye.toolTip = tip
+        eye.setAccessibilityLabel(tip)
+        // The field editor belongs to the hidden half otherwise, so the rest of the
+        // typing would go nowhere.
+        if wasEditing { slot.window?.makeFirstResponder(visibleField) }
+    }
+}
+
 final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
     let view: NSScrollView
 
     private let service: NetWatchService
     private var config: NetWatchConfig
-    /// The SSID whose password is currently in the field. When the user edits
-    /// the SSID, the password no longer belongs to it and must not be written
-    /// under the new name (that would silently corrupt another network's key).
-    private var passwordOwnerSSID: String = ""
+
+    /// One backup Wi-Fi entry of the fallback list, holding its own fields.
+    ///
+    /// `passwordOwner` / `portalPasswordOwner` record which SSID the password text
+    /// in that row was typed for: editing the SSID must NOT write the old network's
+    /// password under the new name (that silently corrupts the other network's key).
+    @MainActor
+    private final class BackupRow {
+        let ssid = NSTextField()
+        let password = PasswordField(placeholder: "Wi-Fi 密码（保存在钥匙串）")
+        let portalURL = NSTextField()
+        let portalUser = NSTextField()
+        let portalPassword = PasswordField(placeholder: "保存在钥匙串")
+        var passwordOwner = ""
+        var portalPasswordOwner = ""
+        let container = NSStackView()
+        /// "备用网络 1"… — the ordinal IS the fallback order, so it is re-numbered
+        /// whenever the list changes rather than being a static caption.
+        let title = NSTextField(labelWithString: "备用网络")
+        let statusLabel = NSTextField(wrappingLabelWithString: "")
+        let testButton = Theme.button("测试连接", symbol: "network")
+        let upButton = Theme.button("上移", symbol: "chevron.up")
+        let downButton = Theme.button("下移", symbol: "chevron.down")
+        let removeButton = Theme.button("删除", symbol: "trash")
+        init() {
+            container.orientation = .vertical
+            container.alignment = .leading
+            container.spacing = 8
+            container.translatesAutoresizingMaskIntoConstraints = false
+            statusLabel.isHidden = true
+        }
+
+        /// True for any text field of this row, including either half of a password
+        /// slot (only one of those is ever on screen).
+        func owns(_ field: NSTextField) -> Bool {
+            field === ssid || field === portalURL || field === portalUser
+                || password.owns(field) || portalPassword.owns(field)
+        }
+
+        /// Shows a line of feedback under 「测试连接」. An EMPTY line is HIDDEN rather
+        /// than left blank: a wrapping label with no text still reserves its line
+        /// height, which showed up as a gap in the middle of the row.
+        func setStatus(_ text: String, color: NSColor) {
+            statusLabel.stringValue = text
+            statusLabel.textColor = color
+            statusLabel.isHidden = text.isEmpty
+        }
+
+        /// A 「测试连接」 verdict describes the configuration that produced it, so any
+        /// edit to the row retires it: left in place, a green 「已连上…」 reads as
+        /// still-true for a network whose SSID or password has just changed.
+        func clearTestResult() {
+            guard !statusLabel.isHidden else { return }
+            setStatus("", color: .secondaryLabelColor)
+        }
+    }
 
     // Status
     private let enabledToggle = NSButton(checkboxWithTitle: "启用网络守护", target: nil, action: nil)
@@ -28,9 +183,10 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
     private let checkButton = Theme.button("立即检查", symbol: "arrow.clockwise")
     private let switchButton = Theme.button("立即切换备用网络", symbol: "wifi.exclamationmark")
 
-    // Backup Wi-Fi
-    private let ssidField = NSTextField()
-    private let passwordField = NSSecureTextField()
+    // Backup Wi-Fi (ordered fallback list)
+    private let backupStack = NSStackView()
+    private var backupRows: [BackupRow] = []
+    private let addBackupButton = Theme.button("添加备用 Wi-Fi", symbol: "plus")
     private let interfaceField = NSTextField()
     private let wifiStatusLabel = NSTextField(wrappingLabelWithString: "")
     private let wifiCheckButton = Theme.button("检测当前 Wi-Fi", symbol: "wifi")
@@ -40,7 +196,7 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
     // Guard Wi-Fi (坚守 Wi-Fi)
     private let guardEnabledToggle = NSButton(checkboxWithTitle: "启用坚守 Wi-Fi", target: nil, action: nil)
     private let guardSSIDField = NSTextField()
-    private let guardPasswordField = NSSecureTextField()
+    private let guardPassword = PasswordField(placeholder: "密码（保存在钥匙串）")
     private var guardPasswordOwnerSSID: String = ""
     private let guardDelayField = NSTextField()
     private let guardIntervalField = NSTextField()
@@ -170,29 +326,26 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         let card = Theme.card()
         card.content.addArrangedSubview(header("备用 Wi-Fi"))
 
-        ssidField.placeholderString = "备用 Wi-Fi 名称（SSID）"
-        ssidField.delegate = self
-        pin(ssidField)
-
-        passwordField.placeholderString = "密码（保存在钥匙串）"
-        passwordField.delegate = self
-        pin(passwordField)
+        // Fallback list: one block per network, TOP = TRIED FIRST. The order is the
+        // switch order, so the rows are re-sortable rather than a bag of fields.
+        backupStack.orientation = .vertical
+        backupStack.alignment = .leading
+        backupStack.spacing = 14
+        backupStack.translatesAutoresizingMaskIntoConstraints = false
+        card.content.addArrangedSubview(backupStack)
 
         interfaceField.placeholderString = "自动（\(NetWatchProbe.detectWiFiInterface())）"
         interfaceField.delegate = self
         pin(interfaceField)
-
-        card.content.addArrangedSubview(formGrid([
-            ("SSID", ssidField),
-            ("密码", passwordField),
-            ("网卡", interfaceField),
-        ]))
+        card.content.addArrangedSubview(formGrid([("网卡", interfaceField)]))
 
         wifiCheckButton.target = self
         wifiCheckButton.action = #selector(checkWiFi)
         locationButton.target = self
         locationButton.action = #selector(requestLocationAccess)
-        let buttons = NSStackView(views: [wifiCheckButton, locationButton])
+        addBackupButton.target = self
+        addBackupButton.action = #selector(addBackupNetwork)
+        let buttons = NSStackView(views: [wifiCheckButton, locationButton, addBackupButton])
         buttons.orientation = .horizontal
         buttons.spacing = 8
         card.content.addArrangedSubview(buttons)
@@ -210,8 +363,169 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         card.content.addArrangedSubview(locationStatusLabel)
         refreshLocationRow()
 
-        card.content.addArrangedSubview(hint("断网达到阈值后，JJType 会先打开 Wi-Fi（若处于关闭状态），等无线电就绪再连接这个网络。密码只写入钥匙串，不落配置文件。macOS 14.4 起 Wi-Fi 名称属于定位数据，未授权时系统会隐藏名称，只显示「Wi-Fi」。"))
+        card.content.addArrangedSubview(hint("断网达到阈值后，JJType 会先打开 Wi-Fi（若处于关闭状态），等无线电就绪再按上面的顺序逐个连接：第一个连不上、或连上却上不了网，就接着试第二个。密码只写入钥匙串，不落配置文件。macOS 14.4 起 Wi-Fi 名称属于定位数据，未授权时系统会隐藏名称，只显示「Wi-Fi」。\n\n有些网络（酒店 / 联合办公 / 深信服 AC）连上后还要在网页里填账号密码才能真正上网，这类叫「网页认证」。填了这三项，JJType 会在连上该网络后自动提交登录；登录网址填浏览器里打开的那个即可（如 http://192.168.1.1）。\n\n每行的「测试连接」会真的断开当前网络、按本行配置连上该 Wi-Fi（需要时自动完成网页认证），再按和自动切换完全一样的三层判定验证：链路通、网页认证过、并且在这个网络上能把 OpenVPN 真正打通国外；三层全过才报「可用」，只连上却出不去会明确告诉你卡在哪一层。该网络本身能直连国外时不会去动 OpenVPN；关闭「VPN 自动处理」时只验证到链路。密码框右侧的眼睛按钮可临时显示明文。\n\n「算切换成功」要三层都过：链路连上、网页认证通过、OpenVPN 也能在这个网络上起来（若已启用 VPN 自动处理）。任一层不成立就结束 OpenVPN 再试下一个备用网络，全部失败时通知会逐个写明原因，不会停在第一个只能上国内网的网络上。"))
         return card
+    }
+
+    // MARK: - Backup network rows
+
+    /// Builds one fallback-list block. The row buttons act by index, which
+    /// `retagBackupRows` keeps in sync with the array position.
+    private func makeBackupRow(_ network: BackupNetwork) -> BackupRow {
+        let row = BackupRow()
+        row.container.widthAnchor.constraint(equalToConstant: Self.cardContentWidth - 2).isActive = true
+
+        row.ssid.placeholderString = "Wi-Fi 名称（SSID）"
+        row.portalURL.placeholderString = "不需要可留空，如 http://192.168.1.1"
+        row.portalUser.placeholderString = "留空表示不需要网页认证"
+        for field in [row.ssid, row.portalURL, row.portalUser] {
+            field.delegate = self
+            pin(field)
+        }
+        row.password.useDelegate(self)
+        row.portalPassword.useDelegate(self)
+        row.ssid.stringValue = network.ssid
+        row.password.stringValue = KeychainStore.loadWiFiPassword(ssid: network.ssid) ?? ""
+        row.passwordOwner = network.ssid
+        row.portalURL.stringValue = network.portalURL
+        row.portalUser.stringValue = network.portalUser
+        row.portalPassword.stringValue = KeychainStore.loadPortalPassword(ssid: network.ssid) ?? ""
+        row.portalPasswordOwner = network.ssid
+
+        row.testButton.target = self
+        row.testButton.action = #selector(testConnect(_:))
+        row.upButton.target = self
+        row.upButton.action = #selector(moveBackupUp(_:))
+        row.downButton.target = self
+        row.downButton.action = #selector(moveBackupDown(_:))
+        row.removeButton.target = self
+        row.removeButton.action = #selector(removeBackupNetwork(_:))
+
+        row.title.font = Theme.bodyMedium()
+        row.title.textColor = .secondaryLabelColor
+        // The label, not a spacer view, absorbs the slack: a bare NSView inside a
+        // stack view has no intrinsic size and would fight the row's own width.
+        row.title.setContentHuggingPriority(.init(1), for: .horizontal)
+        let controls = NSStackView(views: [row.title, row.upButton, row.downButton, row.removeButton])
+        controls.orientation = .horizontal
+        controls.spacing = 6
+        controls.widthAnchor.constraint(equalToConstant: Self.cardContentWidth - 2).isActive = true
+
+        row.container.addArrangedSubview(controls)
+        row.container.addArrangedSubview(formGrid([
+            ("名称", row.ssid),
+            ("密码", row.password.slot),
+            ("登录网址", row.portalURL),
+            ("登录账号", row.portalUser),
+            ("登录密码", row.portalPassword.slot),
+        ]))
+
+        row.statusLabel.font = Theme.caption()
+        row.statusLabel.textColor = .secondaryLabelColor
+        row.statusLabel.maximumNumberOfLines = 0
+        row.statusLabel.widthAnchor.constraint(equalToConstant: Self.cardContentWidth - 2).isActive = true
+        row.container.addArrangedSubview(row.testButton)
+        row.container.addArrangedSubview(row.statusLabel)
+        return row
+    }
+
+    /// Recreates every row from the persisted config (runs once, after `build()`).
+    private func reloadBackupRows() {
+        backupRows = config.backupNetworks.map { makeBackupRow($0) }
+        if backupRows.isEmpty {
+            backupRows = [makeBackupRow(BackupNetwork())]
+        }
+        rebuildBackupStack()
+    }
+
+    private func rebuildBackupStack() {
+        for subview in backupStack.arrangedSubviews {
+            backupStack.removeArrangedSubview(subview)
+            subview.removeFromSuperview()
+        }
+        for row in backupRows {
+            backupStack.addArrangedSubview(row.container)
+        }
+        retagBackupRows()
+    }
+
+    /// The row buttons act by index, and the indexes move whenever the list does.
+    private func retagBackupRows() {
+        for (index, row) in backupRows.enumerated() {
+            for button in [row.upButton, row.downButton, row.removeButton, row.testButton] {
+                button.tag = index
+            }
+            row.title.stringValue = index == 0 ? "备用网络 1（优先）" : "备用网络 \(index + 1)"
+            let isLast = index == backupRows.count - 1
+            row.upButton.isEnabled = index > 0
+            row.downButton.isEnabled = !isLast
+            // The list must never end up empty through the delete button: an empty
+            // fallback chain is a configuration mistake, not a choice.
+            row.removeButton.isEnabled = !isLast || backupRows.count > 1
+        }
+    }
+
+    @objc private func addBackupNetwork() {
+        // Flush the typed values first, so the new row is appended after the list
+        // the user just edited rather than after the config as it was when the page
+        // opened.
+        saveConfig()
+        backupRows.append(makeBackupRow(BackupNetwork()))
+        rebuildBackupStack()
+        if let ssid = backupRows.last?.ssid {
+            view.window?.makeFirstResponder(ssid)
+        }
+    }
+
+    @objc private func removeBackupNetwork(_ sender: NSButton) {
+        guard sender.tag >= 0, sender.tag < backupRows.count, backupRows.count > 1 else { return }
+        let row = backupRows.remove(at: sender.tag)
+        row.container.removeFromSuperview()
+        rebuildBackupStack()
+        saveConfig()
+    }
+
+    @objc private func moveBackupUp(_ sender: NSButton) {
+        moveBackup(from: sender.tag, to: sender.tag - 1)
+    }
+
+    @objc private func moveBackupDown(_ sender: NSButton) {
+        moveBackup(from: sender.tag, to: sender.tag + 1)
+    }
+
+    private func moveBackup(from: Int, to: Int) {
+        guard from >= 0, from < backupRows.count, to >= 0, to < backupRows.count else { return }
+        backupRows.swapAt(from, to)
+        rebuildBackupStack()
+        saveConfig()
+    }
+
+    /// Reads the rows into the config shape (trimmed, empty names dropped).
+    private func collectBackupNetworks() -> [BackupNetwork] {
+        backupRows.map { row in
+            BackupNetwork(
+                ssid: row.ssid.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+                portalURL: row.portalURL.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+                portalUser: row.portalUser.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        }.filter { !$0.ssid.isEmpty }
+    }
+
+    /// Writes each row's passwords to the Keychain, but only while the text still
+    /// belongs to the SSID in that row (ownership set in `controlTextDidChange`).
+    /// The owner is NEVER advanced here — that would turn every SSID keystroke into
+    /// "the old password belongs to the new name".
+    private func saveBackupPasswords() {
+        for row in backupRows {
+            let ssid = row.ssid.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !ssid.isEmpty else { continue }
+            if row.passwordOwner == ssid, !row.password.stringValue.isEmpty {
+                KeychainStore.saveWiFiPassword(row.password.stringValue, ssid: ssid)
+            }
+            if row.portalPasswordOwner == ssid, !row.portalPassword.stringValue.isEmpty {
+                KeychainStore.savePortalPassword(row.portalPassword.stringValue, ssid: ssid)
+            }
+        }
     }
 
     private func guardCard() -> CardView {
@@ -226,16 +540,14 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         guardSSIDField.delegate = self
         pin(guardSSIDField)
 
-        guardPasswordField.placeholderString = "密码（保存在钥匙串）"
-        guardPasswordField.delegate = self
-        pin(guardPasswordField)
+        guardPassword.useDelegate(self)
 
         configureNumberField(guardDelayField, value: config.guardCheckDelaySeconds)
         configureNumberField(guardIntervalField, value: config.guardCheckIntervalSeconds)
 
         card.content.addArrangedSubview(formGrid([
             ("SSID", guardSSIDField),
-            ("密码", guardPasswordField),
+            ("密码", guardPassword.slot),
             ("首次回切等待（秒）", guardDelayField),
             ("回切检查间隔（秒）", guardIntervalField),
         ]))
@@ -244,11 +556,12 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         guardReturnButton.action = #selector(returnToGuardNow)
         card.content.addArrangedSubview(guardReturnButton)
 
-        card.content.addArrangedSubview(hint("勾选「启用坚守 Wi-Fi」并配置后：切换到备用 Wi-Fi 并等待「首次回切等待」后开始尝试切回坚守 Wi-Fi；失败则按「回切检查间隔」定时重试，直到切回成功。取消勾选会停止回切轮询并保留已填配置。"))
+        card.content.addArrangedSubview(hint("勾选「启用坚守 Wi-Fi」并配置后：切换到备用 Wi-Fi 并等待「首次回切等待」后开始尝试切回坚守 Wi-Fi；失败则按「回切检查间隔」定时重试，直到切回成功。不论当时停在哪个备用网络上、也不论守护当前显示「正常」还是「失败」，回切都会按计划进行。取消勾选会停止回切轮询并保留已填配置。"))
         card.content.addArrangedSubview(fieldExplanation("回切规则",
-            "① 当前使用**有线**且国内 / 国外都能正常访问：退出 OpenVPN，把 Wi-Fi 切回坚守并测试国内外访问；成功则保留坚守并停止轮询，失败则切回备用 Wi-Fi + 重新打开 OpenVPN。\n"
-            + "② 当前使用**Wi-Fi**：若在备用 Wi-Fi 上，先退出 OpenVPN，再切换回坚守并确认切换成功后测试国内外访问；成功则保留坚守并停止轮询，失败则切回备用 Wi-Fi + 重新打开 OpenVPN，等下一次定时重试。\n"
-            + "坚守 Wi-Fi 不与 OpenVPN 同时使用：切回坚守一定会先退出 OpenVPN。"))
+            "① 当前使用**有线**且国内 / 国外都能正常访问：退出 OpenVPN，把 Wi-Fi 切回坚守并测试国内外访问；成功则保留坚守并停止轮询，失败则按备用顺序找一个「真能用」的备用 Wi-Fi（连上 + 网页认证 + OpenVPN 起得来）再重新打开 OpenVPN。\n"
+            + "② 当前使用**Wi-Fi**：若在备用 Wi-Fi 上，先退出 OpenVPN，再切换回坚守并确认切换成功后测试国内外访问；成功则保留坚守并停止轮询，失败则按备用顺序找回一个「真能用」的备用 Wi-Fi + 重新打开 OpenVPN，等下一次定时重试；全部备用都不行时留在最后一个已连上的网络上等下次重试，不会在探测不到的链路上强开 OpenVPN。\n"
+            + "坚守 Wi-Fi 不与 OpenVPN 同时使用：切回坚守一定会先退出 OpenVPN，回切过程中绝不会重新打开它。\n"
+            + "切回坚守后如果这个网络「国内通、国外不通」，守护当成坚守真断了处理：按「断网判定」计时后重新走备用顺序（先在坚守上结束 OpenVPN），而不是在坚守上打开 OpenVPN 去试。"))
         return card
     }
 
@@ -275,14 +588,18 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         card.content.addArrangedSubview(fieldExplanation("检查间隔",
             "多久做一次网络探测。默认 30 秒。调小响应更快、更耗电；调大更省电但发现断网更慢。"))
         card.content.addArrangedSubview(fieldExplanation("断网判定",
-            "连续多久探测失败才认为「真的断网」并开始切换备用网络。默认 600 秒（10 分钟）。设置它是为了避免路由器瞬断、DNS 抖动这类几秒的网络波动就触发切网。"))
+            "连续多久探测失败才认为「真的断网」并开始切换备用网络。默认 600 秒（10 分钟）。设置它是为了避免路由器瞬断、DNS 抖动这类几秒的网络波动就触发切网。\n在坚守 Wi-Fi 上「国内通、国外不通」也用这个阈值计时（坚守不跑 OpenVPN，出不去就等于这个网络不能用），到点同样会切到备用网络。"))
         card.content.addArrangedSubview(fieldExplanation("切换冷却",
             "两次切换备用网络之间的最短间隔。默认 300 秒（5 分钟）。切换失败后不会立刻反复重试，避免 Wi-Fi 被反复断开重连。"))
         card.content.addArrangedSubview(fieldExplanation("三层探测",
             "① 先看物理链路（有网卡、网关能 ping 通；网关禁 ping 时用绑定该网卡的国内请求确认）。链路不通时不发任何请求，"
             + "直接走「备用网络 → OpenVPN」。\n"
             + "② 再打开**国外链接**：能打开就说明出国的路是通的，判定健康。\n"
-            + "③ 国外打不开时，才进一步测**国内链接**：国内通 → 若是别的 Wi-Fi 而备用网络已配置，先切到备用网络，再重启 OpenVPN；国内也不通 → 判定断网，切备用网络。\n"
+            + "③ 国外打不开时，才进一步测**国内链接**，再按当前所在的网络分别处理：\n"
+            + "   · 在**坚守 Wi-Fi** 上 —— 坚守本来就不跑 OpenVPN，所以「出不去国外」就等于这个网络真不能用：先结束 OpenVPN（清掉可能残留的半开隧道），按「断网判定」计时，到点就走「备用网络 → OpenVPN」链路，全程不会在坚守上重新打开 OpenVPN；\n"
+            + "   · 在**备用 Wi-Fi** 上 —— 判定为隧道掉了，只重启 OpenVPN、不动网络；同一个网络上重启 3 次仍不通就去试其余备用网络；\n"
+            + "   · 国内也不通 —— 判定断网，切备用网络。\n"
+            + "④ 备用网络要**连上 + 网页认证通过 + OpenVPN 起得来**才算成功；只连上却出不去（或 VPN 起不来）就结束 OpenVPN 换下一个备用网络。同一个网络上 OpenVPN 连续重启 3 次仍不通，也会直接去试其余备用网络。\n"
             + "「通」的标准是返回 **2xx / 3xx**（200、204、301、302 都算）；403 被封锁、5xx 网关故障、连接失败或超时都算不通。\n"
             + "另外会抽查一次 Apple 的连通性页面：如果它能连上却把内容换成了登录页，判定为「需要网页登录」（酒店 / 机场 Wi-Fi），"
             + "此时不会重启 VPN、也不会切备用网络 —— 这类网络只能手动登录。"))
@@ -455,11 +772,20 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
     }
 
     private func formGrid(_ rows: [(String, NSView)]) -> NSGridView {
-        let grid = NSGridView(views: rows.map { [Theme.formLabel($0.0), $0.1] })
+        let labels = rows.map { Theme.formLabel($0.0) }
+        let grid = NSGridView(views: zip(labels, rows.map { $0.1 }).map { [$0.0, $0.1] })
         grid.column(at: 0).xPlacement = .trailing
         grid.rowSpacing = 8
         grid.columnSpacing = 12
         grid.translatesAutoresizingMaskIntoConstraints = false
+        // The card is wider than the form, and NSGridView hands that surplus to
+        // whichever column it picks — the same page measured a 146 pt difference in
+        // where the field column starts. A fixed label column means the slack can only
+        // land in the field column, whose cells are leading-aligned, so every field
+        // keeps one x for the life of the window.
+        grid.column(at: 0).width = labels
+            .map { ceil($0.fittingSize.width) }
+            .max() ?? 0
         return grid
     }
 
@@ -519,13 +845,11 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
     private func refreshAll() {
         config = service.config
         enabledToggle.state = config.enabled ? .on : .off
-        ssidField.stringValue = config.backupSSID
-        passwordField.stringValue = KeychainStore.loadWiFiPassword(ssid: config.backupSSID) ?? ""
-        passwordOwnerSSID = config.backupSSID
+        reloadBackupRows()
         interfaceField.stringValue = config.wifiInterface
         guardEnabledToggle.state = config.guardEnabled ? .on : .off
         guardSSIDField.stringValue = config.guardSSID
-        guardPasswordField.stringValue = KeychainStore.loadWiFiPassword(ssid: config.guardSSID) ?? ""
+        guardPassword.stringValue = KeychainStore.loadWiFiPassword(ssid: config.guardSSID) ?? ""
         guardPasswordOwnerSSID = config.guardSSID
         guardDelayField.stringValue = String(config.guardCheckDelaySeconds)
         guardIntervalField.stringValue = String(config.guardCheckIntervalSeconds)
@@ -649,21 +973,30 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
     func controlTextDidChange(_ obj: Notification) {
         guard let field = obj.object as? NSTextField,
               !numberFields.contains(where: { $0 === field }) else { return }
+        if let row = backupRows.first(where: { $0.owns(field) }) {
+            row.clearTestResult()
+        }
         // Track which network the CURRENT password text belongs to. Without
         // this, typing an SSID fired a save while the field still held the old
         // network's password — and it was written under the half-typed name,
         // then the owner was advanced, making the corruption permanent.
-        if field === passwordField {
-            passwordOwnerSSID = ssidField.stringValue
+        if let row = backupRows.first(where: { $0.password.owns(field) }) {
+            row.passwordOwner = row.ssid.stringValue
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-        } else if field === ssidField {
-            passwordOwnerSSID = ""
+        } else if let row = backupRows.first(where: { $0.ssid === field }) {
+            row.passwordOwner = ""
         }
-        if field === guardPasswordField {
+        if guardPassword.owns(field) {
             guardPasswordOwnerSSID = guardSSIDField.stringValue
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         } else if field === guardSSIDField {
             guardPasswordOwnerSSID = ""
+        }
+        if let row = backupRows.first(where: { $0.portalPassword.owns(field) }) {
+            row.portalPasswordOwner = row.ssid.stringValue
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let row = backupRows.first(where: { $0.ssid === field }) {
+            row.portalPasswordOwner = ""
         }
         saveConfig()
     }
@@ -678,6 +1011,9 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
     func commitPendingEdits() {
         view.window?.makeFirstResponder(nil)
         saveConfig()
+        // A verdict from a test run is feedback for the moment it happened, not a
+        // state to carry into the next time the window is opened.
+        backupRows.forEach { $0.clearTestResult() }
     }
 
     /// Persists every field. Values are coerced rather than dropped: an empty
@@ -686,7 +1022,7 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
     private func saveConfig() {
         var newConfig = config
         newConfig.enabled = enabledToggle.state == .on
-        newConfig.backupSSID = ssidField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        newConfig.backupNetworks = collectBackupNetworks()
         newConfig.wifiInterface = interfaceField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         newConfig.guardEnabled = guardEnabledToggle.state == .on
         newConfig.guardSSID = guardSSIDField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -721,13 +1057,8 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         // writing an old password under a new SSID would corrupt that network.
         // The owner is NEVER advanced here — that turned every SSID keystroke
         // into "the old password belongs to the new name".
-        let typedPassword = passwordField.stringValue
-        if !newConfig.backupSSID.isEmpty,
-           passwordOwnerSSID == newConfig.backupSSID,
-           !typedPassword.isEmpty {
-            KeychainStore.saveWiFiPassword(typedPassword, ssid: newConfig.backupSSID)
-        }
-        let typedGuardPassword = guardPasswordField.stringValue
+        saveBackupPasswords()
+        let typedGuardPassword = guardPassword.stringValue
         if !newConfig.guardSSID.isEmpty,
            guardPasswordOwnerSSID == newConfig.guardSSID,
            !typedGuardPassword.isEmpty {
@@ -762,7 +1093,11 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
     @objc private func switchNow() {
         let alert = NSAlert()
         alert.messageText = "立即切换到备用网络？"
-        alert.informativeText = "当前网络会被断开，并尝试连接「\(config.backupSSID)」。"
+        let names = backupRows.map { $0.ssid.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        alert.informativeText = names.isEmpty
+            ? "尚未配置备用 Wi-Fi，请先在「备用 Wi-Fi」中填写名称。"
+            : "当前网络会被断开，并按顺序尝试：\(names.map { "「\($0)」" }.joined(separator: " → "))。"
         alert.addButton(withTitle: "切换")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
@@ -771,7 +1106,7 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
 
     @objc private func returnToGuardNow() {
         let newGuardSSID = guardSSIDField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let backupSSID = ssidField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let backupSSIDs = collectBackupNetworks().map(\.ssid)
         guard guardEnabledToggle.state == .on else {
             let alert = NSAlert()
             alert.messageText = "请先启用坚守 Wi-Fi"
@@ -779,19 +1114,19 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
             alert.runModal()
             return
         }
-        guard !backupSSID.isEmpty else {
+        guard !backupSSIDs.isEmpty else {
             let alert = NSAlert()
             alert.messageText = "请先填写备用 Wi-Fi"
             alert.informativeText = "回切坚守 Wi-Fi 需要先配置备用 Wi-Fi，失败时才能切回备用网络。"
             alert.runModal()
             return
         }
-        guard !newGuardSSID.isEmpty, newGuardSSID != backupSSID else {
+        guard !newGuardSSID.isEmpty, !backupSSIDs.contains(newGuardSSID) else {
             let alert = NSAlert()
             alert.messageText = "请先填写坚守 Wi-Fi"
             alert.informativeText = newGuardSSID.isEmpty
                 ? "需要填写坚守 Wi-Fi 的 SSID。"
-                : "坚守 Wi-Fi 不能与备用 Wi-Fi 相同。"
+                : "坚守 Wi-Fi 不能与备用 Wi-Fi 相同（它用不到 OpenVPN）。"
             alert.runModal()
             return
         }
@@ -905,6 +1240,48 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
             alert.messageText = ok ? "VPN 已连接" : "VPN 连接失败"
             alert.informativeText = ok ? "隧道已建立。" : "请检查 VPN 服务名、App 路径与登录状态。"
             alert.runModal()
+        }
+    }
+
+    /// 「测试连接」: runs the real failover path for this one row — join the network,
+    /// sign in to its web portal when the probe hits one, then bring OpenVPN up on it and
+    /// require the overseas link to actually open. Same three layers an automatic switch
+    /// has to pass, so a row that goes green here is a backup that will really work.
+    @objc private func testConnect(_ sender: NSButton) {
+        guard sender.tag >= 0, sender.tag < backupRows.count else { return }
+        let row = backupRows[sender.tag]
+        let ssid = row.ssid.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ssid.isEmpty else {
+            row.setStatus("请先填写该网络的 Wi-Fi 名称", color: .systemRed)
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "测试连接「\(ssid)」？"
+        alert.informativeText = "会真的断开当前网络并连上这个 Wi-Fi（需要时自动完成网页认证），再按三层判定验证能否真正上网。为保证探测的是这个网络本身，会先结束 OpenVPN 进程；链路通了之后还会在这个网络上重新打开 OpenVPN，等到出国的路真的打通才算可用（该网络本身能直连国外、或已关闭「VPN 自动处理」时不会重开）。\n\n通常 20～40 秒；需要等 OpenVPN 建立时可能到 2 分钟，连不上时会重试到约 1 分钟。若测试时同时插着网线，结果里会提示默认路由不在该网卡上（这种情况下国外那一层不能算作这个 Wi-Fi 的成绩）。\n\n测试结束后机器会留在该网络上，不会自动切回；启用「坚守 Wi-Fi」时守护会按设定时间自行尝试切回。"
+        alert.addButton(withTitle: "开始测试")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        // The service joins by SSID and reads both passwords from the Keychain, so the
+        // row must be persisted before the test runs.
+        saveConfig()
+        sender.isEnabled = false
+        row.setStatus("正在连接「\(ssid)」并验证链路 / 网页认证 / OpenVPN…", color: .secondaryLabelColor)
+        Task { [weak self] in
+            let outcome = await self?.service.testBackupNetwork(ssid: ssid)
+            guard let self else { return }
+            sender.isEnabled = true
+            // Answer the ROW object, not `sender.tag`: 上移/下移/删除 retag the rows
+            // while a test runs, so the index could name another network by now.
+            guard self.backupRows.contains(where: { $0 === row }) else { return }
+            // Editing the row mid-test empties the line (clearTestResult), which means
+            // the verdict describes a configuration that no longer exists — drop it.
+            guard !row.statusLabel.stringValue.isEmpty else { return }
+            let ok = outcome?.0 ?? false
+            row.setStatus(
+                ok ? (outcome?.1 ?? "测试完成") : "测试失败：\(outcome?.1 ?? "守护进程未就绪")",
+                color: ok ? .systemGreen : .systemRed
+            )
         }
     }
 
