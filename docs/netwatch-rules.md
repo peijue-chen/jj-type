@@ -54,6 +54,11 @@
 - `probeConnectivity` 在跑 HTTP **之前** 就提交 `NetWatchNetworkLabel`（「我现在在哪个网络」），
   tick 里靠它同步判断当前网络。不要在主 actor 上为了这个再 spawn 一次 `networksetup`。
 - 判定必须与「VPN 客户端在不在跑」「utun 有没有地址」无关——那些只能作为日志细节。
+- **探测函数自己不打周期性日志。** `probeConnectivity` 每次 tick 都跑，里面每轮的
+  `note`（曾经是 `overseas … while domestic ok — checking captive portal`）会在一次真实
+  故障里刷出两百多行，把真正的事件挤出日志。层与原因由 tick 侧的 `shouldLogCheck`
+  节流输出（健康 30 分钟一次、降级 5 分钟一次），探针内部只在**真正发生动作**时写
+  （kill 进程、重启 VPN、网页登录）。
 
 ## 4. 硬性规则
 
@@ -113,12 +118,56 @@
   锁了之后这台机器就再也上不了这个 Wi-Fi，而这正是断网时要依赖的那条路；顺带还白烧 20 秒。
   被拒绝的凭证不会在几秒内自己变对，重试没有收益。tick 驱动的「认证过期自动重签」另有限流
   （`portalAttemptGap = 120s`），不要因为这条规则放宽它。
+- **R14 — 回切坚守的 deadline 只能「补」，不能被失败链「推」。** 「首次回切等待」
+  （`guardCheckDelaySeconds`，默认 30 分钟）是**刚落到备用网络时的沉降时间**，能重排它的只有：
+  切换成功（`completeSwitch`）、VPN 前置检查真的换了网络（`ensureOnBackupNetwork`）、
+  升级/重启后发现已经停在备用网络上补挂一次（`maybeStartGuardAttempt`）、
+  以及网络恢复时把过期的 deadline 提前（`refreshGuardDeadlineAfterRecovery`）。
+  失败链只能用 `ensureGuardPollArmed`（**只在没有 deadline 时**挂一个），
+  绝不能调用会重置的 `armGuardPollIfNeeded`：长故障里这条链每 ~30 分钟（VPN 退避上限）失败一次，
+  每次都把整个沉降时间推后，deadline 就永远到不了——
+  2026-12-31 的真日志里 `guard poll armed` 出现 6 次、2.7 小时里 **0 次**回切尝试，
+  机器整晚停在一个打不通 VPN 的备用 Wi-Fi 上。另外**网络自行恢复时要把未来的 deadline 提前到下一次检查**
+  （`refreshGuardDeadlineAfterRecovery`）：同一个日志里网络 09:08 恢复，deadline 却还停在 09:35，
+  机器带着 OpenVPN 又在救援链路（有线）上多待了 27 分钟。恢复=沉降期已过。唯一的例外是「切换冷却」
+  （`switchCooldownSeconds`）：刚换过网络的那几秒不许立刻拆掉它。
+- **R15 — 打开 OpenVPN 之前必须确认「链路已连上 + 国内已通」。** 判定在
+  `NetWatchProbe.launchVPN` 的入口（`linkReady`），所以重启、切换、恢复后重启、设置页「立即测试 VPN」
+  四条路径全部覆盖。两个理由都是真事故：一是网络还在关联 / 等 DHCP 时就点开客户端，它自己连不上，
+  日志和通知却写成「OpenVPN 未能建立」，把「网络还没连好」误诊成「VPN 有问题」；
+  二来国内都不通时打开它只是白等 60 秒。等待（最多 20 秒、2 秒一轮）是规则的一部分——
+  刚连上的 Wi-Fi 拿到地址要几秒，探测一次就下结论必然误报。只判到「国内」为止：出国的路要等隧道起来才能证。
+  国内探测**绑定网卡**，半开隧道吞不掉它（这是最常触发重启的那种状态）。而这个「哪块网卡」
+  只认**默认路由所在的那块**（`primaryNetworkInterface`，没有才退回遍历）：隧道骑的就是它，
+  插着的另一块活动网卡不许替它回答「已经连上了」。
+- **R16 — 有线能不能独自出得去，决定要不要为回切坚守退出 OpenVPN。** 坚守与 OpenVPN 互斥，
+  回切的第一件事就是退出隧道，所以有线预检必须把国外也**绑到这块网卡**上测
+  （`testInterface(bindOverseas: true)`）。不绑的话，国外那一层是由隧道回答的，预检通过 → 退出隧道 →
+  默认路由不通 → 判定失败 → 恢复流程把机器挪到备用 Wi-Fi 再重开隧道：纯属折腾，而且还离开了用户想要的坚守。
+  有线自己出不去时保留 OpenVPN、等下一次检查，并在日志里写清原因。
+- **R17 — 有线开机也要主动收敛到「坚守已关联 + 不跑 OpenVPN」的完整起点。** 用户的真实拓扑是
+  「有线与坚守是**同一个网络**，两者一般都能访问国内外」，所以有线上线时的稳态是：
+  **有线承担流量 + 坚守 SSID 已关联 + 不跑 OpenVPN**。原来看守只在「已经停在某条备用 Wi-Fi 上」
+  时才补挂回切 poll（`guardNextCheckAt` 在首次故障前一直是 nil），这个稳态只能靠手动达成，
+  早前救援留下的隧道也会一直挂着。现在 `maybeStartGuardAttempt` 对「默认路由在有线 + 坚守未关联
+  **或**隧道进程还在跑」也挂一次等待（`armGuardPollOnWiredColdStart`，关联/进程最多每 5 分钟查一次，
+  不许每 tick 读 CoreWLAN）。要不要真的退隧道仍由尝试本身判：有线预检（R16）过了才退。
+  已经是「坚守已关联 + 无隧道」时**不**挂——那就是稳态，反复挂只会每次重连同一个 Wi-Fi
+  （断一下链路）并重复发通知。
+- **R18 — 从有线发起的回切失败，绝不许切到备用网络。** Wi-Fi 路径的失败修法是
+  「按备用顺序找一个真能用的备用并重开 OpenVPN」，因为有线那条路已经没了；从有线发起时情况相反：
+  机器本来连得通，预检（R16）也已证明这条线自己国内 / 国外都通，而回切只做「退隧道 + 关联 Wi-Fi」
+  两件事。此时因为 Wi-Fi 关联失败就把机器挪到备用 Wi-Fi，等于用一条能用的有线去换一条未知的无线，
+  还要重开隧道——用户看到的是「好好的网被我自己的守护弄断了」。所以
+  `settleWiredAfterFailedGuardAttempt`：先复测这条线（绑网卡），仍通就什么都不动；
+  线自己不通国外但国外链接仍可达（隧道还在）就不动；真断了才在**这条有线**上重开 OpenVPN。
 
 ## 5. 关键流程
 
 ```
 tick (checkIntervalSeconds) → handle(Connectivity)
- ├─ .overseasOK    → 先读三个时长锚点再清；needsRecovery → runRecovery
+ ├─ .overseasOK    → 先读三个时长锚点再清；justRecovered 时把未来的回切 deadline 提前到下一次检查（R14）；
+ │                   needsRecovery → runRecovery
  │                   否则 phase=healthy + 清 vpnDown/lastError/VPN 退避，并按 R12 发恢复通知
  │                   （坚守专用文案见 R6）→ flush 离线队列 → maybeSendHeartbeat
  ├─ .captivePortal → 记 loginStart；phase=needsLogin；配了凭证就自动重签（tick 驱动，
@@ -127,11 +176,15 @@ tick (checkIntervalSeconds) → handle(Connectivity)
  │                            否 → handleVPNDown：只重开 VPN (R5/R7)
  └─ .noLink        → 打开/累加 outageStart → shouldSwitch → runSwitch
                       runSwitch: 按顺序 [kill VPN → join → portal(R13) → probe → bringVPNUp]
-                                 全失败 → phase=failed + backoff 300s + (didJoinAny → 挂回切轮询)
+                                 全失败 → phase=failed + backoff 300s + (didJoinAny → ensureGuardPollArmed，R14)
 tick 末尾 maybeStartGuardAttempt：在备用网络上且还没有回切 deadline → 自动挂上（R8）
+                                  默认路由在有线上、坚守未关联或隧道还在跑 → 也挂一次（R17）
                                   到 deadline → startGuardAttempt → performGuardAttempt
+OpenVPN 的每一次启动（launchVPN）：先 linkReady —— 链路连上 + 国内（绑网卡）通，否则不启动（R15）
 回切坚守 → quitVPN → (必要时 join) → 验证 SSID → 网卡绑定探测 + 默认路由验证
-           成功 → completeGuardReturn；失败 → restoreBackupAndVPN → scheduleNextGuardCheck
+           有线为主时：国外也绑到有线上测，过不了就不退出隧道（R16）
+           成功 → completeGuardReturn；失败 → 有线场景留在有线（settleWiredAfterFailedGuardAttempt，R18）
+                                                   Wi-Fi 场景 restoreBackupAndVPN → scheduleNextGuardCheck
 ```
 
 - 阈值/冷却判定集中在 `shouldSwitch`：`outageStart` 存在 + 达到 `outageThresholdSeconds`
@@ -189,12 +242,29 @@ tick 末尾 maybeStartGuardAttempt：在备用网络上且还没有回切 deadli
 6. 新增配置键是否带 `decodeIfPresent` + `sanitized()` 夹取？
 7. 设置页说明是否同步（对应卡片的 `fieldExplanation` + 长 hint）？
 8. 版本号（`MARKETING_VERSION` + `CURRENT_PROJECT_VERSION`）与 `CHANGELOG.md` 是否一起改了？
-9. 建议的自测（`tail -f ~/Library/Logs/JJType/netwatch.log`）：把「断网判定」调到 60s、
-   临时把「国外链接」指向一个不通的地址、停在坚守 Wi-Fi 上等一个 tick。
-   期望依次出现 `guard wifi overseas blocked (…) — treated as an outage, threshold 60s`
-   → `vpn killed before joining backup (ok=…)` → `switch attempt 1/N ssid=…`；
-   **不得**出现 `vpn restart start` / `vpn restart: hard kill first`（那说明走了隧道链，
-   等于在坚守上打开 OpenVPN，违反 R4/R6）。
+9. 有没有新增会**每次 tick** 都写的日志？（探针里尤其容易踩，见 §3 最后一条）
+10. 有没有在多条路径上各自写「打开 OpenVPN」？（应当只有 `launchVPN` 一个入口，R15）
+11. 建议的自测（`tail -f ~/Library/Logs/JJType/netwatch.log`）：把「断网判定」调到 60s、
+    临时把「国外链接」指向一个不通的地址、停在坚守 Wi-Fi 上等一个 tick。
+    期望依次出现 `guard wifi overseas blocked (…) — treated as an outage, threshold 60s`
+    → `vpn killed before joining backup (ok=…)` → `switch attempt 1/N ssid=…`；
+    **不得**出现 `vpn restart start` / `vpn restart: hard kill first`（那说明走了隧道链，
+    等于在坚守上打开 OpenVPN，违反 R4/R6）。
+12. 回切相关的自测：停在备用 Wi-Fi 上，把「首次回切等待」调到 60s 并让断网链反复失败
+    （例如临时把国外链接指向不通地址），确认 `guard poll armed` **只出现一次**、随后出现
+    `guard attempt start`；再把网络恢复，确认出现 `guard poll pulled in after recovery`。
+13. 隧道相关的自测：拔掉网线 / 关掉 Wi-Fi 等一次重启，期望只有
+    `vpn launch skipped: network not ready (…)`，**不得**出现 `vpn restart start` 之后才开始报错
+    （那说明没有遵守 R15）。
+14. 「完整起点」自测：插着网线（有线与坚守同一个网络）启动守护，期望出现一次
+    `guard poll: wired route … → starting the return wait` + `guard poll armed`，
+    随后 `guard attempt start` → `guard return succeeded`，日志里网络应是有线、Wi-Fi 已关联坚守、
+    OpenVPN 已退出；之后再让它跑几个 tick，**不得**再出现新的 `guard poll armed`
+    （那说明稳态判断失效，会每隔一段时间重连同一个 Wi-Fi，违反 R17）。
+15. 有线场景的回切失败自测：插着网线，把坚守 SSID 临时改成一个不存在的网络触发一次回切，
+    期望日志是 `guard attempt failed: … keeping the wired link, no backup switch` +
+    `wired still usable on its own`，**不得**出现 `switch attempt` / `guard restore: join backup`
+    （那说明把一条能用的有线换掉了，违反 R18）。
 
 ## 10. 已知反模式（都曾真实造成故障）
 
@@ -206,3 +276,9 @@ tick 末尾 maybeStartGuardAttempt：在备用网络上且还没有回切 deadli
 - 把恢复阈值当全局静音 → 短促整网断链的恢复永远不通知。
 - 在探测循环里每轮重发 portal 登录 → 十几条错误密码把账号锁死，断网时唯一能用的 Wi-Fi 再也上不去（见 R13）。
 - 给 `BackupNetwork` 用合成 `Codable` → 少一个键，整套守护配置静默归零。
+- 失败链每轮都重排「首次回切等待」→ deadline 永远不到，整晚不回坚守（见 R14）。
+- 网络恢复后还让救援链路（有线 + OpenVPN）继续跑半小时才想起回切 → 用户以为守护坏了（见 R14）。
+- 网络还没连好 / 国内不通就打开 OpenVPN → 客户端连不上，日志和通知把它说成「VPN 有问题」（见 R15）。
+- 有线预检不绑网卡 → 隧道替有线回答了「国外能通」，退出隧道才发现出不去（见 R16）。
+- 有线开机从不安排回切 → 「有线 + 坚守已关联 + 不跑 OpenVPN」的稳态只能手动达成，救援留下的隧道一直挂着（见 R17）。
+- 有线发起回切失败后去切备用网络 → 用一条能用的有线换一条未知的无线，还重开隧道（见 R18）。

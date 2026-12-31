@@ -152,6 +152,14 @@ final class NetWatchService {
     /// A manual "立即尝试" click arrived while a normal probe was in flight.
     /// It runs right after that probe finishes instead of being dropped.
     private var pendingManualGuardAttempt = false
+    /// Guards the ONE detached look at the Wi-Fi association / tunnel process
+    /// that the cold-start check needs (R17), so a slow CoreWLAN read cannot
+    /// pile up behind the 30 s tick.
+    private var guardColdStartScanInFlight = false
+    /// Last time the cold-start check looked at the association (R17). The
+    /// answer cannot change faster than minutes and the read needs the Location
+    /// grant, so it is throttled instead of running on every tick.
+    private var lastGuardColdStartScanAt: Date?
 
     /// Fired on every state change so the menu can rebuild.
     var onStatusChanged: (() -> Void)?
@@ -667,6 +675,7 @@ final class NetWatchService {
         // `restartVPN` polls the overseas link itself; its result is the verdict.
         let ok = await Task.detached {
             NetWatchProbe.restartVPN(appPath: cfg.vpnAppPath,
+                                     domesticURL: cfg.domesticProbeURL,
                                      verifyURL: cfg.overseasProbeURL,
                                      waitSeconds: cfg.vpnWaitSeconds)
         }.value
@@ -735,10 +744,18 @@ final class NetWatchService {
             // READ BEFORE the anchors are cleared: the recovery text has to say
             // whether this was a whole-network outage or only the road abroad.
             let wasOverseasOnlyOutage = overseasOnlyOutage
+            // READ BEFORE the healthy reset below zeroes it, otherwise the
+            // 「此前 VPN 重启未成功」 branch could never be reached and every
+            // recovery claimed 「VPN 未重启」 even after 19 failed restarts.
+            let failedRestarts = vpnRestartFailures
             outageStart = nil
             loginStart = nil
             overseasOnlyOutage = false
             guardTunnelKilled = false
+            // The network answers abroad again — a return deadline the failover
+            // chain armed hours ago must not keep the machine on the rescue link
+            // (see `refreshGuardDeadlineAfterRecovery`).
+            if justRecovered { refreshGuardDeadlineAfterRecovery(config: config) }
             if needsRecovery {
                 needsRecovery = false
                 Task { [weak self] in
@@ -787,7 +804,7 @@ final class NetWatchService {
                         recoveryResult = "网络已自行恢复，未触发备用网络切换"
                     } else if portalDown > 0 {
                         recoveryResult = "网页登录已完成，网络恢复"
-                    } else if vpnRestartFailures > 0 {
+                    } else if failedRestarts > 0 {
                         recoveryResult = "国外链接已恢复（此前 VPN 重启未成功）"
                     } else {
                         recoveryResult = "国外链接已恢复，VPN 未重启"
@@ -1412,6 +1429,7 @@ final class NetWatchService {
         NetWatchLog.note("switch: domestic up but overseas blocked on the new network, restarting vpn")
         let ok = await Task.detached {
             NetWatchProbe.restartVPN(appPath: config.vpnAppPath,
+                                     domesticURL: config.domesticProbeURL,
                                      verifyURL: config.overseasProbeURL,
                                      waitSeconds: config.vpnWaitSeconds,
                                      hardFirst: true)
@@ -1419,7 +1437,9 @@ final class NetWatchService {
         NetWatchLog.note("switch: vpn restart on the new network ok=\(ok)")
         return VPNStep(
             ok: ok,
-            detail: ok ? "OpenVPN 已重新连接" : "OpenVPN 未能建立（等待 \(config.vpnWaitSeconds)s）"
+            // `launchVPN` refuses to start the client on a link that is not up
+            // yet, so the failure text has to cover that case too.
+            detail: ok ? "OpenVPN 已重新连接" : "OpenVPN 未能建立（网络未就绪或等待 \(config.vpnWaitSeconds)s）"
         )
     }
 
@@ -1510,7 +1530,10 @@ final class NetWatchService {
         // switch armed the timer, and the poll only runs once a deadline exists.
         // Without this the watchdog would sit on the dead fallback until the next
         // successful switch — which is exactly the state a VPN-blocking network causes.
-        if didJoinAny { armGuardPollIfNeeded(config: self.config) }
+        // `ensure` (not `arm`): this chain re-runs every ~30 min during a long
+        // outage and each re-arm pushed a pending deadline out again, so the poll
+        // never became due at all (R14).
+        if didJoinAny { ensureGuardPollArmed(config: self.config) }
         // Only a MANUAL switch that LEFT the machine on a dead network keeps the
         // recovery flag: an automatic one means the outage is still in progress,
         // and a manual switch that never joined anything left the old association
@@ -1634,6 +1657,7 @@ final class NetWatchService {
                 // abroad: kill the (possibly half-open) client and start over.
                 vpnResult = await Task.detached {
                     NetWatchProbe.restartVPN(appPath: config.vpnAppPath,
+                                             domesticURL: config.domesticProbeURL,
                                              verifyURL: config.overseasProbeURL,
                                              waitSeconds: config.vpnWaitSeconds,
                                              hardFirst: true)
@@ -1757,13 +1781,17 @@ final class NetWatchService {
             // after relaunching, so its result IS the verdict — no second wait
             // loop here (that would add 12 s on top of an already long cycle).
             let overseas = NetWatchProbe.restartVPN(appPath: config.vpnAppPath,
+                                                    domesticURL: config.domesticProbeURL,
                                                     verifyURL: config.overseasProbeURL,
                                                     waitSeconds: config.vpnWaitSeconds,
                                                     hardFirst: hardFirst)
             // Only when the tunnel did not come up is the domestic side worth
             // checking — it goes into the notification to tell "VPN fault" and
-            // "network also broken" apart.
-            let domestic = overseas ? false : NetWatchProbe.httpProbe(url: config.domesticProbeURL).reachable
+            // "network also broken" apart. BOUND to the physical interface: a
+            // half-open tunnel swallows an unbound request, which used to make
+            // this line claim the domestic internet was dead as well.
+            let domestic = overseas ? false : NetWatchProbe.linkReady(domesticURL: config.domesticProbeURL,
+                                                                     waitSeconds: 0).ready
             return (overseas, domestic)
         }.value
 
@@ -2037,6 +2065,100 @@ final class NetWatchService {
         publishStatus()
     }
 
+    /// Makes sure a pending return-to-guard deadline EXISTS, without pushing an
+    /// existing one further out (R14 — see `docs/netwatch-rules.md`).
+    ///
+    /// A failed failover chain still has to leave the poll armed (otherwise the
+    /// machine sits on a dead backup forever), but re-arming it from "now" on
+    /// every retry is how the poll got STARVED: the chain itself retried every
+    /// ~30 min (the VPN backoff cap), and each retry pushed the whole 首次回切等待
+    /// out again, so the deadline never arrived. A real log (2026-12-31) shows
+    /// 「guard poll armed」 six times across a 2.7 h outage and not one guard
+    /// attempt: the machine sat on a VPN-blocking backup Wi-Fi the entire time.
+    private func ensureGuardPollArmed(config: NetWatchConfig) {
+        guard config.enabled, config.hasGuardWiFi else { return }
+        guard guardNextCheckAt == nil else { return }
+        armGuardPollIfNeeded(config: config)
+    }
+
+    /// A recovery makes a stale return deadline due on the next tick (R14).
+    ///
+    /// 首次回切等待 is the settle time after a FAILOVER, and the chain re-arms it
+    /// while it retries. When the network heals on its own (or a rescue link
+    /// such as a plugged-in cable appears), nothing cancels that schedule: in a
+    /// real log (2026-12-31) the network came back at 09:08 while the deadline
+    /// stood at 09:35, so the machine spent another 27 minutes on the rescue
+    /// link — with OpenVPN still running — although the guard Wi-Fi it is meant
+    /// to use was reachable the whole time. A recovery that no switch completed
+    /// means the settle time is already over, so the attempt is due next tick.
+    ///
+    /// The one thing that still holds it back is 切换冷却 (`switchCooldownSeconds`):
+    /// a network change that just happened must not be undone seconds later.
+    private func refreshGuardDeadlineAfterRecovery(config: NetWatchConfig) {
+        guard config.enabled, config.hasGuardWiFi else { return }
+        // Already on the guard Wi-Fi (the label names the PRIMARY interface, so a
+        // wired link that merely has the guard SSID associated does not count).
+        guard !isOnGuardWiFi(config: config) else { return }
+        guard let next = guardNextCheckAt else { return }
+        var soon = Date().addingTimeInterval(TimeInterval(max(config.checkIntervalSeconds, 10)))
+        if let lastSwitch {
+            let cooldownEnd = lastSwitch.addingTimeInterval(Double(config.switchCooldownSeconds))
+            if cooldownEnd > soon { soon = cooldownEnd }
+        }
+        guard next > soon else { return }
+        guardNextCheckAt = soon
+        NetWatchLog.note("guard poll pulled in after recovery: was \(Int(next.timeIntervalSinceNow))s away, now \(Int(soon.timeIntervalSinceNow))s")
+    }
+
+    /// Cold start on a WIRED link also starts the return poll (R17).
+    ///
+    /// The normal setup is ONE network reachable both ways: the cable and the
+    /// guard Wi-Fi are the same LAN, so the settled state on a cable is 「wired
+    /// carries the traffic + guard SSID associated + no tunnel」. Nothing used to
+    /// arm the poll in that state (`guardNextCheckAt` stays nil until the first
+    /// outage), so it was only ever reached by hand — and a tunnel left over from
+    /// an earlier rescue stayed up indefinitely. The attempt itself decides what
+    /// to do: `performGuardAttempt` quits OpenVPN only after the CABLE proved it
+    /// reaches domestic AND overseas on its own (`bindOverseas`, R16), and keeps
+    /// the tunnel otherwise.
+    ///
+    /// Nothing is scheduled once the guard SSID is associated and no tunnel runs:
+    /// that IS the settled state, and re-arming there would rejoin the same Wi-Fi
+    /// (a link blip) and notify again on every interval.
+    private func armGuardPollOnWiredColdStart(config: NetWatchConfig) {
+        guard config.enabled, config.hasGuardWiFi else { return }
+        // Already idling on the guard Wi-Fi: nothing to check, nothing to scan.
+        guard !isOnGuardWiFi(config: config) else { return }
+        guard !guardColdStartScanInFlight else { return }
+        if let last = lastGuardColdStartScanAt,
+           Date().timeIntervalSince(last) < 300 { return }
+        guardColdStartScanInFlight = true
+        let configuredInterface = config.wifiInterface
+        let vpnPath = config.vpnAppPath
+        Task { [weak self] in
+            let sniff = await Task.detached { () -> (wifi: String, primary: String?, ssid: String?, tunnel: Bool) in
+                let wifi = configuredInterface.isEmpty
+                    ? NetWatchProbe.detectWiFiInterface()
+                    : configuredInterface
+                let primary = NetWatchProbe.primaryNetworkInterface()
+                let ssid = wifi.isEmpty ? nil : NetWatchProbe.currentWiFiSSID(interface: wifi)
+                let tunnel = !vpnPath.isEmpty && NetWatchProbe.processRunning(appPath: vpnPath)
+                return (wifi, primary, ssid, tunnel)
+            }.value
+            guard let self else { return }
+            self.guardColdStartScanInFlight = false
+            self.lastGuardColdStartScanAt = Date()
+            guard self.config.enabled, self.config.hasGuardWiFi, self.guardNextCheckAt == nil else { return }
+            // Only a CABLE in charge: a Wi-Fi default route is either the guard
+            // itself or a backup, and both already have their own paths.
+            guard let primary = sniff.primary, !sniff.wifi.isEmpty, primary != sniff.wifi else { return }
+            let associated = sniff.ssid == self.config.guardSSID
+            guard !associated || sniff.tunnel else { return }
+            NetWatchLog.note("guard poll: wired route \(primary) guard=\(associated ? "associated" : "not associated") ssid=\(sniff.ssid ?? "nil") tunnel=\(sniff.tunnel) → starting the return wait")
+            self.armGuardPollIfNeeded(config: self.config)
+        }
+    }
+
     /// Called at the end of each probe tick. Only runs on a SETTLED tick so it can
     /// never overlap the outage / switch / VPN recovery chain.
     ///
@@ -2056,13 +2178,17 @@ final class NetWatchService {
     private func maybeStartGuardAttempt() {
         guard config.enabled, config.hasGuardWiFi else { return }
         guard guardPollPhaseAllows, !needsRecovery else { return }
-        // Upgrade / fresh-start case: the watchdog was enabled while already
-        // connected to a backup Wi-Fi, so no switch event armed the timer.
-        // The just-finished healthy probe knows the primary network — start
-        // the wait now instead of leaving the poll dormant forever.
-        if guardNextCheckAt == nil,
-           config.backupNetworks.contains(where: { NetWatchNetworkLabel.cached == "Wi-Fi「\($0.ssid)」" }) {
-            armGuardPollIfNeeded(config: config)
+        // Fresh-start / upgrade cases: no switch event armed the timer, so the
+        // poll has to be started from the network the machine happens to be on.
+        if guardNextCheckAt == nil {
+            if config.backupNetworks.contains(where: { NetWatchNetworkLabel.cached == "Wi-Fi「\($0.ssid)」" }) {
+                // The watchdog came up already sitting on a backup Wi-Fi.
+                armGuardPollIfNeeded(config: config)
+                return
+            }
+            // Cold start on a cable: the settled state is wired + guard Wi-Fi
+            // associated + no tunnel, and only the poll can reach it (R17).
+            armGuardPollOnWiredColdStart(config: config)
             return
         }
         guard let next = guardNextCheckAt, Date() >= next else { return }
@@ -2151,8 +2277,15 @@ final class NetWatchService {
         NetWatchLog.note("guard attempt: manual=\(manual) primary=\(primary ?? "nil") usingWiFi=\(usingWiFi) source=\(sourceDescription) ssid=\(currentSSID ?? "nil") guard=\(guardSSID)")
 
         if !usingWiFi {
-            // Active connection is wired (or none). Only proceed when wired is
-            // genuinely usable for both domestic and overseas access.
+            // Active connection is wired (or none). Only proceed when the WIRED
+            // LINK ITSELF is usable for both domestic and overseas access.
+            //
+            // `bindOverseas: true` is the point: the next step QUITS OpenVPN
+            // (guard and tunnel are mutually exclusive), so an unbound overseas
+            // request — which is answered through the tunnel — would approve a
+            // quit that leaves the machine without the only road abroad it has.
+            // That is exactly what the settings page promises: 有线且国内 / 国外
+            // 都能正常访问才切回坚守.
             guard let wired = primary else {
                 NetWatchLog.note("guard attempt: no active wired/wifi interface, skip")
                 scheduleNextGuardCheck(guardSSID: guardSSID, attemptID: attemptID)
@@ -2162,14 +2295,15 @@ final class NetWatchService {
                 NetWatchProbe.testInterface(interface: wired,
                                             overseasURL: cfg.overseasProbeURL,
                                             domesticURL: cfg.domesticProbeURL,
-                                            bindOverseas: false)
+                                            bindOverseas: true)
             }.value
             guard isGuardAttemptValid(guardSSID: guardSSID, attemptID: attemptID) else { return }
             NetWatchLog.note("guard attempt: wired check ok=\(wiredResult.ok) (\(wiredResult.detail))")
             guard wiredResult.ok else {
-                // Wired is the active route but unusable; switching Wi-Fi alone
-                // would not move the default route, so wait for the next check.
-                NetWatchLog.note("guard attempt: wired in use but not reachable, next check later")
+                // Wired is the active route but cannot reach outside by itself;
+                // switching Wi-Fi alone would not move the default route, and
+                // quitting the tunnel would cut the only road abroad. Wait.
+                NetWatchLog.note("guard attempt: wired in use but not usable on its own, next check later")
                 scheduleNextGuardCheck(guardSSID: guardSSID, attemptID: attemptID)
                 return
             }
@@ -2212,10 +2346,20 @@ final class NetWatchService {
                                       attemptID: attemptID)
         case .failure(let detail):
             guard isGuardAttemptValid(guardSSID: guardSSID, attemptID: attemptID) else { return }
-            NetWatchLog.note("guard attempt failed: \(detail) → restoring backup Wi-Fi + OpenVPN")
-            let restore = await restoreBackupAndVPN(config: cfg,
+            let wiredContext = !usingWiFi
+            NetWatchLog.note("guard attempt failed: \(detail) → \(wiredContext ? "keeping the wired link, no backup switch" : "restoring backup Wi-Fi + OpenVPN")")
+            let restore: GuardRestoreResult
+            if wiredContext, let wired = primary {
+                restore = await settleWiredAfterFailedGuardAttempt(config: cfg,
+                                                                  interface: wired,
+                                                                  attemptID: attemptID)
+            } else if wiredContext {
+                restore = GuardRestoreResult(ok: false, detail: "没有活动网卡，无法保留有线连接")
+            } else {
+                restore = await restoreBackupAndVPN(config: cfg,
                                                     interface: interface,
                                                     attemptID: attemptID)
+            }
             guard isGuardAttemptValid(guardSSID: guardSSID, attemptID: attemptID) else {
                 NetWatchLog.note("guard restore result discarded (watchdog disabled/config changed)")
                 return
@@ -2228,8 +2372,12 @@ final class NetWatchService {
                 vpnRestartBackoffUntil = nil
                 NetWatchLog.note("guard restore completed: \(restore.detail)")
             } else {
-                phase = .failed(reason: "切回坚守 Wi-Fi 失败，且恢复备用网络未成功")
-                lastError = "切回坚守 Wi-Fi 失败；恢复备用网络失败：\(restore.detail)"
+                phase = .failed(reason: wiredContext
+                    ? "切回坚守 Wi-Fi 失败，且有线网络当前不可用"
+                    : "切回坚守 Wi-Fi 失败，且恢复备用网络未成功")
+                lastError = wiredContext
+                    ? "切回坚守 Wi-Fi 失败；有线网络不可用：\(restore.detail)"
+                    : "切回坚守 Wi-Fi 失败；恢复备用网络失败：\(restore.detail)"
                 NetWatchLog.note("guard restore failed: \(restore.detail)")
             }
             scheduleNextGuardCheck(guardSSID: guardSSID, attemptID: attemptID)
@@ -2239,11 +2387,18 @@ final class NetWatchService {
             publishStatus()
             if cfg.notifyOnFailure {
                 let vpnAuto = cfg.vpnTestEnabled && !cfg.vpnAppPath.isEmpty
-                let restoreText = restore.ok
-                    ? (vpnAuto
+                let restoreText: String
+                if wiredContext {
+                    // The cable was working when the attempt started; there is
+                    // nothing to restore by leaving it (R18).
+                    restoreText = "未切换备用网络（保持有线）：\(restore.detail)"
+                } else if restore.ok {
+                    restoreText = vpnAuto
                         ? "已切回备用 Wi-Fi 并重新打开 OpenVPN（\(restore.detail)）"
-                        : "已切回备用 Wi-Fi（\(restore.detail)）")
-                    : "恢复备用网络未完全成功：\(restore.detail)"
+                        : "已切回备用 Wi-Fi（\(restore.detail)）"
+                } else {
+                    restoreText = "恢复备用网络未完全成功：\(restore.detail)"
+                }
                 await notify(config: cfg, message: NetWatchMessage(
                     kind: .guardFailed,
                     reason: "\(manual ? "手动" : "定时")尝试切回坚守 Wi-Fi「\(guardSSID)」失败（原网络：\(sourceDescription)）",
@@ -2381,6 +2536,70 @@ final class NetWatchService {
             reason: "\(manual ? "手动" : "定时")尝试切回坚守 Wi-Fi（原网络：\(sourceDescription)）",
             result: "\(actionText)，国内 / 国外访问正常，已停止自动回切",
             detail: "当前网络：\(networkLabel)；\(detail)"))
+    }
+
+    /// A failed guard return that started from a CABLE keeps the cable (R18).
+    ///
+    /// The machine was working when the attempt started, the cable had already
+    /// proved it reaches domestic AND overseas on its own (the precheck in
+    /// `performGuardAttempt`), and the attempt itself only ever QUITS the tunnel.
+    /// Walking the backup list here — the Wi-Fi path's repair — would abandon a
+    /// working link, join a Wi-Fi and relaunch a tunnel that is not needed: the
+    /// user loses a good connection for minutes because of a Wi-Fi association
+    /// problem.
+    ///
+    /// The only case that needs a repair is 「退出隧道后这条线自己出不去」
+    /// (the overseas precheck passed on a transient, or the cable dropped right
+    /// after). The tunnel then has to come back ON THIS CABLE, never on another
+    /// network — and only when the unbound probe proves it is really needed.
+    private func settleWiredAfterFailedGuardAttempt(config cfg: NetWatchConfig,
+                                                    interface wired: String,
+                                                    attemptID: Int) async -> GuardRestoreResult {
+        let stillOK = await Task.detached {
+            NetWatchProbe.testInterface(interface: wired,
+                                        overseasURL: cfg.overseasProbeURL,
+                                        domesticURL: cfg.domesticProbeURL,
+                                        bindOverseas: true)
+        }.value
+        guard isGuardAttemptValid(guardSSID: cfg.guardSSID, attemptID: attemptID) else {
+            return GuardRestoreResult(ok: false, detail: "守护已关闭或配置已变化")
+        }
+        if stillOK.ok {
+            NetWatchLog.note("guard attempt: wired still usable on its own after the failed attempt (\(stillOK.detail))")
+            return GuardRestoreResult(ok: true, detail: "有线网络本身仍可访问国内外（\(stillOK.detail)）")
+        }
+        // The cable alone no longer answers abroad. If the road abroad still
+        // works unbound (a tunnel that is still up), nothing is broken and
+        // relaunching would only tear down a working connection.
+        let overseas = await Task.detached {
+            NetWatchProbe.httpProbe(url: cfg.overseasProbeURL).reachable
+        }.value
+        guard isGuardAttemptValid(guardSSID: cfg.guardSSID, attemptID: attemptID) else {
+            return GuardRestoreResult(ok: false, detail: "守护已关闭或配置已变化")
+        }
+        if overseas {
+            NetWatchLog.note("guard attempt: wired alone fails but overseas still reachable, leaving the tunnel as is")
+            return GuardRestoreResult(ok: true, detail: "有线网络本身不通国外，但国外链接当前仍可访问")
+        }
+        guard cfg.vpnTestEnabled, !cfg.vpnAppPath.isEmpty else {
+            return GuardRestoreResult(ok: false,
+                                      detail: "有线网络国内 / 国外测试失败（\(stillOK.detail)），未开启 VPN 自动处理")
+        }
+        let relaunched = await Task.detached {
+            NetWatchProbe.restartVPN(appPath: cfg.vpnAppPath,
+                                     domesticURL: cfg.domesticProbeURL,
+                                     verifyURL: cfg.overseasProbeURL,
+                                     waitSeconds: cfg.vpnWaitSeconds)
+        }.value
+        guard isGuardAttemptValid(guardSSID: cfg.guardSSID, attemptID: attemptID) else {
+            return GuardRestoreResult(ok: false, detail: "守护已关闭或配置已变化")
+        }
+        NetWatchLog.note("guard attempt: vpn relaunched on the wired link ok=\(relaunched)")
+        return GuardRestoreResult(
+            ok: relaunched,
+            detail: relaunched
+                ? "已在有线网络上重新打开 OpenVPN"
+                : "有线网络国内 / 国外测试失败，且 OpenVPN 未能重新建立（\(stillOK.detail)）")
     }
 
     /// Restores the pre-attempt state after a failed guard return: walk the backup

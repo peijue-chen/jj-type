@@ -228,9 +228,17 @@ button for exactly that). Never fall back to `CGWindowListCreateImage`.
   the default route on the old network, so the probe reports the previous path); ③ the guard
   Wi-Fi NEVER runs OpenVPN — a return QUITS the client and never relaunches it, and
   「国内通/国外不通」 on the guard means that network is genuinely dead → walk the backups
-  (`handleGuardOverseasBlock`), do not restart the VPN there; ④ the guard-return poll advances
-  its deadline on success AND failure and is not gated on phase == 正常; ⑤ 同一网络 3 次 VPN
-  重开失败就升级换网络; ⑥ notifications name the real cause and the real action.
+  (`handleGuardOverseasBlock`), do not restart the VPN there;   ④ the guard-return poll advances
+  its deadline on success AND failure and is not gated on phase == 正常 — but a FAILED chain only
+  *ensures* a deadline exists (never re-arms a pending one) and a recovery pulls a stale deadline in
+  (R14); ⑤ 同一网络 3 次 VPN
+  重开失败就升级换网络; ⑥ notifications name the real cause and the real action; ⑦ OpenVPN is
+  only launched after the link is up AND domestic answers through that interface (R15), and a wired
+  guard return requires the cable to reach abroad BY ITSELF before quitting the tunnel (R16); ⑧ a
+  cold start on a CABLE also arms one return (guard not associated, or the tunnel still running) so
+  it settles into 「wired + guard associated + no OpenVPN」 by itself, and stays quiet once it has
+  (R17) — while a FAILED return that started from a cable keeps the cable and never walks the
+  backups (R18).
 - **NEVER `git commit` / `git push`** — the user commits manually.
 - Commit message convention (when the user asks to commit):
   `<type>(<scope>): <subject>` — English, imperative, ≤72 chars.

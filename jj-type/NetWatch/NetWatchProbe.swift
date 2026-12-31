@@ -373,7 +373,11 @@ nonisolated enum NetWatchProbe {
             // requests, so it looks exactly like "domestic ok, abroad blocked".
             // Neither restarting the VPN nor switching Wi-Fi could fix that, and
             // `.localOnly` would nag about the tunnel on every tick.
-            NetWatchLog.note("overseas \(overseas.summary) while domestic ok — checking captive portal")
+            //
+            // This step deliberately writes NO log line of its own: it runs on
+            // every degraded tick, and the line it used to write flooded a real
+            // log with ~200 identical entries that then rotated away the actual
+            // incident. The verdict it produces is logged by the tick (throttled).
             if let portal = captivePortalHost(interface: interface) {
                 return .captivePortal(host: portal)
             }
@@ -394,6 +398,60 @@ nonisolated enum NetWatchProbe {
             if retry.reachable { return retry }
         }
         return result
+    }
+
+    /// Is the physical link up AND does the domestic internet answer THROUGH IT?
+    ///
+    /// The gate in front of every OpenVPN launch (see `launchVPN`). Three rules
+    /// from the real machine:
+    /// 1. 「打开 OpenVPN 时网络必须已经连上」 — launching into a link that is
+    ///    still associating / waiting for DHCP makes the client fail its own
+    ///    connect, and the watchdog then reports 「VPN 连不上」 for what is really
+    ///    「网络还没连好」.
+    /// 2. 「国内都没通就不要打开 OpenVPN」 — without a domestic link there is
+    ///    nothing for the tunnel to ride on, so a launch only burns the wait.
+    /// 3. The domestic probe is BOUND to the interface, so a half-open tunnel
+    ///    (the case that triggers most restarts) cannot fake this verdict — its
+    ///    default route swallows unbound requests.
+    ///
+    /// Waiting is part of the contract: a fresh association routinely needs a
+    /// few seconds for the lease, and a single probe would call that "down".
+    static func linkReady(domesticURL: String, waitSeconds: Int = 20) -> (ready: Bool, detail: String) {
+        let deadline = Date().addingTimeInterval(TimeInterval(max(waitSeconds, 0)))
+        var detail = "no active interface"
+        var triedAny = false
+        while true {
+            // ONLY the adapter that carries the default route may answer this:
+            // the tunnel rides THAT link, so an idle adapter (a cable plugged in
+            // next to a working Wi-Fi, or the other way round) must not approve a
+            // launch the routed link cannot support.
+            let candidates = primaryNetworkInterface().map { [$0] } ?? activeInterfaces()
+            for interface in candidates {
+                // Checked between interfaces and between rounds: a dead link can
+                // cost several curl timeouts per interface, and the caller is
+                // waiting on a VPN restart that has its own budget.
+                if triedAny, Date() >= deadline { return (false, detail) }
+                triedAny = true
+                var linkText = "no gateway"
+                if let gateway = gateway(for: interface) {
+                    let ping = run("/sbin/ping", ["-c", "1", "-t", "2", "-b", interface, gateway], timeout: 5)
+                    // ICMP is commonly filtered (client isolation) — the bound
+                    // domestic request below is the real proof either way, so a
+                    // failed ping is reported but not treated as "link down".
+                    linkText = ping.succeeded
+                        ? "gateway \(gateway) ok"
+                        : "gateway \(gateway) ping blocked"
+                }
+                let domestic = domesticProbe(url: domesticURL, interface: interface)
+                if domestic.reachable {
+                    return (true, "\(interface): \(linkText), domestic \(domestic.summary)")
+                }
+                detail = "\(interface): \(linkText), domestic unreachable (\(domestic.summary))"
+            }
+            if Date() >= deadline { break }
+            Thread.sleep(forTimeInterval: 2)
+        }
+        return (false, detail)
     }
 
     /// Endpoints tried when the configured domestic URL does not answer. Kept
@@ -964,10 +1022,27 @@ nonisolated enum NetWatchProbe {
     /// Readiness is judged by `verifyURL` (the overseas link), not by a VPN
     /// service name: a VPN may be provided by any client, or the network itself
     /// may be a VPN, in which case no system service exists to query.
-    static func launchVPN(appPath: String, verifyURL: String, waitSeconds: Int) -> Bool {
+    ///
+    /// `domesticURL` is the PRE-LAUNCH gate (see `linkReady`): OpenVPN is only
+    /// opened once the physical link is up and the domestic internet answers
+    /// through it, and it is not opened at all when that never happens. Skipping
+    /// the launch is reported as `false` — the caller then treats the network as
+    /// unusable (which is exactly what it is) instead of blaming the client.
+    static func launchVPN(appPath: String,
+                          domesticURL: String,
+                          verifyURL: String,
+                          waitSeconds: Int) -> Bool {
         guard !appPath.isEmpty, FileManager.default.fileExists(atPath: appPath) else {
             NetWatchLog.note("vpn launch failed: bundle missing at \(appPath)")
             return false
+        }
+        if !domesticURL.isEmpty {
+            let link = linkReady(domesticURL: domesticURL)
+            guard link.ready else {
+                NetWatchLog.note("vpn launch skipped: network not ready (\(link.detail))")
+                return false
+            }
+            NetWatchLog.note("vpn launch gate: network ready (\(link.detail))")
         }
         _ = run("/usr/bin/open", ["-a", appPath], timeout: 15)
 
@@ -1003,6 +1078,7 @@ nonisolated enum NetWatchProbe {
     /// `hardFirst` skips the graceful step; it is what the watchdog uses when a
     /// HALF-OPEN tunnel is suspected (domestic internet up, VPN not connected).
     static func restartVPN(appPath: String,
+                           domesticURL: String,
                            verifyURL: String,
                            waitSeconds: Int,
                            hardFirst: Bool = false) -> Bool {
@@ -1014,7 +1090,8 @@ nonisolated enum NetWatchProbe {
         if hardFirst {
             NetWatchLog.note("vpn restart: hard kill first")
             forceKillVPN(appPath: appPath)
-            if launchVPN(appPath: appPath, verifyURL: verifyURL, waitSeconds: waitSeconds) {
+            if launchVPN(appPath: appPath, domesticURL: domesticURL,
+                         verifyURL: verifyURL, waitSeconds: waitSeconds) {
                 NetWatchLog.note("vpn restart: connected after hard kill")
                 return true
             }
@@ -1022,19 +1099,22 @@ nonisolated enum NetWatchProbe {
             // second launch to restore the profile session.
             NetWatchLog.note("vpn restart: retrying full cycle")
             forceKillVPN(appPath: appPath)
-            let ok = launchVPN(appPath: appPath, verifyURL: verifyURL, waitSeconds: waitSeconds)
+            let ok = launchVPN(appPath: appPath, domesticURL: domesticURL,
+                               verifyURL: verifyURL, waitSeconds: waitSeconds)
             NetWatchLog.note("vpn restart: \(ok ? "succeeded" : "failed") on retry")
             return ok
         }
 
         if quitVPN(appPath: appPath),
-           launchVPN(appPath: appPath, verifyURL: verifyURL, waitSeconds: waitSeconds) {
+           launchVPN(appPath: appPath, domesticURL: domesticURL,
+                     verifyURL: verifyURL, waitSeconds: waitSeconds) {
             return true
         }
 
         NetWatchLog.note("vpn restart: graceful path failed, hard kill + relaunch")
         forceKillVPN(appPath: appPath)
-        return launchVPN(appPath: appPath, verifyURL: verifyURL, waitSeconds: waitSeconds)
+        return launchVPN(appPath: appPath, domesticURL: domesticURL,
+                         verifyURL: verifyURL, waitSeconds: waitSeconds)
     }
 
     // MARK: - App launch

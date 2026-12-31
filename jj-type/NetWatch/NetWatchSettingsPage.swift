@@ -556,10 +556,12 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         guardReturnButton.action = #selector(returnToGuardNow)
         card.content.addArrangedSubview(guardReturnButton)
 
-        card.content.addArrangedSubview(hint("勾选「启用坚守 Wi-Fi」并配置后：切换到备用 Wi-Fi 并等待「首次回切等待」后开始尝试切回坚守 Wi-Fi；失败则按「回切检查间隔」定时重试，直到切回成功。不论当时停在哪个备用网络上、也不论守护当前显示「正常」还是「失败」，回切都会按计划进行。取消勾选会停止回切轮询并保留已填配置。"))
+        card.content.addArrangedSubview(hint("勾选「启用坚守 Wi-Fi」并配置后：切换到备用 Wi-Fi 并等待「首次回切等待」后开始尝试切回坚守 Wi-Fi；失败则按「回切检查间隔」定时重试，直到切回成功。不论当时停在哪个备用网络上、也不论守护当前显示「正常」还是「失败」，回切都会按计划进行。开机后默认走有线、坚守还没关联（或 OpenVPN 还在跑）时也一样会安排一次回切（见「回切规则」③）。取消勾选会停止回切轮询并保留已填配置。"))
         card.content.addArrangedSubview(fieldExplanation("回切规则",
-            "① 当前使用**有线**且国内 / 国外都能正常访问：退出 OpenVPN，把 Wi-Fi 切回坚守并测试国内外访问；成功则保留坚守并停止轮询，失败则按备用顺序找一个「真能用」的备用 Wi-Fi（连上 + 网页认证 + OpenVPN 起得来）再重新打开 OpenVPN。\n"
+            "① 当前使用**有线**且**这条有线本身**国内 / 国外都能正常访问：退出 OpenVPN，把 Wi-Fi 切回坚守并测试国内外访问；成功则保留坚守并停止轮询，失败则**留在有线**（不切备用网络），必要时在这条线上重新打开 OpenVPN，等下一次检查。有线只能靠 OpenVPN 才出得去时不会去动它（退掉隧道就没有出国的路了），等下一次检查。\n"
             + "② 当前使用**Wi-Fi**：若在备用 Wi-Fi 上，先退出 OpenVPN，再切换回坚守并确认切换成功后测试国内外访问；成功则保留坚守并停止轮询，失败则按备用顺序找回一个「真能用」的备用 Wi-Fi + 重新打开 OpenVPN，等下一次定时重试；全部备用都不行时留在最后一个已连上的网络上等下次重试，不会在探测不到的链路上强开 OpenVPN。\n"
+            + "③ 守护启动时机器已经在**有线**上（有线与坚守通常是同一个网络）：如果坚守 Wi-Fi 还没关联、或者 OpenVPN 还在跑，会按「首次回切等待」安排一次回切，把状态收敛成「有线出流量 + 坚守已关联 + 不跑 OpenVPN」；已经收敛好了就不再重复安排，不会每隔一段时间重连同一个 Wi-Fi。\n"
+            + "「首次回切等待」只在**刚切到备用网络**时计时；网络自行恢复（断网结束、插上网线）后不再等满这个时间，恢复的那次检查就会把回切提前到下一次检查（仍会避开「切换冷却」，刚换过网络不会立刻再拆掉）。\n"
             + "坚守 Wi-Fi 不与 OpenVPN 同时使用：切回坚守一定会先退出 OpenVPN，回切过程中绝不会重新打开它。\n"
             + "切回坚守后如果这个网络「国内通、国外不通」，守护当成坚守真断了处理：按「断网判定」计时后重新走备用顺序（先在坚守上结束 OpenVPN），而不是在坚守上打开 OpenVPN 去试。"))
         return card
@@ -660,7 +662,8 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
             + "有些网络连 VPN 服务器本身都连不上，在原网络上重启多少次都不会成功。"
             + "有线网络或未连 Wi-Fi 时不动网络；切到备用网络后如果国外链接已可直接访问，就不再重启 VPN。"))
         card.content.addArrangedSubview(fieldExplanation("连接方式",
-            "OpenVPN Connect 没有命令行「连接」指令，所以这里是先退出 App，再用完整路径重新启动，靠它开机/启动即自动连接的特性建立隧道，最多等待 60 秒。"))
+            "OpenVPN Connect 没有命令行「连接」指令，所以这里是先退出 App，再用完整路径重新启动，靠它开机/启动即自动连接的特性建立隧道，最多等待 60 秒。\n"
+            + "打开它之前一定会先确认网络：等网卡拿到地址、并且绑定这块网卡的国内请求能通（最多等 20 秒，因为刚连上的 Wi-Fi 可能还在获取地址）。国内都不通时**不会**打开 OpenVPN——没有链路它只会白等，也会把「网络没连好」误报成「VPN 连不上」。"))
         return card
     }
 
