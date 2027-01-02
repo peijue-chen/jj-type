@@ -207,11 +207,14 @@ nonisolated struct APIRequestSpec: Codable, Equatable, Sendable {
     var formData: [APIBodyField] = []
     var urlEncoded: [APIBodyField] = []
     var binaryFilePath: String? = nil
+    /// Attached authentication profile (reference only — the secret stays in the
+    /// Keychain, so this id is safe to persist).
+    var authProfileID: UUID? = nil
 
     init(method: HTTPMethod = .get, url: String = "", headers: [APIHeader] = [],
          bodyMode: APIBodyMode = .none, rawBody: String = "", rawFormat: APIRawFormat = .text,
          formData: [APIBodyField] = [], urlEncoded: [APIBodyField] = [],
-         binaryFilePath: String? = nil) {
+         binaryFilePath: String? = nil, authProfileID: UUID? = nil) {
         self.method = method
         self.url = url
         self.headers = headers
@@ -221,11 +224,13 @@ nonisolated struct APIRequestSpec: Codable, Equatable, Sendable {
         self.formData = formData
         self.urlEncoded = urlEncoded
         self.binaryFilePath = binaryFilePath
+        self.authProfileID = authProfileID
     }
 
     private enum CodingKeys: String, CodingKey {
         case method, url, headers
         case bodyMode, rawBody, rawFormat, formData, urlEncoded, binaryFilePath
+        case authProfileID
         case legacyBody = "body"
     }
 
@@ -234,6 +239,7 @@ nonisolated struct APIRequestSpec: Codable, Equatable, Sendable {
         method = try container.decodeIfPresent(HTTPMethod.self, forKey: .method) ?? .get
         url = try container.decodeIfPresent(String.self, forKey: .url) ?? ""
         headers = try container.decodeIfPresent([APIHeader].self, forKey: .headers) ?? []
+        authProfileID = try container.decodeIfPresent(UUID.self, forKey: .authProfileID)
         if let mode = try container.decodeIfPresent(APIBodyMode.self, forKey: .bodyMode) {
             bodyMode = mode
             rawBody = try container.decodeIfPresent(String.self, forKey: .rawBody) ?? ""
@@ -269,6 +275,7 @@ nonisolated struct APIRequestSpec: Codable, Equatable, Sendable {
         try container.encode(formData, forKey: .formData)
         try container.encode(urlEncoded, forKey: .urlEncoded)
         try container.encodeIfPresent(binaryFilePath, forKey: .binaryFilePath)
+        try container.encodeIfPresent(authProfileID, forKey: .authProfileID)
     }
 
     var trimmedURL: String {

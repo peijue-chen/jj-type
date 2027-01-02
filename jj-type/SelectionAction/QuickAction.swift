@@ -25,6 +25,31 @@ struct QuickAction: Codable, Identifiable, Equatable {
         return UUID(uuidString: "00000000-0000-0000-0000-\(suffix)") ?? UUID()
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, name, prompt
+    }
+
+    /// Explicit memberwise init — declaring `init(from:)` suppresses the synthesized one.
+    init(id: UUID, name: String, prompt: String) {
+        self.id = id
+        self.name = name
+        self.prompt = prompt
+    }
+
+    /// Hand-written decode, per the project rule for persisted Codable: the
+    /// synthesized decoder treats EVERY key as required, so a single entry in an
+    /// older/foreign shape failed the whole `[QuickAction]` decode — SettingsStore
+    /// then fell back to "no actions", re-seeded the built-ins and PERSISTED that,
+    /// which silently deleted every custom action the user had written. Missing or
+    /// unusable fields degrade to a salvageable row instead.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawId = try? container.decode(String.self, forKey: .id)
+        id = rawId.flatMap(UUID.init(uuidString:)) ?? UUID()
+        name = (try? container.decode(String.self, forKey: .name)) ?? ""
+        prompt = (try? container.decode(String.self, forKey: .prompt)) ?? ""
+    }
+
     func resolvedPrompt(for text: String) -> String {
         prompt.contains("{text}")
             ? prompt.replacingOccurrences(of: "{text}", with: text)

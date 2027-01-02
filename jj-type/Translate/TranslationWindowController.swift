@@ -67,6 +67,14 @@ final class TranslationWindowController: NSWindowController {
     /// shown only when the input is a single English word.
     private let speakInputButton = Theme.iconButton(symbol: "speaker.wave.2", toolTip: "朗读输入")
     private let speakResultButton = Theme.iconButton(symbol: "speaker.wave.2", toolTip: "朗读译文")
+    /// Dictation (⌥⇧T or the header mic) — the transcript lands in the input box.
+    private let micButton = Theme.iconButton(symbol: "mic", toolTip: "语音输入")
+    /// What the box held when dictation began: a transcript is appended after it,
+    /// so dictating over a half-written sentence never deletes the start.
+    private var voiceBase = ""
+    /// Set only for the hotkey path — a hands-free session translates itself when
+    /// the transcript lands, a manual click on the mic leaves the text for review.
+    private var voiceAutoTranslate = false
     private let inputPhoneticLabel = NSTextField(labelWithString: "")
     private var phoneticWorkItem: DispatchWorkItem?
     private var speechObserver: NSObjectProtocol?
@@ -111,6 +119,7 @@ final class TranslationWindowController: NSWindowController {
         content.controller = self
         presenter = content
         buildLayout(in: content)
+        refreshMicButton()
         inputTextView.delegate = self
         // Speaker glyphs follow the shared speech state (a stop from another
         // surface must not leave this window showing "speaking").
@@ -150,8 +159,10 @@ final class TranslationWindowController: NSWindowController {
                 self?.statusFadeWorkItem = nil
                 self?.saveFrame()
                 // The window is the only stop control — never leave a voice
-                // talking to a closed window.
+                // talking to a closed window. cancel() also abandons a pending
+                // permission request so it can't start a session after closing.
                 SpeechService.shared.stop()
+                SpeechInputService.shared.cancel()
             }
         }
     }
@@ -332,6 +343,10 @@ final class TranslationWindowController: NSWindowController {
         statusFadeWorkItem = nil
         saveFrame()
         SpeechService.shared.stop()
+        // A dropped microphone must not keep listening behind a closed window.
+        // cancel() is idempotent and also aborts a pending permission prompt.
+        SpeechInputService.shared.cancel()
+        refreshMicButton()
         window?.orderOut(nil)
     }
 
@@ -426,6 +441,8 @@ final class TranslationWindowController: NSWindowController {
         speakInputButton.action = #selector(speakInputClicked)
         speakResultButton.target = self
         speakResultButton.action = #selector(speakResultClicked)
+        micButton.target = self
+        micButton.action = #selector(micClicked)
         inputPhoneticLabel.font = .systemFont(ofSize: 11)
         inputPhoneticLabel.textColor = .secondaryLabelColor
         inputPhoneticLabel.lineBreakMode = .byTruncatingTail
@@ -436,7 +453,7 @@ final class TranslationWindowController: NSWindowController {
                                                                    for: .horizontal)
 
         let inputHeader = makeHeaderRow(title: "输入", phonetic: inputPhoneticLabel,
-                                        button: speakInputButton)
+                                        button: speakInputButton, extraButtons: [micButton])
         let resultHeader = makeHeaderRow(title: "译文", phonetic: nil,
                                          button: speakResultButton)
 
@@ -478,21 +495,127 @@ final class TranslationWindowController: NSWindowController {
         ])
     }
 
-    /// Card header: [title] [phonetic] …spacer… [speaker].
+    /// Card header: [title] [phonetic] …spacer… [extra] [speaker].
     private func makeHeaderRow(title: String, phonetic: NSTextField?,
-                               button: NSButton) -> NSStackView {
+                               button: NSButton, extraButtons: [NSView] = []) -> NSStackView {
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         var views: [NSView] = [Theme.sectionHeader(title)]
         if let phonetic { views.append(phonetic) }
         views.append(spacer)
+        views.append(contentsOf: extraButtons)
         views.append(button)
         let row = NSStackView(views: views)
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 8
         return row
+    }
+
+    // MARK: - Voice input
+
+    /// ⌥⇧T: dictate hands-free — the transcript translates itself when it lands.
+    /// Called on an already-open window too, so a second press stops the session.
+    func startVoiceInput(autoTranslate: Bool) {
+        let service = SpeechInputService.shared
+        if service.isRecording {
+            voiceAutoTranslate = false
+            service.stop()
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+        window?.makeFirstResponder(inputTextView)
+        voiceAutoTranslate = autoTranslate
+        beginVoiceSession()
+    }
+
+    @objc private func micClicked() {
+        let service = SpeechInputService.shared
+        if service.isRecording {
+            voiceAutoTranslate = false
+            service.stop()
+            return
+        }
+        voiceAutoTranslate = false
+        beginVoiceSession()
+    }
+
+    private func beginVoiceSession() {
+        let service = SpeechInputService.shared
+        // Whatever is in the box stays: a transcript is appended after it, never
+        // in place of it, so dictating over a half-written sentence is safe.
+        voiceBase = inputTextView.string
+        service.onPartial = { [weak self] text in
+            self?.applyVoice(text: text, final: false)
+        }
+        service.onFinal = { [weak self] text in
+            self?.applyVoice(text: text, final: true)
+        }
+        service.onStatus = { [weak self] status in
+            self?.handleVoiceStatus(status)
+        }
+        service.start()
+        refreshMicButton()
+    }
+
+    /// `final` false renders the live preview (the tail keeps changing), true
+    /// commits the session's single answer and, for the hotkey path, translates.
+    private func applyVoice(text: String?, final: Bool) {
+        let body = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !body.isEmpty {
+            inputTextView.string = voiceBase.isEmpty ? body : voiceBase + " " + body
+            updateInputPhonetic(debounced: false)
+            refreshSpeakButtons()
+            let end = (inputTextView.string as NSString).length
+            inputTextView.setSelectedRange(NSRange(location: end, length: 0))
+        }
+        guard final else {
+            setStatus("正在聆听… 说完后再点一次麦克风", color: .secondaryLabelColor, fades: false)
+            return
+        }
+        let shouldAutoTranslate = voiceAutoTranslate
+        voiceAutoTranslate = false
+        if body.isEmpty {
+            setStatus("没有听清 — 请靠近麦克风再说一次", color: .systemRed, fades: true)
+        } else {
+            setStatus("语音已转写", color: .secondaryLabelColor, fades: true)
+            if shouldAutoTranslate, isWindowVisibleAndKey {
+                translateClicked()
+            }
+        }
+        refreshMicButton()
+    }
+
+    private func handleVoiceStatus(_ status: SpeechInputService.Status) {
+        switch status {
+        case .recording:
+            setStatus("正在聆听… 说完后再点一次麦克风", color: .secondaryLabelColor, fades: false)
+        case .requestingPermission:
+            setStatus("等待「语音识别」权限…", color: .secondaryLabelColor, fades: false)
+        case .denied:
+            setStatus("未获得语音识别权限", color: .systemRed, fades: false)
+            SpeechPermission.showGuide()
+        case .failed(let error):
+            setStatus(error.message, color: .systemRed, fades: true)
+        case .finished, .idle:
+            break
+        }
+        refreshMicButton()
+    }
+
+    private var isWindowVisibleAndKey: Bool {
+        guard let window else { return false }
+        return window.isVisible && NSApp.isActive
+    }
+
+    /// Mic glyph follows the session: filled + accent while listening.
+    private func refreshMicButton() {
+        let recording = SpeechInputService.shared.isRecording
+        Theme.setSymbol(recording ? "mic.fill" : "mic", on: micButton)
+        micButton.contentTintColor = recording ? Theme.accent : .secondaryLabelColor
+        micButton.toolTip = recording ? "停止语音输入" : "语音输入（⌥⇧T）"
     }
 
     // MARK: - Speech & phonetics

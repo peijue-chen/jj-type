@@ -8,6 +8,7 @@
 
 /* Begin PBXFileReference section */
 		52B39331309431F7008760ED /* jj-type.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "jj-type.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		52B394A0309431F9008760E1 /* jj-typeTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = "jj-typeTests.xctest"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -29,10 +30,22 @@
 			path = "jj-type";
 			sourceTree = "<group>";
 		};
+		52B394A1309431F9008760E1 /* jj-typeTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = jj-typeTests;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		52B3932E309431F7008760ED /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		52B394A3309431F9008760E1 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -46,6 +59,7 @@
 			isa = PBXGroup;
 			children = (
 				52B39333309431F7008760ED /* jj-type */,
+				52B394A1309431F9008760E1 /* jj-typeTests */,
 				52B39332309431F7008760ED /* Products */,
 			);
 			sourceTree = "<group>";
@@ -54,6 +68,7 @@
 			isa = PBXGroup;
 			children = (
 				52B39331309431F7008760ED /* jj-type.app */,
+				52B394A0309431F9008760E1 /* jj-typeTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -83,6 +98,28 @@
 			productReference = 52B39331309431F7008760ED /* jj-type.app */;
 			productType = "com.apple.product-type.application";
 		};
+		52B394A4309431F9008760E1 /* jj-typeTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 52B394A7309431F9008760E1 /* Build configuration list for PBXNativeTarget "jj-typeTests" */;
+			buildPhases = (
+				52B394A2309431F9008760E1 /* Sources */,
+				52B394A3309431F9008760E1 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				52B394A5309431F9008760E1 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				52B394A1309431F9008760E1 /* jj-typeTests */,
+			);
+			name = "jj-typeTests";
+			packageProductDependencies = (
+			);
+			productName = jj-typeTests;
+			productReference = 52B394A0309431F9008760E1 /* jj-typeTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -94,6 +131,9 @@
 				LastUpgradeCheck = 2610;
 				TargetAttributes = {
 					52B39330309431F7008760ED = {
+						CreatedOnToolsVersion = 26.1;
+					};
+					52B394A4309431F9008760E1 = {
 						CreatedOnToolsVersion = 26.1;
 					};
 				};
@@ -113,6 +153,7 @@
 			projectRoot = "";
 			targets = (
 				52B39330309431F7008760ED /* jj-type */,
+				52B394A4309431F9008760E1 /* jj-typeTests */,
 			);
 		};
 /* End PBXProject section */
@@ -135,7 +176,32 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		52B394A2309431F9008760E1 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		52B394A5309431F9008760E1 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 52B39330309431F7008760ED /* jj-type */;
+			targetProxy = 52B394A6309431F9008760E1 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin PBXContainerItemProxy section */
+		52B394A6309431F9008760E1 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 52B39329309431F7008760ED /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 52B39330309431F7008760ED;
+			remoteInfo = "jj-type";
+		};
+/* End PBXContainerItemProxy section */
 
 /* Begin XCBuildConfiguration section */
 		52B39345309431F9008760ED /* Debug */ = {
@@ -145,7 +211,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 123;
+				CURRENT_PROJECT_VERSION = 130;
 				DEVELOPMENT_TEAM = 36RXHYW79N;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "jj-type/Info.plist";
@@ -153,7 +219,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.46.0;
+				MARKETING_VERSION = 1.49.2;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.aigens.jj-type";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -172,7 +238,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 123;
+				CURRENT_PROJECT_VERSION = 130;
 				DEVELOPMENT_TEAM = 36RXHYW79N;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "jj-type/Info.plist";
@@ -180,7 +246,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.46.0;
+				MARKETING_VERSION = 1.49.2;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.aigens.jj-type";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -311,6 +377,52 @@
 			};
 			name = Release;
 		};
+		52B394A8309431F9008760E1 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 36RXHYW79N;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.aigens.jj-typeTests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/jj-type.app/Contents/MacOS/jj-type";
+			};
+			name = Debug;
+		};
+		52B394A9309431F9008760E1 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 36RXHYW79N;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.aigens.jj-typeTests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/jj-type.app/Contents/MacOS/jj-type";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -328,6 +440,15 @@
 			buildConfigurations = (
 				52B39345309431F9008760ED /* Debug */,
 				52B39346309431F9008760ED /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		52B394A7309431F9008760E1 /* Build configuration list for PBXNativeTarget "jj-typeTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				52B394A8309431F9008760E1 /* Debug */,
+				52B394A9309431F9008760E1 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

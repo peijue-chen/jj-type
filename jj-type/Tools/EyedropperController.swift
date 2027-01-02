@@ -55,7 +55,11 @@ final class EyedropperController {
         panel.isFloatingPanel = true
         panel.level = .screenSaver
         panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        // Idle state: the loupe claims NO space. `.canJoinAllSpaces` is installed
+        // for the duration of a picking session in `begin()` and dropped again in
+        // `end()`, so a loupe that isn't in use can never surface on a Space the
+        // user did not open it from.
+        panel.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
         panel.hasShadow = true
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -114,6 +118,15 @@ final class EyedropperController {
     func begin() {
         guard !isRunning else { return }
         isRunning = true
+        // The loupe must appear at the cursor WITHOUT activating JJType — a
+        // `.nonactivatingPanel` shown via `orderFrontRegardless` only renders on
+        // the current Space if it joins all of them (`.moveToActiveSpace` takes
+        // effect on activation, which never happens here, so ⌥P would silently
+        // do nothing from another Space). Activating is not an option either: the
+        // sampled app has to keep focus, or its windows would paint in the
+        // inactive colour scheme. The flag is therefore session-scoped and dropped
+        // in `end()`.
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         rebuildHistorySwatches()
         installMonitors()
         panel.orderFrontRegardless()
@@ -127,6 +140,7 @@ final class EyedropperController {
         pollTimer?.invalidate()
         pollTimer = nil
         panel.orderOut(nil)
+        panel.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
         isRunning = false
         currentColor = nil
     }

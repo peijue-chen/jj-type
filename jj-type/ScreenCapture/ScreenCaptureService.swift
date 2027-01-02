@@ -51,6 +51,7 @@ nonisolated enum ScreenCaptureError: LocalizedError {
     case displayMismatch(CGDirectDisplayID)
     case captureFailed(String)
     case cropFailed
+    case windowNotFound
 
     var errorDescription: String? {
         switch self {
@@ -64,6 +65,8 @@ nonisolated enum ScreenCaptureError: LocalizedError {
             return "截图失败：\(message)"
         case .cropFailed:
             return "裁剪截图失败，请重试"
+        case .windowNotFound:
+            return "找不到该窗口（可能已关闭或最小化），请把指针移到可见窗口上再试"
         }
     }
 }
@@ -159,6 +162,47 @@ nonisolated enum ScreenCaptureService {
             order[target.displayID] = index
         }
         return captured.sorted { (order[$0.displayID] ?? 0) < (order[$1.displayID] ?? 0) }
+    }
+
+    /// Photographs a single window by its CGWindowID.
+    ///
+    /// A desktop-independent filter captures the window's own surface, so an
+    /// overlapping window stays out of the image and a partially occluded window
+    /// still comes out complete — cropping the frozen desktop frame cannot
+    /// promise either.
+    static func captureWindow(id: CGWindowID) async throws -> CGImage {
+        let window: SCWindow
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false,
+                                                                              onScreenWindowsOnly: true)
+            guard let match = content.windows.first(where: { $0.windowID == id }) else {
+                throw ScreenCaptureError.windowNotFound
+            }
+            window = match
+        } catch let error as ScreenCaptureError {
+            throw error
+        } catch {
+            throw ScreenCaptureError.permissionDenied
+        }
+
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let configuration = SCStreamConfiguration()
+        let pixelScale = CGFloat(filter.pointPixelScale)
+        let contentRect = filter.contentRect
+        configuration.width = max(1, Int((contentRect.width * pixelScale).rounded()))
+        configuration.height = max(1, Int((contentRect.height * pixelScale).rounded()))
+        configuration.showsCursor = false
+        configuration.captureResolution = .best
+        // Without this the bitmap grows by the window's drop shadow and the
+        // pasted image carries translucent margins around the real content.
+        configuration.ignoreShadowsSingleWindow = true
+
+        do {
+            return try await SCScreenshotManager.captureImage(contentFilter: filter,
+                                                              configuration: configuration)
+        } catch {
+            throw ScreenCaptureError.captureFailed(error.localizedDescription)
+        }
     }
 
     /// Crops the global selection out of the frozen frames and composites the

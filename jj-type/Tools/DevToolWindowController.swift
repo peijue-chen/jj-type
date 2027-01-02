@@ -168,10 +168,14 @@ final class DevToolWindowController: NSWindowController {
         window.titlebarSeparatorStyle = .none
         window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false
-        // ⌥J must SURFACE the tool: float above normal windows and follow the
-        // active space — otherwise it hides behind other apps' windows.
-        window.level = .floating
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        // Same level as the translation window: other apps' windows can cover
+        // the tool; ⌥J's present() activates the app to raise it. It stays on
+        // the Space it was opened on, though — `.canJoinAllSpaces` cloned it
+        // onto every Space, so it appeared on screens the user never opened it
+        // from. `.moveToActiveSpace` still brings it over when ⌥J is pressed
+        // somewhere else.
+        window.level = .normal
+        window.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
         window.minSize = NSSize(width: 560, height: 620)
         self.init(window: window)
         window.contentViewController = NSViewController()

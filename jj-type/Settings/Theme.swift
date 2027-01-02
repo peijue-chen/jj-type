@@ -378,6 +378,11 @@ final class IconTileView: NSView {
         imageView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(imageView)
 
+        // Every tile sits beside its own text label, so VoiceOver must announce
+        // the row once instead of reading an unlabeled image first.
+        setAccessibilityElement(false)
+        imageView.setAccessibilityElement(false)
+
         let inset = side * 0.22
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: side),

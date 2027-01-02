@@ -774,7 +774,9 @@ final class CaptureOverlayController {
     }
 
     /// Decision #7: the recognised text goes straight to the pasteboard — and
-    /// the result is never silent, success or failure.
+    /// the result is never silent, success or failure. Since 1.45.0 the text also
+    /// opens in the OCR panel (editable, with 翻译 / 朗读 / 存为 TXT) because a
+    /// multi-line recognition cannot be reviewed from a toast.
     private func recognize(from image: CGImage) {
         // The overlay is already gone and OCR takes a moment: never leave the
         // user staring at a frozen-then-empty screen.
@@ -787,9 +789,15 @@ final class CaptureOverlayController {
                 let pasteboard = NSPasteboard.general
                 pasteboard.clearContents()
                 pasteboard.setString(result.text, forType: .string)
-                CaptureToast.shared.show("已识别 \(result.lineCount) 行文字，已复制到剪贴板",
-                                         symbol: "text.viewfinder",
-                                         duration: 2.2)
+                CaptureToast.shared.hide()
+                // Captured, not `self`: the overlay session is over by the time the
+                // user presses 翻译 in the panel.
+                let translate = onTranslateRecognizedText
+                let panel = OCRResultWindowController.shared
+                panel.onTranslate = { text in
+                    translate?(text, NSEvent.mouseLocation)
+                }
+                panel.show(text: result.text, lineCount: result.lineCount)
             } catch let error as TextRecognitionError {
                 switch error {
                 case .noText:

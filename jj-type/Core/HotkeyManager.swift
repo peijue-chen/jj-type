@@ -17,6 +17,12 @@ struct Hotkey: Codable, Equatable {
     static let defaultCorrect = Hotkey(keyCode: UInt32(kVK_ANSI_E), modifierFlags: NSEvent.ModifierFlags.option.rawValue)
     static let defaultCapture = Hotkey(keyCode: UInt32(kVK_ANSI_2),
                                        modifierFlags: NSEvent.ModifierFlags([.command, .shift]).rawValue)
+    /// Window capture: ⌘⇧1 — one key, no dragging. ⌘⇧3/4/5 belong to macOS.
+    static let defaultWindowCapture = Hotkey(keyCode: UInt32(kVK_ANSI_1),
+                                             modifierFlags: NSEvent.ModifierFlags([.command, .shift]).rawValue)
+    /// Scrolling capture: ⌘⇧6, next to ⌘⇧2 (the region it stitches).
+    static let defaultScrollingCapture = Hotkey(keyCode: UInt32(kVK_ANSI_6),
+                                                modifierFlags: NSEvent.ModifierFlags([.command, .shift]).rawValue)
     /// Launcher: ⌥O ("open"). Deliberately NOT ⌥Space, which is Alfred's own
     /// default — the two apps are expected to live side by side.
     static let defaultLauncher = Hotkey(keyCode: UInt32(kVK_ANSI_O), modifierFlags: NSEvent.ModifierFlags.option.rawValue)
@@ -46,6 +52,21 @@ struct Hotkey: Codable, Equatable {
     /// API request window: ⌥A ("API").
     static let defaultAPIClient = Hotkey(keyCode: UInt32(kVK_ANSI_A),
                                          modifierFlags: NSEvent.ModifierFlags.option.rawValue)
+    /// Quick notes: ⌥N.
+    static let defaultNotes = Hotkey(keyCode: UInt32(kVK_ANSI_N),
+                                     modifierFlags: NSEvent.ModifierFlags.option.rawValue)
+    /// Text snippets: ⌥⇧X — X for "expand", the way the phrase becomes text.
+    static let defaultSnippets = Hotkey(keyCode: UInt32(kVK_ANSI_X),
+                                        modifierFlags: NSEvent.ModifierFlags([.option, .shift]).rawValue)
+    /// PDF toolbox: ⌥F.
+    static let defaultPDFTool = Hotkey(keyCode: UInt32(kVK_ANSI_F),
+                                       modifierFlags: NSEvent.ModifierFlags.option.rawValue)
+    /// Batch image processor: ⌥I.
+    static let defaultImageBatch = Hotkey(keyCode: UInt32(kVK_ANSI_I),
+                                          modifierFlags: NSEvent.ModifierFlags.option.rawValue)
+    /// Voice input → translation: ⌥⇧T ("talk").
+    static let defaultVoiceInput = Hotkey(keyCode: UInt32(kVK_ANSI_T),
+                                          modifierFlags: NSEvent.ModifierFlags([.option, .shift]).rawValue)
 
     // Window tiling: ⌃⌥ + arrow, the Rectangle/Magnet convention. macOS ships
     // these combos free (Mission Control uses ⌃↑/↓ alone).
@@ -158,6 +179,15 @@ final class HotkeyManager {
         case windowToggleOnTop = 27
         case windowRestorePrevious = 28
         case apiClient = 29
+        // 30–36: the 1.45.0 additions (window / scrolling capture, notes,
+        // snippets, PDF, image batch, voice input).
+        case windowCapture = 30
+        case scrollingCapture = 31
+        case notes = 32
+        case snippets = 33
+        case pdfTool = 34
+        case imageBatch = 35
+        case voiceInput = 36
     }
 
     /// Dynamic ids (launch items) start here so they can never collide with the
@@ -181,6 +211,13 @@ final class HotkeyManager {
     var onDownloader: (() -> Void)?
     var onPastePlainText: (() -> Void)?
     var onAPIClient: (() -> Void)?
+    var onWindowCapture: (() -> Void)?
+    var onScrollingCapture: (() -> Void)?
+    var onNotes: (() -> Void)?
+    var onSnippets: (() -> Void)?
+    var onPDFTool: (() -> Void)?
+    var onImageBatch: (() -> Void)?
+    var onVoiceInput: (() -> Void)?
     /// Window tiling fires with the action itself — one callback, five ids.
     var onWindowAction: ((WindowAction) -> Void)?
     /// Fires with the launch item's own hotkey slot (see `launchItemSlotRange`).
@@ -290,6 +327,20 @@ final class HotkeyManager {
                     onPastePlainText?()
                 case .apiClient:
                     onAPIClient?()
+                case .windowCapture:
+                    onWindowCapture?()
+                case .scrollingCapture:
+                    onScrollingCapture?()
+                case .notes:
+                    onNotes?()
+                case .snippets:
+                    onSnippets?()
+                case .pdfTool:
+                    onPDFTool?()
+                case .imageBatch:
+                    onImageBatch?()
+                case .voiceInput:
+                    onVoiceInput?()
                 case .windowLeft:
                     onWindowAction?(.leftHalf)
                 case .windowRight:

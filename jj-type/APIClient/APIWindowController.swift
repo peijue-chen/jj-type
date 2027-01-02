@@ -30,6 +30,7 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         case params = 0
         case body = 1
         case headers = 2
+        case auth = 3
     }
 
     /// Fired when the window goes away: AppDelegate drops its reference so the
@@ -62,6 +63,9 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
 
     /// Response tree/text state for the active tab.
     private var responseTreeRoot: APIJSONNode?
+    /// Why there is no tree for the current response (size cap), shown next to the
+    /// response caption — a silently unavailable 树形 segment reads as a broken button.
+    private var responseTreeNote: String?
     private var responseTab = 0      // 0 body, 1 headers
     private var responseViewMode = 0  // 0 tree, 1 text
 
@@ -86,10 +90,11 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
     private let urlField = NSTextField()
     private let sendButton = Theme.primaryButton("发送", symbol: "paperplane.fill")
     private let curlButton = Theme.button("识别 cURL", symbol: "terminal")
+    private let exportButton = Theme.button("导出代码", symbol: "chevron.left.forwardslash.chevron.right")
     private let saveButton = Theme.button("保存", symbol: "square.and.arrow.down")
     private let deleteButton = Theme.button("删除", symbol: "trash")
     private let requestStatusLabel = NSTextField(labelWithString: "")
-    private let sectionTab = APISectionTabStrip(titles: ["Params", "Body", "Headers"])
+    private let sectionTab = APISectionTabStrip(titles: ["Params", "Body", "Headers", "Auth"])
 
     private let paramsContainer = NSView()
     private let paramsStack = NSStackView()
@@ -115,6 +120,18 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
     private let headersStack = NSStackView()
     private let headersScroll = NSScrollView()
     private let addHeaderButton = Theme.button("添加请求头", symbol: "plus")
+
+    // MARK: - Auth / export state
+
+    private let authStore = APIAuthStore()
+    private let authContainer = NSView()
+    private let authPopup = NSPopUpButton()
+    private let authManageButton = Theme.button("管理配置文件…", symbol: "gearshape")
+    private let authHintLabel = NSTextField(wrappingLabelWithString: "")
+    /// The attached profile id for the editor (folded into `currentSpec()`).
+    private var authProfileID: UUID?
+    /// Export redaction default: placeholders, never the real Keychain secret.
+    private var exportRedacts = true
 
     // MARK: - Response views
 
@@ -153,7 +170,14 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         window.title = "JJType API 请求"
         window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        // Same level as the translation window: other apps' windows can cover
+        // the request window; ⌥A's present() activates the app to raise it.
+        window.level = .normal
+        // The window belongs to the Space it was opened on. `.canJoinAllSpaces`
+        // cloned it onto every Space, so it kept appearing on screens the user
+        // never opened it from; `.moveToActiveSpace` still makes ⌥A work from
+        // anywhere — the window is summoned TO the current Space instead.
+        window.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
         window.minSize = NSSize(width: 1000, height: 620)
         window.tabbingMode = .disallowed
         self.init(window: window)
@@ -470,6 +494,9 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         curlButton.target = self
         curlButton.action = #selector(openCurlSheet)
         curlButton.toolTip = "粘贴 curl 命令，自动填入请求方法、URL、请求头和请求体"
+        exportButton.target = self
+        exportButton.action = #selector(exportClicked)
+        exportButton.toolTip = "将当前请求（含鉴权）导出为 cURL / Python / JavaScript"
         saveButton.target = self
         saveButton.action = #selector(saveRequestClicked)
         saveButton.toolTip = "保存当前请求（另存为请右键标签栏）"
@@ -477,6 +504,7 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         deleteButton.action = #selector(deleteRequestClicked)
         deleteButton.toolTip = "从集合中删除当前请求"
         makeSmall(curlButton)
+        makeSmall(exportButton)
         makeSmall(saveButton)
         makeSmall(deleteButton)
 
@@ -494,7 +522,7 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
             self.section = Section(rawValue: index) ?? .params
             self.applySectionVisibility()
         }
-        sectionTab.update(counts: [0, 0, 0])
+        sectionTab.update(counts: [0, 0, 0, 0])
     }
 
     private func buildRequestPane() -> NSViewController {
@@ -502,7 +530,7 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         pane.translatesAutoresizingMaskIntoConstraints = false
 
         let requestRow = NSStackView(views: [methodPopup, urlField, sendButton,
-                                             curlButton, saveButton, deleteButton])
+                                             curlButton, exportButton, saveButton, deleteButton])
         requestRow.orientation = .horizontal
         requestRow.alignment = .centerY
         requestRow.spacing = 8
@@ -511,10 +539,11 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         buildParamsSection()
         buildBodySection()
         buildHeadersSection()
+        buildAuthSection()
 
         let sectionHost = NSView()
         sectionHost.translatesAutoresizingMaskIntoConstraints = false
-        for container in [paramsContainer, bodyContainer, headersContainer] {
+        for container in [paramsContainer, bodyContainer, headersContainer, authContainer] {
             container.translatesAutoresizingMaskIntoConstraints = false
             sectionHost.addSubview(container)
             NSLayoutConstraint.activate([
@@ -673,6 +702,216 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         toolbar.spacing = 8
 
         arrangeSection(headersContainer, top: headersScroll, bottom: toolbar)
+    }
+
+    // MARK: - Auth section
+
+    private func buildAuthSection() {
+        authPopup.translatesAutoresizingMaskIntoConstraints = false
+        authPopup.widthAnchor.constraint(equalToConstant: 220).isActive = true
+        authPopup.target = self
+        authPopup.action = #selector(authPopupChosen)
+
+        authManageButton.target = self
+        authManageButton.action = #selector(manageAuthClicked)
+        makeSmall(authManageButton)
+
+        authHintLabel.font = Theme.body()
+        authHintLabel.textColor = .secondaryLabelColor
+        authHintLabel.lineBreakMode = .byWordWrapping
+        authHintLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let controls = NSStackView(views: [authPopup, authManageButton, spacerView()])
+        controls.orientation = .horizontal
+        controls.alignment = .centerY
+        controls.spacing = 10
+        controls.translatesAutoresizingMaskIntoConstraints = false
+
+        let block = NSStackView(views: [controls, authHintLabel])
+        block.orientation = .vertical
+        block.alignment = .leading
+        block.spacing = 10
+        block.translatesAutoresizingMaskIntoConstraints = false
+        authHintLabel.widthAnchor.constraint(equalTo: block.widthAnchor).isActive = true
+
+        let toolbar = NSStackView(views: [
+            inlineHint("鉴权配置文件的密钥只保存在钥匙串，导出的代码默认用占位符"),
+            spacerView(),
+        ])
+        toolbar.orientation = .horizontal
+        toolbar.alignment = .centerY
+        toolbar.spacing = 8
+
+        arrangeSection(authContainer, top: block, bottom: toolbar)
+        rebuildAuthSection()
+    }
+
+    /// Rebuilds the profile popup so it tracks added / renamed / deleted profiles,
+    /// then reconciles the attached id (a deleted profile drops to 无鉴权).
+    private func rebuildAuthSection() {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(NSMenuItem(title: "无鉴权", action: nil, keyEquivalent: ""))
+        for meta in authStore.profiles {
+            let item = NSMenuItem(title: meta.name.isEmpty ? "未命名" : meta.name,
+                                  action: nil, keyEquivalent: "")
+            item.representedObject = meta.id
+            menu.addItem(item)
+        }
+        authPopup.menu = menu
+
+        if let id = authProfileID, !authStore.profiles.contains(where: { $0.id == id }) {
+            authProfileID = nil
+            activeTab()?.spec.authProfileID = nil
+        }
+        if let id = authProfileID,
+           let index = menu.items.firstIndex(where: { ($0.representedObject as? UUID) == id }) {
+            authPopup.selectItem(at: index)
+        } else {
+            authPopup.selectItem(at: 0)
+        }
+        updateAuthHint()
+    }
+
+    private func updateAuthHint() {
+        guard let id = authProfileID else {
+            authHintLabel.stringValue = "当前请求不附加鉴权。选择一种方式即可复用一套凭证。"
+            return
+        }
+        guard let profile = authStore.fullProfile(id: id) else {
+            authHintLabel.stringValue = "所引用的配置文件已删除，请重新选择。"
+            return
+        }
+        let injections = APIAuthResolver.injections(profile)
+        if injections.isEmpty {
+            authHintLabel.stringValue = "「\(profile.name)」尚未填写密钥，暂不会注入任何内容。"
+        } else {
+            let names = injections.map { injection in
+                injection.target == .header ? "\(injection.name)（请求头）" : "\(injection.name)（查询参数）"
+            }
+            authHintLabel.stringValue = "将注入：" + names.joined(separator: "、")
+        }
+    }
+
+    @objc private func authPopupChosen() {
+        guard activeTab() != nil else { return }
+        authProfileID = authPopup.selectedItem?.representedObject as? UUID
+        commitActiveTab()
+        updateSectionCounts()
+        updateAuthHint()
+    }
+
+    @objc private func manageAuthClicked() {
+        commitActiveTab()
+        APIAuthWindowController.present(over: window) { [weak self] in
+            guard let self else { return }
+            self.rebuildAuthSection()
+            self.updateSectionCounts()
+            self.reloadTabs()
+        }
+    }
+
+    // MARK: - Export as code
+
+    @objc private func exportClicked() {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let redact = NSMenuItem(title: "密钥用占位符", action: #selector(toggleExportRedaction),
+                                keyEquivalent: "")
+        redact.target = self
+        redact.state = exportRedacts ? .on : .off
+        redact.toolTip = "默认开启：导出内容不含真实密钥。关闭后密钥会被内联进代码。"
+        menu.addItem(redact)
+        menu.addItem(.separator())
+
+        for (index, language) in APIExportLanguage.allCases.enumerated() {
+            let submenu = NSMenu()
+            submenu.autoenablesItems = false
+            let copyItem = NSMenuItem(title: "复制", action: #selector(exportMenuAction(_:)), keyEquivalent: "")
+            copyItem.target = self
+            copyItem.tag = index * 2
+            let saveItem = NSMenuItem(title: "保存为文件…", action: #selector(exportMenuAction(_:)), keyEquivalent: "")
+            saveItem.target = self
+            saveItem.tag = index * 2 + 1
+            submenu.addItem(copyItem)
+            submenu.addItem(saveItem)
+            let parent = NSMenuItem(title: language.displayName, action: nil, keyEquivalent: "")
+            parent.submenu = submenu
+            menu.addItem(parent)
+        }
+        menu.popUp(positioning: nil,
+                   at: NSPoint(x: 0, y: exportButton.bounds.height),
+                   in: exportButton)
+    }
+
+    @objc private func toggleExportRedaction() {
+        exportRedacts.toggle()
+        setRequestStatus(exportRedacts
+            ? "导出将使用占位符（不含真实密钥）"
+            : "导出将包含真实密钥（复制到剪贴板时不写入剪贴板历史）",
+                         color: exportRedacts ? .secondaryLabelColor : .systemOrange)
+    }
+
+    @objc private func exportMenuAction(_ sender: NSMenuItem) {
+        guard activeTab() != nil else { return }
+        commitActiveTab()
+        let index = sender.tag / 2
+        let isSave = sender.tag % 2 == 1
+        guard index >= 0, index < APIExportLanguage.allCases.count else { return }
+        let language = APIExportLanguage.allCases[index]
+        guard let spec = activeTab()?.spec else { return }
+        let injections = authStore.injections(profileID: spec.authProfileID)
+        let code = APIRequestExporter.render(language, spec: spec,
+                                            injections: injections, redact: exportRedacts)
+        if isSave {
+            saveExport(code, language: language)
+        } else {
+            copyExport(code, language: language)
+        }
+    }
+
+    private func copyExport(_ code: String, language: APIExportLanguage) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(code, forType: .string)
+        let suffix: String
+        if exportRedacts {
+            suffix = "（密钥已用占位符）"
+        } else {
+            // An unredacted export carries a live key. Without the marker the
+            // clipboard poller archives it into `index.json` on disk, which is the
+            // plaintext-secret-at-rest this module keeps credentials out of.
+            ClipboardHistoryService.markSensitive(pasteboard)
+            suffix = "（包含真实密钥，已禁止写入剪贴板历史）"
+        }
+        CaptureToast.shared.show("已复制 \(language.displayName)\(suffix)", symbol: "doc.on.doc")
+    }
+
+    private func saveExport(_ code: String, language: APIExportLanguage) {
+        guard let window else { return }
+        let panel = NSSavePanel()
+        if let type = UTType(filenameExtension: language.fileExtension) {
+            panel.allowedContentTypes = [type]
+        } else {
+            panel.allowedContentTypes = [.plainText]
+        }
+        let raw = activeTab()?.name ?? "request"
+        let base = raw.components(separatedBy: CharacterSet(charactersIn: "/:\\")).last ?? "request"
+        panel.nameFieldStringValue = "\(base.isEmpty ? "request" : base).\(language.fileExtension)"
+        panel.canCreateDirectories = true
+        panel.beginSheetModal(for: window) { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                try code.write(to: url, atomically: true, encoding: .utf8)
+                CaptureToast.shared.show("已保存 \(url.lastPathComponent)", symbol: "square.and.arrow.down")
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "保存导出文件失败"
+                alert.informativeText = error.localizedDescription
+                alert.beginSheetModal(for: window, completionHandler: nil)
+            }
+        }
     }
 
     /// Key-value sections: header captions + a scrolling stack of rows.
@@ -1036,6 +1275,7 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         }
         tabs.remove(at: index)
         persistTabs()
+        purgeImportedProfiles()
         if tabs.isEmpty {
             newTab()
             return
@@ -1218,7 +1458,8 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
                        rawFormat: rawFormat,
                        formData: formDataFields,
                        urlEncoded: urlEncodedFields,
-                       binaryFilePath: binaryFilePath)
+                       binaryFilePath: binaryFilePath,
+                       authProfileID: authProfileID)
     }
 
     private var editingRequestName: String?
@@ -1234,9 +1475,11 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         formDataFields = spec.formData
         urlEncodedFields = spec.urlEncoded
         binaryFilePath = spec.binaryFilePath
+        authProfileID = spec.authProfileID
         bodyTextView.string = spec.rawBody
         pillRow.select(currentPill)
         updateBodyModeUI()
+        rebuildAuthSection()
         updateSectionCounts()
     }
 
@@ -1249,6 +1492,7 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         paramsContainer.isHidden = section != .params
         bodyContainer.isHidden = section != .body
         headersContainer.isHidden = section != .headers
+        authContainer.isHidden = section != .auth
     }
 
     private func updateSectionCounts() {
@@ -1265,6 +1509,7 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
             APIQueryParams.count(in: urlField.stringValue),
             bodyCount,
             headers.filter { !$0.key.isEmpty }.count,
+            authProfileID == nil ? 0 : 1,
         ])
     }
 
@@ -1808,6 +2053,7 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         }
         persistTabs()
         reloadTabs()
+        purgeImportedProfiles()
         CaptureToast.shared.show("已删除请求", symbol: "trash")
     }
 
@@ -1844,6 +2090,7 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         collections = APICollectionStore.removingFolder(collections, id: folderID)
         persistCollections()
         rebuildSidebar()
+        purgeImportedProfiles()
         CaptureToast.shared.show("已删除文件夹", symbol: "trash")
     }
 
@@ -1874,6 +2121,7 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         }
         persistTabs()
         reloadTabs()
+        purgeImportedProfiles()
         CaptureToast.shared.show("已删除集合", symbol: "trash")
     }
 
@@ -1894,6 +2142,28 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
 
     private func persistCollections() {
         store.saveCollections(collections)
+    }
+
+    /// Drops import-generated auth profiles once nothing references them — the
+    /// collection or request is deleted, a re-import replaced the request, or the last
+    /// draft tab holding one closed. Manual profiles are never touched and a profile
+    /// still attached to a surviving request or an open tab survives, so deleting one
+    /// collection cannot strip the credential another request points at. The Keychain
+    /// secret goes with the metadata inside `APIAuthStore.delete`.
+    private func purgeImportedProfiles() {
+        var referenced = APIImportSecrets.referencedProfileIDs(in: collections)
+        for tab in tabs {
+            if let id = tab.spec.authProfileID { referenced.insert(id) }
+        }
+        let doomed = APIImportSecrets.collectDeletions(profiles: authStore.profiles,
+                                                       referenced: referenced)
+        guard !doomed.isEmpty else { return }
+        for id in doomed {
+            authStore.delete(id: id)
+        }
+        // The profile popup is the only place a profile is visible; a cleared
+        // attachment inside it is what tells the user the credential is gone.
+        rebuildAuthSection()
     }
 
     @objc private func importClicked() {
@@ -1923,9 +2193,20 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
             showAlert("导入失败", errors.isEmpty ? "没有可导入的请求" : errors.joined(separator: "\n"))
             return
         }
+        // Credentials arrive inline (Postman substitutes `{{token}}` before export),
+        // so without this pass a live key would be stored in UserDefaults as part of
+        // the request spec — and an unredacted code export could not hide it.
+        let secrets = APIImportSecrets.extract(from: imported)
+        for profile in secrets.profiles { authStore.save(profile) }
+        imported = secrets.collections
+        warnings.append(contentsOf: secrets.notes)
         collections = APICollectionStore.merge(imported, into: collections)
         persistCollections()
         rebuildSidebar()
+        // A re-import rewrites the request specs with NEW profile ids, so the profiles
+        // the previous import made for the same requests would otherwise pile up in the
+        // list as unreachable duplicates.
+        purgeImportedProfiles()
         let count = imported.reduce(0) { $0 + $1.requestCount }
         if errors.isEmpty && warnings.isEmpty {
             CaptureToast.shared.show("已导入 \(count) 个请求", symbol: "checkmark.circle")
@@ -2110,6 +2391,9 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         selectSidebarRequest(id: request.id)
         setRequestStatus("")
         reloadTabs()
+        // Saving after detaching/clearing an auth profile must retire imported profiles
+        // that no surviving request/tab references.
+        purgeImportedProfiles()
         CaptureToast.shared.show(message, symbol: "checkmark.circle")
     }
 
@@ -2181,6 +2465,7 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         sidebarSelectedRow = -1
         rebuildSidebar()
         reloadTabs()
+        purgeImportedProfiles()
         CaptureToast.shared.show("已删除「\(request.name)」", symbol: "trash")
     }
 
@@ -2228,6 +2513,17 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         }
         setRequestStatus("")
         store.saveLastRequest(tab.spec)
+        // Resolve the attached auth profile NOW (Keychain read on the main actor)
+        // and fold it into an EXECUTION-ONLY copy of the spec — the persisted
+        // spec keeps just the profile id, so a secret never reaches UserDefaults.
+        let authInjections = authStore.injections(profileID: tab.spec.authProfileID)
+        if let bad = authInjections.first(where: {
+            $0.realValue.contains("\n") || $0.realValue.contains("\r")
+        }) {
+            setRequestStatus("鉴权「\(bad.name)」的值含换行，无法发送", color: .systemRed)
+            return
+        }
+        let execSpec = APIAuthResolver.applyAuth(tab.spec, injections: authInjections)
         requestGeneration += 1
         let generation = requestGeneration
         isSending = true
@@ -2236,7 +2532,7 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         tab.failureText = nil
         beginLoadingUI()
 
-        let spec = tab.spec
+        let spec = execSpec
         let tabID = tab.id
         requestTask = Task { [weak self] in
             do {
@@ -2331,6 +2627,8 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         hasResponse = false
         isLoading = false
         responseTreeRoot = nil
+        responseTreeNote = nil
+        viewModeControl.toolTip = nil
         // No response yet ⇒ no status. Left visible, 「尚未发送」 sat in the same
         // 13-pt semibold row as the Body / Headers tabs and read as a third tab.
         responseStatusLabel.isHidden = true
@@ -2372,6 +2670,7 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
     private func apply(presentation: APIResponsePresentation) {
         hasResponse = true
         responseTreeRoot = presentation.jsonRoot.map { APIJSONNode(key: nil, value: $0) }
+        responseTreeNote = responseTreeRoot == nil ? presentation.treeNote : nil
         responseStatusLabel.isHidden = false
         responseMetaLabel.isHidden = false
         responseStatusLabel.stringValue = "\(presentation.statusCode) \(presentation.statusText)"
@@ -2381,7 +2680,9 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
             let short = contentType.split(separator: ";").first.map(String.init) ?? contentType
             meta += " · \(short)"
         }
+        if let note = responseTreeNote { meta += " · \(note)" }
         responseMetaLabel.stringValue = meta
+        viewModeControl.toolTip = responseTreeNote
 
         updateResponseTabCount(headers: presentation.headersText
             .split(separator: "\n", omittingEmptySubsequences: true).count)
@@ -2403,6 +2704,8 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
         hasResponse = false
         isLoading = false
         responseTreeRoot = nil
+        responseTreeNote = nil
+        viewModeControl.toolTip = nil
         responseStatusLabel.isHidden = false
         responseStatusLabel.stringValue = status
         responseStatusLabel.textColor = statusColor
@@ -2438,7 +2741,14 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
             responseTextView.scrollToBeginningOfDocument(nil)
         }
         viewModeControl.isEnabled = hasResponse && treeAvailable && !showHeaders
-        expandAllButton.isEnabled = showTree
+        // Up to 20 MB the tree browses fine because children are built per branch, but
+        // a recursive expand walks and rows the ENTIRE graph — that is a beachball, so
+        // past the smaller limit the button says so instead of freezing the window.
+        let expandAllSafe = (activeTab()?.response?.byteCount ?? 0)
+            <= APIResponsePresentation.expandAllByteLimit
+        expandAllButton.isEnabled = showTree && expandAllSafe
+        expandAllButton.toolTip = expandAllSafe ? nil
+            : "响应较大，全部展开会一次生成上百万行；请逐层展开或用搜索定位。"
         collapseAllButton.isEnabled = showTree
         if hasResponse {
             copyResponseButton.isEnabled = showHeaders
@@ -2459,6 +2769,11 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
 
     @objc private func expandAllClicked() {
         guard responseTreeRoot != nil else { return }
+        guard (activeTab()?.response?.byteCount ?? 0) <= APIResponsePresentation.expandAllByteLimit
+        else {
+            CaptureToast.shared.show("响应较大，请逐层展开", symbol: "exclamationmark.triangle")
+            return
+        }
         responseOutline.expandItem(nil, expandChildren: true)
     }
 
@@ -2735,21 +3050,33 @@ final class APIWindowController: NSWindowController, NSWindowDelegate, NSMenuDel
             commitActiveTab()
             guard let tab = activeTab() else { return }
             tab.savedRequestID = nil
-            tab.spec = result.spec
-            tab.name = result.spec.suggestedName
+            // Same contract as the collection import: a `-H "Authorization: …"` pasted
+            // in from a command line must not be persisted as plaintext request data,
+            // and only a profile-held secret can be redacted out of a code export.
+            let secrets = APIImportSecrets.extract(from: result.spec,
+                                                   profileName: "\(result.spec.suggestedName) 导入凭证")
+            if let profile = secrets.profile { authStore.save(profile) }
+            let spec = secrets.spec
+            tab.spec = spec
+            tab.name = spec.suggestedName
             editingRequestName = tab.name
             persistTabs()
-            apply(spec: result.spec)
+            purgeImportedProfiles()
+            apply(spec: spec)
             // Land where the curl payload actually is: a body-bearing command
             // should show its body, a plain GET its query params.
-            section = result.spec.bodyMode == .none ? .params : .body
+            section = spec.bodyMode == .none ? .params : .body
             sectionTab.select(index: section.rawValue, notify: false)
             applySectionVisibility()
             reloadTabs()
-            if result.warnings.isEmpty {
+            var notes = result.warnings
+            if secrets.profile != nil {
+                notes.append("凭证已移入认证档案（Keychain）")
+            }
+            if notes.isEmpty {
                 setRequestStatus("已从 cURL 识别并填入")
             } else {
-                setRequestStatus("已从 cURL 识别并填入（\(result.warnings.joined(separator: "；"))）",
+                setRequestStatus("已从 cURL 识别并填入（\(notes.joined(separator: "；"))）",
                                  color: .systemOrange)
             }
             window?.makeFirstResponder(urlField)

@@ -63,10 +63,13 @@ final class CleanerWindowController: NSWindowController, NSWindowDelegate {
         window.titlebarSeparatorStyle = .none
         window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false
-        // .normal on purpose: a .floating cleaner sat above EVERY window
-        // (browser, editor, other utility panels) which felt intrusive.
+        // `.normal` like the translation window (2026-12-31): `.floating` kept
+        // the scan on top of every browser/editor window. ⌥C's present() still
+        // activates the app to raise a buried window.
         window.level = .normal
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        // Stays on the Space it was opened on (⌥C's present() activates the app,
+        // so .moveToActiveSpace still summons it to the current Space).
+        window.collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
         // Pages lay their cards out at a fixed 720 pt (CleanerWindowController
         // .pageWidth); a narrower window would clip them, so the minimum
         // width equals the sidebar plus that content width.

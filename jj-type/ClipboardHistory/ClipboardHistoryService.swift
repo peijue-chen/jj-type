@@ -3,9 +3,10 @@
 //  jj-type
 //
 //  Background clipboard recorder: polls NSPasteboard.changeCount on the main
-//  run loop (O(1) check every 0.5 s) and persists text + image entries, newest
-//  first, capped at 500 (FIFO). Concealed / transient payloads (password
-//  managers) and file copies are skipped by design; our own write-backs are
+//  run loop (O(1) check every 0.5 s) and persists text, image and FILE entries,
+//  newest first, capped at 500 (FIFO). Concealed / transient payloads (password
+//  managers) are skipped by design; a file copy is stored as paths + metadata
+//  only (`ClipboardFileRecord`), never as a payload. Our own write-backs are
 //  suppressed by snapshotting the changeCount around them.
 //
 //  Storage: ~/Library/Application Support/JJType/ClipboardHistory/ with
@@ -27,6 +28,9 @@ struct ClipboardEntry: Codable, Identifiable, Equatable {
     enum Kind: Codable, Equatable {
         case text(String)
         case image(file: String, width: Int, height: Int)
+        /// A Finder-style file copy. Paths + metadata ONLY — nothing is copied
+        /// into the store, so a 20 GB copy costs a few hundred bytes of index.
+        case files([ClipboardFileRecord])
     }
 
     let id: UUID
@@ -90,6 +94,14 @@ final class ClipboardHistoryService {
 
     private static let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
     private static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+
+    /// Marks a payload the history must never archive. `record` already drops
+    /// anything carrying this type, so a writer that puts a SECRET on the
+    /// pasteboard (an unredacted API export) can keep it out of `index.json`
+    /// without opening a transient capture window.
+    static func markSensitive(_ pasteboard: NSPasteboard) {
+        pasteboard.setData(Data(), forType: transientType)
+    }
 
     private init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory,
@@ -165,8 +177,24 @@ final class ClipboardHistoryService {
         // Password managers (and polite writers) mark sensitive / ephemeral
         // payloads — never record those.
         if types.contains(Self.concealedType) || types.contains(Self.transientType) { return }
-        // File copies are out of scope (decision: text + images only).
-        if types.contains(.fileURL) { return }
+        // File copies FIRST: Finder writes a path string next to the file list,
+        // so the text branch would otherwise record "/Users/me/a.pdf" as text.
+        if let urls = ClipboardFileCapture.fileURLs(in: pasteboard, types: types) {
+            guard ClipboardHistoryPrefs.recordsFiles else { return }
+            let paths = urls.map(\.path)
+            // Re-copying the same selection is a no-op, not a new row.
+            let newestPaths = entries.lazy.compactMap { entry -> [String]? in
+                if case .files(let records) = entry.kind { return records.map(\.path) }
+                return nil
+            }.first
+            if newestPaths == paths { return }
+            let entry = ClipboardEntry(id: UUID(),
+                                       date: Date(),
+                                       kind: .files(urls.map { ClipboardFileRecord(url: $0) }))
+            insert(entry)
+            resolveFileMetadata(for: entry.id, urls: urls)
+            return
+        }
 
         if let text = pasteboard.string(forType: .string) {
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -217,6 +245,38 @@ final class ClipboardHistoryService {
     private func insert(_ entry: ClipboardEntry) {
         entries.insert(entry, at: 0)
         trimToLimit()
+        scheduleSave()
+    }
+
+    /// Sizes / directory flags land after the fact: walking a big folder can take
+    /// seconds and the poller runs on the main run loop while the user is typing,
+    /// so the row first appears with names only and is refined off-main.
+    private func resolveFileMetadata(for id: UUID, urls: [URL]) {
+        let deadline = Date().addingTimeInterval(2.5)
+        Task.detached(priority: .utility) { [weak self] in
+            let metadata = ClipboardFileCapture.metadata(for: urls, deadline: deadline)
+            let owner = self
+            Task { @MainActor in owner?.applyFileMetadata(metadata, for: id) }
+        }
+    }
+
+    private func applyFileMetadata(_ metadata: [String: ClipboardFileCapture.Metadata],
+                                   for id: UUID) {
+        guard let index = entries.firstIndex(where: { $0.id == id }),
+              case .files(var records) = entries[index].kind else { return }
+        var changed = false
+        for slot in records.indices {
+            guard let info = metadata[records[slot].path] else { continue }
+            if records[slot].isDirectory != info.isDirectory || records[slot].size != info.size {
+                records[slot].isDirectory = info.isDirectory
+                records[slot].size = info.size
+                changed = true
+            }
+        }
+        guard changed else { return }
+        let old = entries[index]
+        entries[index] = ClipboardEntry(id: old.id, date: old.date,
+                                        kind: .files(records), isPinned: old.isPinned)
         scheduleSave()
     }
 
@@ -278,6 +338,29 @@ final class ClipboardHistoryService {
         return try? Data(contentsOf: directory.appendingPathComponent(file))
     }
 
+    /// File records of a file entry (empty for the other kinds).
+    func files(for entry: ClipboardEntry) -> [ClipboardFileRecord] {
+        guard case .files(let records) = entry.kind else { return [] }
+        return records
+    }
+
+    /// The kind filter this entry satisfies — one place so the panel's list,
+    /// its ⌥F chip and its export all agree.
+    func matches(_ entry: ClipboardEntry, filter: ClipboardKindFilter) -> Bool {
+        switch filter {
+        case .all: return true
+        case .text:
+            if case .text = entry.kind { return true }
+            return false
+        case .image:
+            if case .image = entry.kind { return true }
+            return false
+        case .file:
+            if case .files = entry.kind { return true }
+            return false
+        }
+    }
+
     /// Pinned rows first (in their original chronological order), then the
     /// rest — the single ordering the panel renders and the reason a pinned
     /// row never scrolls away.
@@ -291,7 +374,10 @@ final class ClipboardHistoryService {
     /// into the app that was frontmost when the panel opened. Without the
     /// Accessibility grant it degrades to copy-only with a toast.
     func paste(entry: ClipboardEntry, previousApp: NSRunningApplication?) {
-        writeToPasteboard(entry)
+        guard writeToPasteboard(entry) else {
+            CaptureToast.shared.show("图片文件已不存在，未复制", symbol: "exclamationmark.triangle")
+            return
+        }
         guard AccessibilityPermission.isGranted else {
             CaptureToast.shared.show("已复制（缺少辅助功能权限，无法自动粘贴）",
                                      symbol: "doc.on.doc")
@@ -318,8 +404,10 @@ final class ClipboardHistoryService {
         }
     }
 
-    /// ⌘⏎ in the panel: copy without pasting.
-    func copyOnly(_ entry: ClipboardEntry) {
+    /// ⌘⏎ in the panel: copy without pasting. `false` = nothing landed on the
+    /// pasteboard, so the caller must not report 已复制.
+    @discardableResult
+    func copyOnly(_ entry: ClipboardEntry) -> Bool {
         writeToPasteboard(entry)
     }
 
@@ -422,6 +510,109 @@ final class ClipboardHistoryService {
         }
     }
 
+    /// Panel ⇧⌘E: the history as one JSON document. File entries export as paths
+    /// + metadata (never payload bytes); `copyFilesInto` additionally duplicates
+    /// the referenced files next to the JSON, off the main thread, because a
+    /// selection can be gigabytes.
+    func export(entries: [ClipboardEntry],
+                to url: URL,
+                copyFilesInto directoryURL: URL? = nil,
+                completion: ((Result<Int, Error>) -> Void)? = nil) {
+        let formatter = ISO8601DateFormatter()
+        let items: [[String: Any]] = entries.map { entry in
+            var base: [String: Any] = ["id": entry.id.uuidString,
+                                       "date": formatter.string(from: entry.date),
+                                       "pinned": entry.isPinned]
+            switch entry.kind {
+            case .text(let text):
+                base["kind"] = "text"
+                base["text"] = text
+            case .image(let file, let width, let height):
+                base["kind"] = "image"
+                base["storedFile"] = file
+                base["width"] = width
+                base["height"] = height
+            case .files(let records):
+                base["kind"] = "file"
+                base["files"] = records.map { record -> [String: Any] in
+                    var item: [String: Any] = ["name": record.displayName,
+                                               "path": record.path,
+                                               "isDirectory": record.isDirectory,
+                                               "exists": FileManager.default
+                                                   .fileExists(atPath: record.path)]
+                    if let size = record.size { item["size"] = size }
+                    return item
+                }
+            }
+            return base
+        }
+        let document: [String: Any] = ["app": "JJType",
+                                       "exportedAt": formatter.string(from: Date()),
+                                       "count": items.count,
+                                       "items": items]
+        let payload = Self.ioSafeJSON(document)
+        let copies = entries.flatMap { entry -> [ClipboardFileRecord] in
+            guard case .files(let records) = entry.kind else { return [] }
+            return records
+        }
+        ioQueue.async {
+            do {
+                try payload.write(to: url, options: .atomic)
+            } catch {
+                DispatchQueue.main.async { completion?(.failure(error)) }
+                return
+            }
+            var copied = 0
+            if let directoryURL, !copies.isEmpty {
+                try? FileManager.default.createDirectory(at: directoryURL,
+                                                        withIntermediateDirectories: true)
+                for record in copies {
+                    let source = record.url.standardizedFileURL
+                    guard FileManager.default.fileExists(atPath: source.path) else { continue }
+                    let destinationRoot = directoryURL.standardizedFileURL
+                    let sourcePath = source.path
+                    let destinationPath = destinationRoot.path
+                    // Never copy a source into itself or a folder into its own descendant,
+                    // and skip sources already inside the export destination.
+                    if sourcePath == destinationPath
+                        || destinationPath.hasPrefix(sourcePath + "/")
+                        || sourcePath.hasPrefix(destinationPath + "/") {
+                        continue
+                    }
+                    // Preserve duplicate basenames from different folders by allocating a
+                    // free name instead of silently failing the second copyItem.
+                    let base = source.deletingPathExtension().lastPathComponent
+                    let ext = source.pathExtension
+                    var candidate = destinationRoot.appendingPathComponent(source.lastPathComponent)
+                    var suffix = 2
+                    while FileManager.default.fileExists(atPath: candidate.path) {
+                        let name = ext.isEmpty ? "\(base) \(suffix)" : "\(base) \(suffix).\(ext)"
+                        candidate = destinationRoot.appendingPathComponent(name)
+                        suffix += 1
+                    }
+                    if (try? FileManager.default.copyItem(at: source, to: candidate)) != nil {
+                        copied += 1
+                    }
+                }
+            }
+            DispatchQueue.main.async { completion?(.success(copied)) }
+        }
+    }
+
+    /// Pretty JSON without a Codable round-trip (the document shape is a mix of
+    /// per-kind keys, so a hand-built dictionary is the honest representation).
+    private static func ioSafeJSON(_ object: [String: Any]) -> Data {
+        (try? JSONSerialization.data(withJSONObject: object,
+                                     options: [.prettyPrinted, .sortedKeys])) ?? Data()
+    }
+
+    /// ⌥-click / context menu: reveal a file entry's paths in Finder.
+    func reveal(entry: ClipboardEntry) {
+        let urls = files(for: entry).map(\.url)
+        guard !urls.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
+    }
+
     /// Writes an image entry's PNG to disk (panel ⌘S / context menu).
     func saveImage(entry: ClipboardEntry, to url: URL) throws {
         guard let data = imageData(for: entry) else {
@@ -431,22 +622,43 @@ final class ClipboardHistoryService {
         try data.write(to: url, options: .atomic)
     }
 
-    private func writeToPasteboard(_ entry: ClipboardEntry) {
+    /// Puts the entry on the general pasteboard. `false` means nothing was written,
+    /// which happens only for an image whose PNG no longer exists: the payload is
+    /// resolved BEFORE `clearContents()`, because the old order wiped whatever the
+    /// user had copied last and then silently failed to write the image back.
+    @discardableResult
+    private func writeToPasteboard(_ entry: ClipboardEntry) -> Bool {
+        var png: Data?
+        if case .image = entry.kind {
+            guard let data = imageData(for: entry) else { return false }
+            png = data
+        }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         switch entry.kind {
         case .text(let text):
             pasteboard.setString(text, forType: .string)
-        case .image(let file, _, _):
-            let url = directory.appendingPathComponent(file)
-            if let data = try? Data(contentsOf: url) {
-                pasteboard.setData(data, forType: .png)
+        case .image:
+            if let png { pasteboard.setData(png, forType: .png) }
+        case .files(let records):
+            // Real file-URL items (plus the legacy file list on the first one):
+            // ⌘V into Finder then works, which a path string never would.
+            let urls = records.map(\.url)
+            let items = ClipboardFileCapture.pasteboardItems(for: urls,
+                                                             markerType: Self.transientType)
+            if items.isEmpty {
+                // A record list that went empty still must not leave the
+                // pasteboard cleared and useless.
+                pasteboard.setString(records.map(\.path).joined(separator: "\n"), forType: .string)
+            } else {
+                pasteboard.writeObjects(items)
             }
         }
         // Polite marker: our own write-back is ephemeral and must not pollute
         // other clipboard managers' histories either.
         pasteboard.setData(Data(), forType: Self.transientType)
         noteOwnWrite()
+        return true
     }
 
     /// Snapshots the changeCount after our own pasteboard writes so the poller
@@ -525,10 +737,23 @@ final class ClipboardHistoryService {
         }
     }
 
-    /// immediate path still goes through the work item so a pending coalesced
+    /// The `immediate` path still goes through the work item so a pending coalesced
     /// save is cancelled by the same mechanism.
     private func performSaveNowVia(_ work: DispatchWorkItem) {
         work.perform()
+    }
+
+    /// Quit hook. The coalesced write is normally dispatched and forgotten, so a copy
+    /// made a moment before termination could be lost with the process — draining the
+    /// IO queue with a bounded wait is correct here because there is no UI left to
+    /// keep responsive. Never `ioQueue.sync`: a stalled disk would hang the teardown.
+    func flushPendingWrites() {
+        scheduleSave(immediate: true)
+        let drained = DispatchSemaphore(value: 0)
+        ioQueue.async { drained.signal() }
+        if drained.wait(timeout: .now() + 2) == .timedOut {
+            NSLog("[JJType] clipboard flush timed out — the newest copy may not be on disk")
+        }
     }
 
     private func performSave() {

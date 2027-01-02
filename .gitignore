@@ -4,6 +4,11 @@
 build/
 apps/
 
+# CI scratch (the workflow's -derivedDataPath + the tee'd xcodebuild logs)
+ci-derived/
+build.log
+test.log
+
 # Xcode user state
 xcuserdata/
 *.xcuserstate
@@ -18,3 +23,6 @@ build-debug
 # Qoder 自动生成的仓库百科（生成物，本地保留不提交）
 .qoder/repowiki
 **.workbuddy/
+
+**netwatch.log
+**default.profraw

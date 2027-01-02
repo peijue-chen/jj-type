@@ -29,6 +29,8 @@ final class SelectionActionBarController {
     /// Called with the current action list whenever the bar is (re)built —
     /// the owner returns live settings, so edits apply to the next show.
     var actionsProvider: (() -> [QuickAction])?
+    /// Bundle ids the bar must never appear over (settings → 划词动作 → 按应用屏蔽).
+    var blockedBundleIDs: (() -> Set<String>)?
 
     private let panel: NSPanel
     private let chipsRow = NSStackView()
@@ -141,6 +143,14 @@ final class SelectionActionBarController {
         guard let start = mouseDownLocation else { return }
         let distance = hypot(location.x - start.x, location.y - start.y)
         guard distance >= Self.dragThreshold else { return }
+        // Per-app block list, read BEFORE the capture round-trip: in a blocked app
+        // the bar must cost nothing and must never synthesize ⌘C (a video call
+        // app receiving a fake ⌘C can react to it).
+        if let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+           blockedBundleIDs?().contains(bundleID) == true {
+            NSLog("[JJType][SelectionBar] skipped — %@ is on the block list", bundleID)
+            return
+        }
         NSLog("[JJType][SelectionBar] drag %.0fpt at (%.0f, %.0f) — reading selection",
               distance, location.x, location.y)
         // A tiny settle beat after mouseUp: apps that need the ⌘C fallback
@@ -198,6 +208,10 @@ final class SelectionActionBarController {
 
     func dismiss() {
         removeDismissMonitors()
+        // The 朗读 chip is deliberately the only stop control while the bar is up, so
+        // a dismissal (outside click, Esc, a new selection) must not leave the voice
+        // talking with nothing on screen to stop it.
+        if SpeechService.shared.isSpeaking(barText) { SpeechService.shared.stop() }
         panel.orderOut(nil)
     }
 

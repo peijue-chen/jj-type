@@ -40,7 +40,9 @@
 	     turns on 「录制麦克风」; without this key macOS terminates the app the
 	     moment microphone capture starts. -->
 	<key>NSMicrophoneUsageDescription</key>
-	<string>JJType 的录屏功能需要访问麦克风，用于在开启「录制麦克风」时把麦克风声音和画面一起录下来。声音仅保存在你本地的录制文件中。</string>
+	<string>JJType 需要访问麦克风：语音输入把你说的话转成文字用于翻译和纠正，录屏在开启「录制麦克风」时把麦克风声音和画面一起录下来。声音只在你本机处理或保存。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>JJType 需要语音识别权限，把麦克风里的话转成文字用于翻译和纠正。转写结果只留在你本机。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

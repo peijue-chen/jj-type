@@ -39,6 +39,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var apiWindow: APIWindowController?
     private var cleanerWindow: CleanerWindowController?
     private var downloadWindow: DownloadWindowController?
+    private var noteWindow: NoteWindowController?
+    private var snippetPanel: SnippetPanelController?
+    private var pdfToolWindow: PDFToolWindowController?
+    private var imageBatchWindow: ImageBatchWindowController?
     private var historyPanel: TranslationHistoryPanelController?
     /// Holds the create/unlock sheet while it is on screen.
     private var vaultSheet: NSWindowController?
@@ -197,6 +201,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         selectionBar.actionsProvider = { [weak self] in
             self?.settingsStore.aiActions ?? []
         }
+        selectionBar.blockedBundleIDs = { [weak self] in
+            Set(self?.settingsStore.selectionBarBlockedApps ?? [])
+        }
         selectionBar.onQuickAction = { [weak self] action, text in
             self?.lastCapturedSourceText = text
             self?.runQuickAction(action)
@@ -261,6 +268,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         hotkeyManager.onWindowAction = { [weak self] action in
             MainActor.assumeIsolated { self?.performWindowAction(action) }
+        }
+        hotkeyManager.onWindowCapture = { [weak self] in
+            MainActor.assumeIsolated { self?.captureWindowUnderPointer() }
+        }
+        hotkeyManager.onScrollingCapture = { [weak self] in
+            MainActor.assumeIsolated { self?.runCaptureFlow(scrollingArmed: true) }
+        }
+        hotkeyManager.onNotes = { [weak self] in
+            MainActor.assumeIsolated { self?.toggleNoteWindow() }
+        }
+        hotkeyManager.onSnippets = { [weak self] in
+            MainActor.assumeIsolated { self?.toggleSnippetPanel() }
+        }
+        hotkeyManager.onPDFTool = { [weak self] in
+            MainActor.assumeIsolated { self?.togglePDFToolWindow() }
+        }
+        hotkeyManager.onImageBatch = { [weak self] in
+            MainActor.assumeIsolated { self?.toggleImageBatchWindow() }
+        }
+        hotkeyManager.onVoiceInput = { [weak self] in
+            MainActor.assumeIsolated { self?.toggleVoiceInput() }
         }
 
         // Update checker: daily automatic check + manual check from Settings →
@@ -389,6 +417,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         netWatch.stop(preservingOutage: true)
         // Never let a voice outlive the app.
         SpeechService.shared.stop()
+        SpeechInputService.shared.cancel()
+        // A half-typed note is flushed to disk on the way out.
+        noteWindow?.prepareForQuit()
+        // Same reason: the newest copy is still inside the 0.3 s coalescing window.
+        ClipboardHistoryService.shared.flushPendingWrites()
     }
 
     // MARK: - Main menu (Edit shortcuts for text fields)
@@ -466,12 +499,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                      action: #selector(openLauncherMenu), keyEquivalent: "").target = self
         menu.addItem(withTitle: "截图  \(settingsStore.captureHotkey.displayText)",
                      action: #selector(startCapture), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "滚动截图",
+        menu.addItem(withTitle: "窗口截图  \(settingsStore.windowCaptureHotkey.displayText)",
+                     action: #selector(captureWindowUnderPointer), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "滚动截图  \(settingsStore.scrollingCaptureHotkey.displayText)",
                      action: #selector(startScrollingCapture), keyEquivalent: "").target = self
         menu.addItem(withTitle: captureOverlay.isRecordingActive
                      ? "停止录屏"
                      : "录屏  \(settingsStore.recordingHotkey.displayText)",
                      action: #selector(toggleRecording), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "语音输入  \(settingsStore.voiceInputHotkey.displayText)",
+                     action: #selector(toggleVoiceInput), keyEquivalent: "").target = self
         menu.addItem(withTitle: "取色  \(settingsStore.colorPickerHotkey.displayText)",
                      action: #selector(openColorPicker), keyEquivalent: "").target = self
         menu.addItem(withTitle: "剪贴板历史  \(settingsStore.clipboardHotkey.displayText)",
@@ -777,6 +814,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ("清理", settingsStore.cleanerHotkey, #selector(openCleanerWindow)),
             ("开发工具", settingsStore.devToolHotkey, #selector(openDevToolWindow)),
             ("API 请求", settingsStore.apiClientHotkey, #selector(openAPIWindow)),
+            ("笔记", settingsStore.notesHotkey, #selector(openNoteWindow)),
+            ("快捷短语", settingsStore.snippetsHotkey, #selector(openSnippetPanel)),
+            ("PDF 工具", settingsStore.pdfToolHotkey, #selector(openPDFToolWindow)),
+            ("图片批处理", settingsStore.imageBatchHotkey, #selector(openImageBatchWindow)),
         ]
         for (title, hotkey, action) in entries {
             submenu.addItem(withTitle: "\(title)  \(hotkey.displayText)",
@@ -826,9 +867,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func settingsImported(_ notification: Notification) {
         settingsStore.reloadFromDefaults()
-        netWatch.updateConfig(settingsStore.netWatchConfig)
+        // An imported config must NOT silently arm the watchdog: the file can carry
+        // SSIDs and portal credentials this machine has never proven, and an armed
+        // watchdog joins networks and force-kills the VPN by itself. Everything else is
+        // restored as imported; 网络守护 stays off until the user turns it on here.
+        var importedNetWatch = settingsStore.netWatchConfig
+        let wantedArmed = importedNetWatch.enabled
+        importedNetWatch.enabled = false
+        netWatch.updateConfig(importedNetWatch)
+        if wantedArmed {
+            DiagnosticLog.note("settings import: 网络守护 kept OFF — re-enable it in 设置 → 网络守护")
+            CaptureToast.shared.show("配置已导入。网络守护不会自动开启，请在「设置 → 网络守护」手动启用。",
+                                     symbol: "exclamationmark.triangle", duration: 6)
+        }
         inputSourceKeeper.reloadFromPreferences()
         ShareService.shared.reloadFromDefaults()
+        SnippetStore.shared.reloadFromDefaults()
         vaultManager.vaultsDidChange()
         SystemMonitor.shared.reload()
         configureStatusIcon()
@@ -1252,7 +1306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// ⌥J toggles the developer tool window (JSON / Base64 / URI).
     /// Close ONLY when the window is actually the focused one — if it is
     /// visible but buried behind other apps' windows, the hotkey must RAISE
-    /// it (floating level + activate), not silently close it.
+    /// it (activate + present), not silently close it.
     private func toggleDevToolWindow() {
         if let devToolWindow, devToolWindow.window?.isVisible == true,
            NSApp.isActive, devToolWindow.window?.isKeyWindow == true {
@@ -1265,6 +1319,167 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func openDevToolWindow() {
         devToolWindowIfNeeded().present()
     }
+
+    // MARK: - Notes / snippets / PDF / image batch / voice input
+
+    /// ⌥N: a focused note window closes, anything else raises (or opens) it — and an
+    /// opening ⌥N lands in a FRESH note, because instant capture is the whole reason
+    /// the hotkey exists.
+    private func toggleNoteWindow() {
+        let window = noteWindowIfNeeded()
+        if window.isOnScreen, NSApp.isActive, window.window?.isKeyWindow == true {
+            window.closeAndRelease()
+        } else {
+            window.present(startingNew: true)
+        }
+    }
+
+    /// Menu entry: read the list, do not steal the editor with an empty note.
+    @objc private func openNoteWindow() {
+        noteWindowIfNeeded().present(startingNew: false)
+    }
+
+    private func noteWindowIfNeeded() -> NoteWindowController {
+        if let noteWindow { return noteWindow }
+        let window = NoteWindowController()
+        noteWindow = window
+        return window
+    }
+
+    /// ⌥⇧X: same pair rule as the notes panel.
+    private func toggleSnippetPanel() {
+        let panel = snippetPanelIfNeeded()
+        if panel.isVisible, NSApp.isActive, panel.window?.isKeyWindow == true {
+            panel.dismiss()
+        } else {
+            panel.present()
+        }
+    }
+
+    @objc private func openSnippetPanel() {
+        snippetPanelIfNeeded().present()
+    }
+
+    private func snippetPanelIfNeeded() -> SnippetPanelController {
+        if let snippetPanel { return snippetPanel }
+        let panel = SnippetPanelController()
+        snippetPanel = panel
+        return panel
+    }
+
+    /// ⌥F toggles the PDF toolbox (mirrors the dev-tool pair rule: only a focused
+    /// window closes, a buried one is raised).
+    private func togglePDFToolWindow() {
+        if let pdfToolWindow, pdfToolWindow.window?.isVisible == true,
+           NSApp.isActive, pdfToolWindow.window?.isKeyWindow == true {
+            pdfToolWindow.closeAndRelease()
+        } else {
+            pdfToolWindowIfNeeded().present()
+        }
+    }
+
+    @objc private func openPDFToolWindow() {
+        pdfToolWindowIfNeeded().present()
+    }
+
+    private func pdfToolWindowIfNeeded() -> PDFToolWindowController {
+        if let pdfToolWindow { return pdfToolWindow }
+        let controller = PDFToolWindowController()
+        controller.onClosed = { [weak self] in
+            self?.pdfToolWindow = nil
+        }
+        pdfToolWindow = controller
+        return controller
+    }
+
+    /// ⌥I toggles the batch image processor.
+    private func toggleImageBatchWindow() {
+        if let imageBatchWindow, imageBatchWindow.window?.isVisible == true,
+           NSApp.isActive, imageBatchWindow.window?.isKeyWindow == true {
+            imageBatchWindow.closeAndRelease()
+        } else {
+            imageBatchWindowIfNeeded().present()
+        }
+    }
+
+    @objc private func openImageBatchWindow() {
+        imageBatchWindowIfNeeded().present()
+    }
+
+    private func imageBatchWindowIfNeeded() -> ImageBatchWindowController {
+        if let imageBatchWindow { return imageBatchWindow }
+        let controller = ImageBatchWindowController()
+        controller.onClosed = { [weak self] in
+            self?.imageBatchWindow = nil
+        }
+        imageBatchWindow = controller
+        return controller
+    }
+
+    /// ⌥⇧T: dictate into the ⌥D window and translate hands-free (press again to
+    /// stop early). The window owns the microphone session — see
+    /// `TranslationWindowController.startVoiceInput`.
+    @objc private func toggleVoiceInput() {
+        if translationWindow == nil {
+            translationWindow = makeTranslationWindow()
+        }
+        guard let translationWindow else { return }
+        // Hands-free by design: the transcript translates itself when it lands.
+        translationWindow.startVoiceInput(autoTranslate: true)
+    }
+
+    // MARK: - Window capture
+
+    /// ⌘⇧1: photograph the window under the pointer and keep the shot (copy +
+    /// save). ScreenCaptureKit's per-window filter is used instead of cropping
+    /// the frozen desktop, so an overlapping window never enters the image.
+    @objc private func captureWindowUnderPointer() {
+        guard ScreenCapturePermission.isGranted else {
+            ScreenCapturePermission.request()
+            ScreenCaptureGuideWindowController.shared.showIfNeeded(force: true)
+            return
+        }
+        let point = NSEvent.mouseLocation
+        let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? point.y
+        guard let target = WindowHitTester.window(
+            at: point, in: WindowHitTester.snapshot(primaryMaxY: primaryMaxY)) else {
+            CaptureToast.shared.show("指针下没有可截图的窗口 — 移到窗口内再试",
+                                     symbol: "exclamationmark.triangle.fill", duration: 2.5)
+            return
+        }
+        let windowID = target.windowID
+        let pointSize = target.rect.size
+        let label = [target.ownerName, target.title]
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+        CaptureToast.shared.show("正在截取窗口…", symbol: "macwindow", duration: 20)
+        Task { @MainActor in
+            do {
+                let image = try await Task.detached(priority: .userInitiated) {
+                    try await ScreenCaptureService.captureWindow(id: windowID)
+                }.value
+                CaptureToast.shared.hide()
+                CaptureExporter.copyToPasteboard(image, pointSize: pointSize)
+                saveCapturedImage(image, alsoCopied: true)
+                if !label.isEmpty {
+                    CaptureToast.shared.show("已截取窗口 \(label)", symbol: "macwindow", duration: 2)
+                }
+            } catch {
+                CaptureToast.shared.hide()
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.messageText = "窗口截图失败"
+                alert.informativeText = Self.windowCaptureMessage(for: error)
+                alert.runModal()
+            }
+        }
+    }
+
+    private static func windowCaptureMessage(for error: Error) -> String {
+        (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+    }
+
+    // MARK: - Developer tool window
 
     private func devToolWindowIfNeeded() -> DevToolWindowController {
         if let devToolWindow { return devToolWindow }
@@ -2170,8 +2385,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if window.isVisible {
             window.dismiss()
         } else {
+            configureLauncher(window)
             window.present(items: settingsStore.launchItems)
         }
+    }
+
+    /// Read at present time, so a settings change applies without a relaunch.
+    private func configureLauncher(_ launcher: LauncherWindowController) {
+        launcher.fileSearchScope = settingsStore.launcherFileSearchScope
+        launcher.fileSearchExcludesDev = settingsStore.launcherFileSearchExcludesDev
     }
 
     private func launcherWindowIfNeeded() -> LauncherWindowController {
@@ -2179,6 +2401,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let controller = LauncherWindowController()
         controller.onOpenItem = { [weak self] item in self?.perform(item) }
         controller.onOpenApp = { [weak self] url in self?.openApplication(at: url) }
+        controller.onOpenFile = { [weak self] url in self?.openFile(at: url) }
+        controller.onRevealFile = { url in
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
         controller.onOpenDirect = { [weak self] raw in self?.openDirect(raw) }
         controller.onOpenSystem = { [weak self] command in self?.performSystemCommand(command) }
         controller.onOpenSettingsPane = { [weak self] pane in self?.openSystemSettingsPane(pane) }
@@ -2189,7 +2415,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openLauncherMenu() {
-        launcherWindowIfNeeded().present(items: settingsStore.launchItems)
+        let window = launcherWindowIfNeeded()
+        configureLauncher(window)
+        window.present(items: settingsStore.launchItems)
     }
 
     /// App found by the launcher's index (not configured as a launch item).
@@ -2199,6 +2427,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let alert = NSAlert()
             alert.messageText = "无法打开「\(url.deletingPathExtension().lastPathComponent)」"
             alert.informativeText = "系统拒绝了这次操作，可能应用已被移除。"
+            alert.runModal()
+            return
+        }
+    }
+
+    /// A Spotlight filename hit. Separate from `openApplication` because a stale
+    /// index entry (file moved/deleted since it was indexed) is the common
+    /// failure here, and "系统拒绝了" would be a lie for that case.
+    private func openFile(at url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "「\(url.lastPathComponent)」已不存在"
+            alert.informativeText = "Spotlight 索引还没跟上：这个文件可能已被移动或删除。"
+            alert.runModal()
+            return
+        }
+        guard NSWorkspace.shared.open(url) else {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "无法打开「\(url.lastPathComponent)」"
+            alert.informativeText = "这个类型还没有默认应用，或系统拒绝了这次操作。"
             alert.runModal()
             return
         }
@@ -2399,6 +2649,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             HotkeyManager.HotkeyID.downloader.rawValue: settingsStore.downloaderHotkey,
             HotkeyManager.HotkeyID.pastePlainText.rawValue: settingsStore.pastePlainTextHotkey,
             HotkeyManager.HotkeyID.apiClient.rawValue: settingsStore.apiClientHotkey,
+            HotkeyManager.HotkeyID.windowCapture.rawValue: settingsStore.windowCaptureHotkey,
+            HotkeyManager.HotkeyID.scrollingCapture.rawValue: settingsStore.scrollingCaptureHotkey,
+            HotkeyManager.HotkeyID.notes.rawValue: settingsStore.notesHotkey,
+            HotkeyManager.HotkeyID.snippets.rawValue: settingsStore.snippetsHotkey,
+            HotkeyManager.HotkeyID.pdfTool.rawValue: settingsStore.pdfToolHotkey,
+            HotkeyManager.HotkeyID.imageBatch.rawValue: settingsStore.imageBatchHotkey,
+            HotkeyManager.HotkeyID.voiceInput.rawValue: settingsStore.voiceInputHotkey,
             HotkeyManager.HotkeyID.windowLeft.rawValue: settingsStore.windowLeftHotkey,
             HotkeyManager.HotkeyID.windowRight.rawValue: settingsStore.windowRightHotkey,
             HotkeyManager.HotkeyID.windowMaximize.rawValue: settingsStore.windowMaximizeHotkey,
@@ -2437,6 +2694,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             HotkeyManager.HotkeyID.downloader.rawValue: "下载器",
             HotkeyManager.HotkeyID.pastePlainText.rawValue: "粘贴为纯文本",
             HotkeyManager.HotkeyID.apiClient.rawValue: "API 请求",
+            HotkeyManager.HotkeyID.windowCapture.rawValue: "窗口截图",
+            HotkeyManager.HotkeyID.scrollingCapture.rawValue: "滚动截图",
+            HotkeyManager.HotkeyID.notes.rawValue: "笔记",
+            HotkeyManager.HotkeyID.snippets.rawValue: "快捷短语",
+            HotkeyManager.HotkeyID.pdfTool.rawValue: "PDF 工具",
+            HotkeyManager.HotkeyID.imageBatch.rawValue: "图片批处理",
+            HotkeyManager.HotkeyID.voiceInput.rawValue: "语音输入",
             HotkeyManager.HotkeyID.windowLeft.rawValue: "窗口左半屏",
             HotkeyManager.HotkeyID.windowRight.rawValue: "窗口右半屏",
             HotkeyManager.HotkeyID.windowMaximize.rawValue: "窗口最大化",

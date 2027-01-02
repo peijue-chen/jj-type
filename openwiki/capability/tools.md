@@ -27,7 +27,7 @@ timestamp: "2026-12-07"
 
 ## Developer tool window (⌥J)
 
-`DevToolWindowController` is a floating, all-Spaces window with JSON / Base64 / URI tools on one page (Theme cards, mono in/out):
+`DevToolWindowController` is a `.normal`-level window on the Space it was opened on (`[.fullScreenAuxiliary, .moveToActiveSpace]`, like the translation window; ⌥J activates the app to raise it) with JSON / Base64 / URI tools on one page (Theme cards, mono in/out):
 
 - JSON pretty (key order preserved, fragments allowed) / minify; JSON→string escapes minified JSON into one quoted JSON string literal; string→JSON unescapes a quoted literal or bare escaped body.
 - Base64 encode/decode; URI encode/decode with JS `encodeURIComponent` semantics (only `A-Za-z0-9-_.!~*'()` unreserved).

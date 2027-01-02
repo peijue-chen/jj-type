@@ -59,6 +59,15 @@ final class SettingsStore {
         static let hotkeyWindowBottomRight = "jjtype.hotkey.windowBottomRight"
         static let hotkeyWindowToggleOnTop = "jjtype.hotkey.windowToggleOnTop"
         static let hotkeyWindowRestorePrevious = "jjtype.hotkey.windowRestorePrevious"
+        static let hotkeyWindowCapture = "jjtype.hotkey.windowCapture"
+        static let hotkeyScrollingCapture = "jjtype.hotkey.scrollingCapture"
+        static let hotkeyNotes = "jjtype.hotkey.notes"
+        static let hotkeySnippets = "jjtype.hotkey.snippets"
+        static let hotkeyPDFTool = "jjtype.hotkey.pdfTool"
+        static let hotkeyImageBatch = "jjtype.hotkey.imageBatch"
+        static let hotkeyVoiceInput = "jjtype.hotkey.voiceInput"
+        static let launcherFileSearchScope = "jjtype.launcher.fileSearch.scope"
+        static let launcherFileSearchExcludeDev = "jjtype.launcher.fileSearch.excludeDev"
         static let colorHistory = "jjtype.colorPicker.history"
         static let captureSaveDirectory = "jjtype.capture.saveDirectory"
         static let captureFormat = "jjtype.capture.format"
@@ -79,6 +88,7 @@ final class SettingsStore {
         static let preferredTerminal = "jjtype.terminal.preferred"
         static let aiActions = "jjtype.aiActions"
         static let selectionBar = "jjtype.selectionBar.enabled"
+        static let selectionBarBlockedApps = "jjtype.selectionBar.blockedApps"
         static let selectionBarDirectTranslate = "jjtype.selectionBar.directTranslate"
         static let inputSourceKeeper = "jjtype.inputSourceKeeper.enabled"
         static let inputSourceKeeperMode = "jjtype.inputSourceKeeper.mode"
@@ -99,45 +109,27 @@ final class SettingsStore {
 
     private let defaults: UserDefaults
 
-    private(set) var providers: [ProviderConfig]
+    // Defaulted empty so `init` can fill every one of them through
+    // `refreshCachedCollections()` (an instance method, so `self` must be fully
+    // initialized before it runs).
+    private(set) var providers: [ProviderConfig] = []
     private(set) var activeProviderId: UUID?
-    private(set) var launchItems: [LaunchItem]
+    private(set) var launchItems: [LaunchItem] = []
     /// Encrypted APFS vaults. Passphrases are NOT part of this list.
-    private(set) var vaults: [Vault]
+    private(set) var vaults: [Vault] = []
     /// User-defined AI quick actions (shown after the built-ins).
-    private(set) var aiActions: [QuickAction]
+    private(set) var aiActions: [QuickAction] = []
+    /// UserDefaults keys whose blob exists but cannot be decoded. Writes to a blocked
+    /// key are refused: the fallback for a failed decode is an EMPTY list, and
+    /// persisting that deletes the only copy of what the app never managed to read —
+    /// which is how the quick actions reset (their loader re-seeds the built-ins and
+    /// saves on every launch). Cleared by the next successful read, notably the
+    /// settings-backup import in `reloadFromDefaults`.
+    private var blockedStoreKeys: Set<String> = []
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        if let data = defaults.data(forKey: Key.providers),
-           let decoded = try? JSONDecoder().decode([ProviderConfig].self, from: data) {
-            providers = decoded
-        } else {
-            providers = []
-        }
-        activeProviderId = defaults.string(forKey: Key.activeProviderId).flatMap(UUID.init(uuidString:))
-        // Keep the invariant: active id must reference an existing provider.
-        if let id = activeProviderId, !providers.contains(where: { $0.id == id }) {
-            activeProviderId = nil
-        }
-        if let data = defaults.data(forKey: Key.launchItems),
-           let decoded = try? JSONDecoder().decode([LaunchItem].self, from: data) {
-            launchItems = decoded
-        } else {
-            launchItems = []
-        }
-        if let data = defaults.data(forKey: Key.vaults),
-           let decoded = try? JSONDecoder().decode([Vault].self, from: data) {
-            vaults = decoded
-        } else {
-            vaults = []
-        }
-        if let data = defaults.data(forKey: Key.aiActions),
-           let decoded = try? JSONDecoder().decode([QuickAction].self, from: data) {
-            aiActions = decoded
-        } else {
-            aiActions = []
-        }
+        refreshCachedCollections()
         seedBuiltInActions()
     }
 
@@ -146,39 +138,49 @@ final class SettingsStore {
     /// (hotkeys, capture, recording) read defaults directly so they are already
     /// current; the decoded collections are cached and must be refreshed here.
     func reloadFromDefaults() {
-        if let data = defaults.data(forKey: Key.providers),
-           let decoded = try? JSONDecoder().decode([ProviderConfig].self, from: data) {
-            providers = decoded
-        } else {
-            providers = []
-        }
-        activeProviderId = defaults.string(forKey: Key.activeProviderId).flatMap(UUID.init(uuidString:))
-        if let id = activeProviderId, !providers.contains(where: { $0.id == id }) {
-            activeProviderId = nil
-        }
-        if let data = defaults.data(forKey: Key.launchItems),
-           let decoded = try? JSONDecoder().decode([LaunchItem].self, from: data) {
-            launchItems = decoded
-        } else {
-            launchItems = []
-        }
-        if let data = defaults.data(forKey: Key.vaults),
-           let decoded = try? JSONDecoder().decode([Vault].self, from: data) {
-            vaults = decoded
-        } else {
-            vaults = []
-        }
-        if let data = defaults.data(forKey: Key.aiActions),
-           let decoded = try? JSONDecoder().decode([QuickAction].self, from: data) {
-            aiActions = decoded
-        } else {
-            aiActions = []
-        }
+        refreshCachedCollections()
         seedBuiltInActions()
         onProvidersChanged?()
         onHotkeyChanged?()
         onLaunchItemsChanged?()
         onVaultsChanged?()
+    }
+
+    /// Decodes every cached collection and recomputes which keys are write-blocked.
+    /// A key that EXISTS but cannot be decoded yields an empty list in memory — which
+    /// must never be persisted, or a corrupt provider/action blob turns into permanent
+    /// data loss on the first edit (and for the quick actions, on the next launch,
+    /// because `seedBuiltInActions()` saves).
+    private func refreshCachedCollections() {
+        var blocked = Set<String>()
+        providers = Self.decodeList([ProviderConfig].self, forKey: Key.providers,
+                                    defaults: defaults, blocked: &blocked)
+        launchItems = Self.decodeList([LaunchItem].self, forKey: Key.launchItems,
+                                      defaults: defaults, blocked: &blocked)
+        vaults = Self.decodeList([Vault].self, forKey: Key.vaults,
+                                 defaults: defaults, blocked: &blocked)
+        aiActions = Self.decodeList([QuickAction].self, forKey: Key.aiActions,
+                                    defaults: defaults, blocked: &blocked)
+        blockedStoreKeys = blocked
+        activeProviderId = defaults.string(forKey: Key.activeProviderId).flatMap(UUID.init(uuidString:))
+        // Keep the invariant: active id must reference an existing provider.
+        if let id = activeProviderId, !providers.contains(where: { $0.id == id }) {
+            activeProviderId = nil
+        }
+    }
+
+    /// `[]` on both "no key yet" and "unreadable blob"; the distinction lands in
+    /// `blocked`, which is why the caller passes it in.
+    private static func decodeList<T: Decodable>(_ type: [T].Type, forKey key: String,
+                                                 defaults: UserDefaults,
+                                                 blocked: inout Set<String>) -> [T] {
+        guard let data = defaults.data(forKey: key) else { return [] }
+        guard let decoded = try? JSONDecoder().decode([T].self, from: data) else {
+            blocked.insert(key)
+            NSLog("[JJType] \(key) blob unreadable — writes blocked until it is repaired")
+            return []
+        }
+        return decoded
     }
 
     /// The built-ins (翻译 / 纠正 / 润色 / 改写) live IN the persisted list so
@@ -216,6 +218,16 @@ final class SettingsStore {
                 : defaults.bool(forKey: Key.selectionBar)
         }
         set { defaults.set(newValue, forKey: Key.selectionBar) }
+    }
+
+    /// Bundle ids where the chip bar must never appear (meeting software, games,
+    /// anything whose own selection UI a floating bar would sit on top of).
+    var selectionBarBlockedApps: [String] {
+        get { defaults.stringArray(forKey: Key.selectionBarBlockedApps) ?? [] }
+        set {
+            guard newValue != selectionBarBlockedApps else { return }
+            defaults.set(newValue, forKey: Key.selectionBarBlockedApps)
+        }
     }
 
     /// 「快捷键直接翻译」: the selection-bar hotkey skips the chip bar and runs
@@ -354,6 +366,50 @@ final class SettingsStore {
     var apiClientHotkey: Hotkey {
         get { hotkey(forKey: Key.hotkeyAPIClient) ?? .defaultAPIClient }
         set { saveHotkey(newValue, forKey: Key.hotkeyAPIClient); onHotkeyChanged?() }
+    }
+
+    // MARK: - 1.45.0 feature hotkeys
+
+    /// ⌘⇧1 — photograph the window under the pointer (copy + save, no dragging).
+    var windowCaptureHotkey: Hotkey {
+        get { hotkey(forKey: Key.hotkeyWindowCapture) ?? .defaultWindowCapture }
+        set { saveHotkey(newValue, forKey: Key.hotkeyWindowCapture); onHotkeyChanged?() }
+    }
+
+    /// ⌘⇧6 — arm the overlay so the committed selection stitches a long image.
+    var scrollingCaptureHotkey: Hotkey {
+        get { hotkey(forKey: Key.hotkeyScrollingCapture) ?? .defaultScrollingCapture }
+        set { saveHotkey(newValue, forKey: Key.hotkeyScrollingCapture); onHotkeyChanged?() }
+    }
+
+    /// ⌥N — quick notes.
+    var notesHotkey: Hotkey {
+        get { hotkey(forKey: Key.hotkeyNotes) ?? .defaultNotes }
+        set { saveHotkey(newValue, forKey: Key.hotkeyNotes); onHotkeyChanged?() }
+    }
+
+    /// ⌥⇧X — text snippets.
+    var snippetsHotkey: Hotkey {
+        get { hotkey(forKey: Key.hotkeySnippets) ?? .defaultSnippets }
+        set { saveHotkey(newValue, forKey: Key.hotkeySnippets); onHotkeyChanged?() }
+    }
+
+    /// ⌥F — PDF toolbox.
+    var pdfToolHotkey: Hotkey {
+        get { hotkey(forKey: Key.hotkeyPDFTool) ?? .defaultPDFTool }
+        set { saveHotkey(newValue, forKey: Key.hotkeyPDFTool); onHotkeyChanged?() }
+    }
+
+    /// ⌥I — batch image processor.
+    var imageBatchHotkey: Hotkey {
+        get { hotkey(forKey: Key.hotkeyImageBatch) ?? .defaultImageBatch }
+        set { saveHotkey(newValue, forKey: Key.hotkeyImageBatch); onHotkeyChanged?() }
+    }
+
+    /// ⌥⇧T — dictate into the translation window.
+    var voiceInputHotkey: Hotkey {
+        get { hotkey(forKey: Key.hotkeyVoiceInput) ?? .defaultVoiceInput }
+        set { saveHotkey(newValue, forKey: Key.hotkeyVoiceInput); onHotkeyChanged?() }
     }
 
     // MARK: - Window tiling hotkeys
@@ -512,6 +568,29 @@ final class SettingsStore {
         set {
             guard newValue != captureFormat else { return }
             defaults.set(newValue.rawValue, forKey: Key.captureFormat)
+        }
+    }
+
+    /// Where the launcher searches file NAMES through Spotlight. `.off` removes
+    /// the row type entirely.
+    var launcherFileSearchScope: FileSearch.Scope {
+        get {
+            guard let raw = defaults.string(forKey: Key.launcherFileSearchScope),
+                  let scope = FileSearch.Scope(rawValue: raw) else { return .common }
+            return scope
+        }
+        set {
+            guard newValue != launcherFileSearchScope else { return }
+            defaults.set(newValue.rawValue, forKey: Key.launcherFileSearchScope)
+        }
+    }
+
+    /// Drops `node_modules` / `dist` / `venv` trees from filename results.
+    var launcherFileSearchExcludesDev: Bool {
+        get { defaults.object(forKey: Key.launcherFileSearchExcludeDev) as? Bool ?? true }
+        set {
+            guard newValue != launcherFileSearchExcludesDev else { return }
+            defaults.set(newValue, forKey: Key.launcherFileSearchExcludeDev)
         }
     }
 
@@ -784,7 +863,20 @@ final class SettingsStore {
         persistAIActions()
     }
 
+    /// Reorders a quick action; the chip bar renders actions in list order, so
+    /// this IS the chip order. `delta` is ±1 and clamps at both ends.
+    func moveAIAction(id: UUID, delta: Int) {
+        guard delta != 0,
+              let from = aiActions.firstIndex(where: { $0.id == id }) else { return }
+        let to = min(max(from + delta, 0), aiActions.count - 1)
+        guard to != from else { return }
+        let moved = aiActions.remove(at: from)
+        aiActions.insert(moved, at: to)
+        persistAIActions()
+    }
+
     private func persistAIActions() {
+        guard !writesBlocked(forKey: Key.aiActions) else { return }
         if let data = try? JSONEncoder().encode(aiActions) {
             defaults.set(data, forKey: Key.aiActions)
         }
@@ -813,25 +905,37 @@ final class SettingsStore {
     // MARK: - Private
 
     private func persistProviders() {
-        if let data = try? JSONEncoder().encode(providers) {
+        if !writesBlocked(forKey: Key.providers),
+           let data = try? JSONEncoder().encode(providers) {
             defaults.set(data, forKey: Key.providers)
+            defaults.set(activeProviderId?.uuidString, forKey: Key.activeProviderId)
         }
-        defaults.set(activeProviderId?.uuidString, forKey: Key.activeProviderId)
         onProvidersChanged?()
     }
 
     private func persistLaunchItems() {
-        if let data = try? JSONEncoder().encode(launchItems) {
+        if !writesBlocked(forKey: Key.launchItems),
+           let data = try? JSONEncoder().encode(launchItems) {
             defaults.set(data, forKey: Key.launchItems)
         }
         onLaunchItemsChanged?()
     }
 
     private func persistVaults() {
-        if let data = try? JSONEncoder().encode(vaults) {
+        if !writesBlocked(forKey: Key.vaults),
+           let data = try? JSONEncoder().encode(vaults) {
             defaults.set(data, forKey: Key.vaults)
         }
         onVaultsChanged?()
+    }
+
+    /// True when this key holds a blob the app could not decode, in which case the
+    /// in-memory list is an EMPTY FALLBACK rather than the user's data and writing it
+    /// back would destroy what a repair (or a settings-backup import) could recover.
+    private func writesBlocked(forKey key: String) -> Bool {
+        guard blockedStoreKeys.contains(key) else { return false }
+        NSLog("[JJType] \(key) 未保存：本地存储内容无法解析，修复或导入备份后可恢复")
+        return true
     }
 
     private func hotkey(forKey key: String) -> Hotkey? {

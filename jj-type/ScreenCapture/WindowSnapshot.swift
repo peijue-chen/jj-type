@@ -13,6 +13,10 @@ nonisolated struct WindowSnapshot: Sendable {
     let windowID: CGWindowID
     /// AppKit global coordinates (bottom-left origin).
     let rect: CGRect
+    /// Owning application's name. The window server withholds this (and the
+    /// title) until 「屏幕录制」 is granted, so an empty value is normal.
+    var ownerName: String = ""
+    var title: String = ""
 }
 
 nonisolated enum WindowHitTester {
@@ -41,7 +45,10 @@ nonisolated enum WindowHitTester {
                               y: primaryMaxY - cgRect.maxY,
                               width: cgRect.width,
                               height: cgRect.height)
-            snapshots.append(WindowSnapshot(windowID: number.uint32Value, rect: rect))
+            snapshots.append(WindowSnapshot(windowID: number.uint32Value,
+                                            rect: rect,
+                                            ownerName: info[kCGWindowOwnerName as String] as? String ?? "",
+                                            title: info[kCGWindowName as String] as? String ?? ""))
         }
         return snapshots
     }

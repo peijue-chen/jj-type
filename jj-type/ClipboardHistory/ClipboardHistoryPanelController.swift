@@ -8,6 +8,10 @@
 //  dismisses. The panel never activates the app, so the original target keeps
 //  its focus ring and only the panel takes keystrokes.
 //
+//  A 类型 chip (⌥F / click) narrows the list to 文本 / 图片 / 文件, and ⇧⌘E writes
+//  the whole history out as JSON (optionally with the file payloads copied next
+//  to it).
+//
 
 import AppKit
 import UniformTypeIdentifiers
@@ -17,6 +21,9 @@ final class ClipboardHistoryPanelController: NSWindowController {
     private let tableView = NSTableView()
     private let scroll = NSScrollView()
     private let emptyLabel = NSTextField(labelWithString: "")
+    /// Type filter pill at the right of the search row.
+    private let filterChip = Theme.button("全部", symbol: "square.grid.2x2")
+    private var kindFilter = ClipboardKindFilter.all
     private var listHeightConstraint: NSLayoutConstraint!
     private var outsideMonitors: [Any] = []
     /// ⌘⏎ interception: the field editor's doCommandBy callback cannot
@@ -87,6 +94,8 @@ final class ClipboardHistoryPanelController: NSWindowController {
         // Pinned rows first — same ordering as the service, applied once here
         // so filtering never has to re-sort.
         allEntries = entries.filter(\.isPinned) + entries.filter { !$0.isPinned }
+        kindFilter = ClipboardHistoryPrefs.filter
+        renderFilterChip()
         cancelPendingFilter()
         searchField.stringValue = ""
         rebuildRows(immediateResize: true)
@@ -131,6 +140,16 @@ final class ClipboardHistoryPanelController: NSWindowController {
         searchField.delegate = self
         searchField.translatesAutoresizingMaskIntoConstraints = false
 
+        // The pill IS the filter control: one click / ⌥F cycles
+        // 全部 → 文本 → 图片 → 文件. Fixed width so the search field never jumps.
+        filterChip.target = self
+        filterChip.action = #selector(filterChipClicked)
+        filterChip.bezelStyle = .roundRect
+        filterChip.controlSize = .small
+        filterChip.font = .systemFont(ofSize: 11)
+        filterChip.toolTip = "按类型筛选（⌥F 切换）"
+        filterChip.translatesAutoresizingMaskIntoConstraints = false
+
         let separator = NSBox()
         separator.boxType = .separator
         separator.translatesAutoresizingMaskIntoConstraints = false
@@ -162,12 +181,13 @@ final class ClipboardHistoryPanelController: NSWindowController {
         emptyLabel.alignment = .center
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let footer = NSTextField(labelWithString: "⏎ 粘贴 · ⌘⏎ 仅复制 · ⌘P 固定 · ⌘S 图片另存为 · ⌥⌫ 删除 · ⇧⌘⌫ 清空未固定 · 右键更多")
+        let footer = NSTextField(labelWithString: "⏎ 粘贴 · ⌘⏎ 仅复制 · ⌘P 固定 · ⌘S 图片另存为 · ⌥⌫ 删除 · ⇧⌘⌫ 清空未固定 · ⌥F 类型 · ⇧⌘E 导出 · 右键更多")
         footer.font = .systemFont(ofSize: 11)
         footer.textColor = .secondaryLabelColor
         footer.translatesAutoresizingMaskIntoConstraints = false
 
         content.addSubview(searchField)
+        content.addSubview(filterChip)
         content.addSubview(separator)
         content.addSubview(scroll)
         content.addSubview(emptyLabel)
@@ -175,8 +195,12 @@ final class ClipboardHistoryPanelController: NSWindowController {
 
         listHeightConstraint = scroll.heightAnchor.constraint(equalToConstant: 0)
         NSLayoutConstraint.activate([
+            filterChip.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
+            filterChip.centerYAnchor.constraint(equalTo: searchField.centerYAnchor),
+            filterChip.widthAnchor.constraint(equalToConstant: 92),
+
             searchField.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 18),
-            searchField.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            searchField.trailingAnchor.constraint(equalTo: filterChip.leadingAnchor, constant: -10),
             searchField.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
             searchField.heightAnchor.constraint(equalToConstant: 26),
 
@@ -281,21 +305,29 @@ final class ClipboardHistoryPanelController: NSWindowController {
 
     private func rebuildRows(immediateResize: Bool = false) {
         let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if query.isEmpty {
-            filtered = allEntries
-        } else {
+        let service = ClipboardHistoryService.shared
+        // Type filter first (cheap, and it makes the empty-state hint honest),
+        // then the text query.
+        var candidates = allEntries.filter { service.matches($0, filter: kindFilter) }
+        if !query.isEmpty {
             // Text entries match their content; image entries only match the
-            // obvious keywords ("图片" / "image" / "photo").
-            filtered = allEntries.filter { entry in
+            // obvious keywords ("图片" / "image" / "photo"); file entries match
+            // their names and paths.
+            candidates = candidates.filter { entry in
                 switch entry.kind {
                 case .text(let text):
                     return text.localizedStandardContains(query)
                 case .image:
-                    // Image rows only match the obvious keywords.
                     return "图片 image photo".localizedStandardContains(query)
+                case .files(let records):
+                    return records.contains {
+                        $0.displayName.localizedStandardContains(query)
+                            || $0.path.localizedStandardContains(query)
+                    }
                 }
             }
         }
+        filtered = candidates
 
         tableView.reloadData()
         selectedIndex = filtered.isEmpty ? -1 : 0
@@ -314,10 +346,82 @@ final class ClipboardHistoryPanelController: NSWindowController {
         let shouldHide = !filtered.isEmpty
         if emptyLabel.isHidden != shouldHide { emptyLabel.isHidden = shouldHide }
         guard shouldHide else { return }
-        let text = allEntries.isEmpty
-            ? "还没有剪贴板记录 · 复制点什么试试"
-            : "没有匹配「\(query)」的记录"
+        let text: String
+        if allEntries.isEmpty {
+            text = "还没有剪贴板记录 · 复制点什么试试"
+        } else if !query.isEmpty {
+            text = "没有匹配「\(query)」的记录"
+        } else {
+            // Filter is on but nothing of that type exists — say which type.
+            text = kindFilter.emptyHint
+        }
         if emptyLabel.stringValue != text { emptyLabel.stringValue = text }
+    }
+
+    // MARK: - Type filter
+
+    @objc private func filterChipClicked() {
+        cycleFilter()
+    }
+
+    /// 全部 → 文本 → 图片 → 文件 → 全部, remembered across reopenings.
+    private func cycleFilter() {
+        kindFilter = kindFilter.next
+        ClipboardHistoryPrefs.filter = kindFilter
+        renderFilterChip()
+        cancelPendingFilter()
+        rebuildRows(immediateResize: true)
+    }
+
+    private func renderFilterChip() {
+        filterChip.title = kindFilter.title
+        Theme.setSymbol(kindFilter.symbol, on: filterChip)
+        // A non-default filter is an active state — tint it so a glance says
+        // "the list is narrowed", not "there are only three records".
+        filterChip.contentTintColor = kindFilter == .all ? .secondaryLabelColor : Theme.accent
+    }
+
+    /// ⇧⌘E: write the history out as JSON, with an optional file copy.
+    private func exportHistory() {
+        flushPendingFilterIfNeeded()
+        guard !allEntries.isEmpty else {
+            CaptureToast.shared.show("没有可导出的记录", symbol: "tray")
+            return
+        }
+        let panel = NSSavePanel()
+        panel.title = "导出剪贴板历史"
+        panel.nameFieldStringValue = "JJType 剪贴板历史.json"
+        if #available(macOS 11.0, *) {
+            panel.allowedContentTypes = [.json]
+        }
+        panel.canCreateDirectories = true
+        guard let window else { return }
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = panel.url, let self else { return }
+            let copyInto: URL?
+            if ClipboardHistoryPrefs.exportCopiesFiles {
+                copyInto = url.deletingLastPathComponent()
+                    .appendingPathComponent("\(url.deletingPathExtension().lastPathComponent) 文件",
+                                            isDirectory: true)
+            } else {
+                copyInto = nil
+            }
+            let items = self.allEntries
+            ClipboardHistoryService.shared.export(entries: items, to: url,
+                                                 copyFilesInto: copyInto) { result in
+                switch result {
+                case .success(let copied):
+                    let suffix = copied > 0 ? "（含 \(copied) 个文件副本）" : ""
+                    CaptureToast.shared.show("已导出 \(items.count) 条记录\(suffix)",
+                                            symbol: "arrow.down.doc")
+                case .failure(let error):
+                    let message = (error as? LocalizedError)?.errorDescription
+                        ?? error.localizedDescription
+                    CaptureToast.shared.show("导出失败：\(message)",
+                                             symbol: "exclamationmark.triangle")
+                }
+            }
+        }
     }
 
     private func applySelection() {
@@ -355,8 +459,11 @@ final class ClipboardHistoryPanelController: NSWindowController {
         guard selectedIndex >= 0, selectedIndex < filtered.count else { return }
         let entry = filtered[selectedIndex]
         dismiss()
-        ClipboardHistoryService.shared.copyOnly(entry)
-        CaptureToast.shared.show("已复制", symbol: "doc.on.doc")
+        if ClipboardHistoryService.shared.copyOnly(entry) {
+            CaptureToast.shared.show("已复制", symbol: "doc.on.doc")
+        } else {
+            CaptureToast.shared.show("图片文件已不存在，未复制", symbol: "exclamationmark.triangle")
+        }
     }
 
     /// ⌘S: save the selected image entry as PNG (NSSavePanel). Text entries
@@ -519,6 +626,16 @@ final class ClipboardHistoryPanelController: NSWindowController {
                     self.clearUnpinnedWithConfirm()
                     return nil
                 }
+                // ⌥F = cycle the 全部 / 文本 / 图片 / 文件 filter.
+                if event.keyCode == 3, mods.contains(.option), !mods.contains(.command) {
+                    self.cycleFilter()
+                    return nil
+                }
+                // ⇧⌘E = export the whole history as JSON.
+                if event.keyCode == 14, mods.contains(.command), mods.contains(.shift) {
+                    self.exportHistory()
+                    return nil
+                }
                 // ⌘S = save the selected image entry as a PNG file.
                 if event.keyCode == 1, mods.contains(.command), !mods.contains(.option) {
                     self.saveSelectedImageAs()
@@ -605,6 +722,64 @@ final class ClipboardHistoryPanelController: NSWindowController {
         clearUnpinnedWithConfirm()
     }
 
+    /// The export + 记录文件 toggles live at the bottom of every menu (also when
+    /// no row is selected — they act on the history, not on a row).
+    private func appendExportItem(to menu: NSMenu) {
+        menu.addItem(.separator())
+        let export = NSMenuItem(title: "导出记录为 JSON…", action: #selector(contextExport),
+                                keyEquivalent: "e")
+        export.keyEquivalentModifierMask = [.command, .shift]
+        export.target = self
+        menu.addItem(export)
+        let recordFiles = NSMenuItem(title: ClipboardHistoryPrefs.recordsFiles
+            ? "停止记录文件复制" : "开始记录文件复制",
+            action: #selector(contextToggleRecordFiles), keyEquivalent: "")
+        recordFiles.target = self
+        menu.addItem(recordFiles)
+        let copyFiles = NSMenuItem(title: ClipboardHistoryPrefs.exportCopiesFiles
+            ? "导出时附带文件副本" : "导出时只写路径",
+            action: #selector(contextToggleExportCopiesFiles), keyEquivalent: "")
+        copyFiles.state = ClipboardHistoryPrefs.exportCopiesFiles ? .on : .off
+        copyFiles.target = self
+        menu.addItem(copyFiles)
+    }
+
+    @objc private func contextExport() {
+        exportHistory()
+    }
+
+    @objc private func contextToggleRecordFiles() {
+        ClipboardHistoryPrefs.recordsFiles.toggle()
+        CaptureToast.shared.show(ClipboardHistoryPrefs.recordsFiles
+                                 ? "已开始记录 Finder 的文件复制"
+                                 : "已停止记录文件复制（文本与图片仍会记录）",
+                                 symbol: ClipboardHistoryPrefs.recordsFiles
+                                     ? "doc.on.doc" : "doc.on.doc.fill")
+    }
+
+    @objc private func contextToggleExportCopiesFiles() {
+        ClipboardHistoryPrefs.exportCopiesFiles.toggle()
+        CaptureToast.shared.show(ClipboardHistoryPrefs.exportCopiesFiles
+                                 ? "导出时会把文件副本一起写到 JSON 旁边"
+                                 : "导出只写路径与元数据，不复制文件",
+                                 symbol: "arrow.down.doc")
+    }
+
+    @objc private func contextRevealFiles() {
+        guard let entry = contextEntry() else { return }
+        ClipboardHistoryService.shared.reveal(entry: entry)
+    }
+
+    @objc private func contextCopyFilePaths() {
+        guard let entry = contextEntry() else { return }
+        let records = ClipboardHistoryService.shared.files(for: entry)
+        guard !records.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(records.map(\.path).joined(separator: "\n"), forType: .string)
+        CaptureToast.shared.show("已复制 \(records.count) 个路径", symbol: "doc.on.clipboard")
+    }
+
     // MARK: - Outside click
 
     private func installOutsideMonitors() {
@@ -679,6 +854,7 @@ extension ClipboardHistoryPanelController: NSTableViewDataSource, NSTableViewDel
             ?? ClipboardHistoryCell(frame: .zero)
         cell.configure(entry: filtered[row],
                        thumbnailProvider: ClipboardHistoryService.shared.thumbnail(for:),
+                       fileIconProvider: ClipboardFileIcons.shared.icon(for:),
                        relativeFormatter: Self.relativeFormatter)
         return cell
     }
@@ -692,13 +868,18 @@ extension ClipboardHistoryPanelController: NSMenuDelegate {
             applySelection()
         }
         menu.removeAllItems()
-        guard selectedIndex >= 0, selectedIndex < filtered.count else { return }
+        guard selectedIndex >= 0, selectedIndex < filtered.count else {
+            appendExportItem(to: menu)
+            return
+        }
         let entry = filtered[selectedIndex]
         let isText: Bool
         let isImage: Bool
+        let isFile: Bool
         switch entry.kind {
-        case .text: isText = true; isImage = false
-        case .image: isText = false; isImage = true
+        case .text: isText = true; isImage = false; isFile = false
+        case .image: isText = false; isImage = true; isFile = false
+        case .files: isText = false; isImage = false; isFile = true
         }
         menu.addItem(withTitle: "粘贴", action: #selector(contextPaste), keyEquivalent: "").target = self
         menu.addItem(withTitle: "仅复制", action: #selector(contextCopy), keyEquivalent: "").target = self
@@ -713,6 +894,17 @@ extension ClipboardHistoryPanelController: NSMenuDelegate {
             save.target = self
             menu.addItem(save)
         }
+        if isFile {
+            let reveal = NSMenuItem(title: "在 Finder 中显示",
+                                    action: #selector(contextRevealFiles), keyEquivalent: "")
+            reveal.target = self
+            menu.addItem(reveal)
+            let paths = NSMenuItem(title: "复制文件路径",
+                                   action: #selector(contextCopyFilePaths), keyEquivalent: "")
+            paths.target = self
+            menu.addItem(paths)
+        }
+        appendExportItem(to: menu)
         menu.addItem(.separator())
         let pin = NSMenuItem(title: entry.isPinned ? "取消固定" : "固定",
                              action: #selector(contextTogglePin), keyEquivalent: "p")
@@ -781,6 +973,7 @@ private final class ClipboardHistoryCell: NSTableCellView {
 
     func configure(entry: ClipboardEntry,
                    thumbnailProvider: (ClipboardEntry) -> NSImage?,
+                   fileIconProvider: (String) -> NSImage?,
                    relativeFormatter: RelativeDateTimeFormatter) {
         let relative = relativeFormatter.localizedString(for: entry.date, relativeTo: Date())
         // A pinned row says so in its subtitle — the pin glyph is the icon for
@@ -799,6 +992,27 @@ private final class ClipboardHistoryCell: NSTableCellView {
             iconView.contentTintColor = nil
             titleLabel.stringValue = "\(entry.isPinned ? "📌 " : "")图片 · \(width)×\(height)"
             detailLabel.stringValue = "\(pinPrefix)\(relative)"
+        case .files(let records):
+            let first = records.first
+            iconView.image = first.flatMap { fileIconProvider($0.path) }
+                ?? NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "文件")
+            iconView.contentTintColor = nil
+            if records.count == 1, let record = first {
+                titleLabel.stringValue = "\(entry.isPinned ? "📌 " : "")\(record.displayName)"
+            } else {
+                let names = first.map(\.displayName) ?? ""
+                titleLabel.stringValue = "\(entry.isPinned ? "📌 " : "")\(names) 等 \(records.count) 个项目"
+            }
+            // A moved/deleted source is worth stating: pasting it back would fail.
+            let missing = records.filter { !FileManager.default.fileExists(atPath: $0.path) }.count
+            let total = records.reduce(Int64(0)) { $0 + ($1.size ?? 0) }
+            let measured = records.contains { $0.size != nil }
+            var parts: [String] = []
+            if measured, total > 0 { parts.append(ClipboardFormat.size(total)) }
+            parts.append(relative)
+            if missing > 0 { parts.append("\(missing) 个已不存在") }
+            detailLabel.stringValue = "\(pinPrefix)" + parts.joined(separator: " · ")
+            if missing > 0 { iconView.contentTintColor = .systemRed }
         }
     }
 }

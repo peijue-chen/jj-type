@@ -1,0 +1,93 @@
+name: CI
+
+# Two gates this repo actually needs: the app must compile (there is no linter
+# and the whole tree is one Swift module), and the release contract in AGENTS.md
+# must hold — one version in Debug AND Release, plus a CHANGELOG section for it.
+#
+# NOTE on the test job: jj-typeTests is an APP-HOSTED bundle (TEST_HOST), so
+# `xcodebuild test` really launches JJType. On a CI runner that is harmless
+# (fresh user, no NetWatch config, no hotkeys taken); locally, disable 网络守护
+# first — the watchdog can switch networks and kill VPN on launch.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release-consistency:
+    name: Version + changelog contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run check-release.sh
+        run: |
+          chmod +x check-release.sh
+          ./check-release.sh
+
+  build:
+    name: Build (Debug, universal-safe)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: |
+          # The project uses Swift 6.2's default MainActor isolation; Xcode 16.x
+          # ignores SWIFT_DEFAULT_ACTOR_ISOLATION and fails to compile it.
+          XCODE="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -z "$XCODE" ]; then
+            echo "::error::Xcode 26.x is required for SWIFT_DEFAULT_ACTOR_ISOLATION=MainActor"
+            xcodebuild -version || true
+            exit 1
+          fi
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+      - name: Build app
+        # No certificates on a CI runner: Automatic signing would fail with
+        # "No account for team 36RXHYW79N". Compilation is what is being tested.
+        run: |
+          set -o pipefail
+          xcodebuild -project jj-type.xcodeproj -scheme jj-type \
+            -configuration Debug -destination 'platform=macOS' \
+            -derivedDataPath ./ci-derived \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee build.log
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: build.log
+
+  test:
+    name: Unit tests (pure logic)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: |
+          XCODE="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -z "$XCODE" ]; then
+            echo "::error::Xcode 26.x is required for SWIFT_DEFAULT_ACTOR_ISOLATION=MainActor"
+            xcodebuild -version || true
+            exit 1
+          fi
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+      - name: Test
+        run: |
+          set -o pipefail
+          xcodebuild test -project jj-type.xcodeproj -scheme jj-type \
+            -configuration Debug -destination 'platform=macOS' \
+            -derivedDataPath ./ci-derived \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" 2>&1 | tee test.log
+      - name: Upload test log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-test-log
+          path: test.log

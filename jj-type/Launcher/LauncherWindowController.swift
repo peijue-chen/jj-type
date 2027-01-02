@@ -17,6 +17,7 @@ import AppKit
 private enum LauncherRow {
     case item(LaunchItem)
     case app(DiscoveredApp)
+    case file(FileSearch.Hit)
     case system(SystemCommand)
     case direct(String)
     case webSearch(String)
@@ -31,6 +32,7 @@ private enum LauncherRow {
         switch self {
         case .item(let item): return item.name
         case .app(let app): return app.name
+        case .file(let hit): return hit.url.lastPathComponent
         case .system(let command): return command.title
         case .direct(let raw): return "打开「\(raw)」"
         case .webSearch(let term): return "用 Google 搜索「\(term)」"
@@ -47,6 +49,8 @@ final class LauncherWindowController: NSWindowController {
     /// failure-reporting path.
     var onOpenItem: ((LaunchItem) -> Void)?
     var onOpenApp: ((URL) -> Void)?
+    var onOpenFile: ((URL) -> Void)?
+    var onRevealFile: ((URL) -> Void)?
     var onOpenDirect: ((String) -> Void)?
     var onOpenSystem: ((SystemCommand) -> Void)?
     var onOpenSettingsPane: ((SystemSettingsPane) -> Void)?
@@ -63,6 +67,18 @@ final class LauncherWindowController: NSWindowController {
     private var outsideMonitors: [Any] = []
 
     private var items: [LaunchItem] = []
+    /// Filename-search policy, assigned by AppDelegate from the settings store
+    /// before each presentation — the controller deliberately owns no store.
+    var fileSearchScope: FileSearch.Scope = .common
+    var fileSearchExcludesDev = true
+    /// Spotlight hits arrive after the synchronous rows are already on screen,
+    /// so the scored rows are kept apart and the display is their concatenation.
+    private var baseRows: [LauncherRow] = []
+    private var fileHits: [FileSearch.Hit] = []
+    /// Latest-wins: a slow `mdfind` for an older query must never overwrite the
+    /// rows for what the user typed last.
+    private var fileSearchGeneration = 0
+    private var fileSearchTask: Task<Void, Never>?
     /// Paths already covered by a configured item, so an app never shows twice.
     private var configuredPaths: Set<String> = []
     /// Pre-lowercased search key, word initials + REAL path per app: filtering
@@ -93,6 +109,8 @@ final class LauncherWindowController: NSWindowController {
     /// Only the best matches are worth showing (and reloading) — the list shows
     /// seven rows at a time, never hundreds.
     private static let resultLimit = 60
+    /// Spotlight hits shown below the app/item rows — a launcher is a short list.
+    private static let fileResultLimit = 6
 
     private static let width: CGFloat = 600
     private static let rowHeight: CGFloat = 46
@@ -178,6 +196,7 @@ final class LauncherWindowController: NSWindowController {
     func dismiss() {
         cancelPendingFilter()
         cancelPendingResize()
+        cancelFileSearch()
         removeOutsideMonitors()
         window?.orderOut(nil)
     }
@@ -407,6 +426,10 @@ final class LauncherWindowController: NSWindowController {
 
     private func rebuildRows(immediateResize: Bool = false) {
         let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        // File hits always belong to the previous query; clear them before building
+        // new rows so stale file results can never remain visible or openable.
+        fileHits = []
+        cancelFileSearch()
 
         if query.isEmpty {
             // Configured items only: hundreds of installed apps on an empty query
@@ -418,7 +441,8 @@ final class LauncherWindowController: NSWindowController {
                 if left != right { return left > right }
                 return lhs.offset < rhs.offset
             }.map(\.element)
-            rows = ordered.map { .item($0) }
+            baseRows = ordered.map { .item($0) }
+            rows = baseRows
         } else {
             let tokens = Self.tokens(for: query)
             var scored: [(row: LauncherRow, score: Int)] = []
@@ -459,33 +483,43 @@ final class LauncherWindowController: NSWindowController {
             for entry in apps where !configuredPaths.contains(entry.path) {
                 if let score = Self.score(tokens: tokens, nameKey: entry.key,
                                           initials: entry.initials, extra: entry.extra) {
+                    // An app IS a bundle on disk, so file-row history counts here:
+                    // someone who keeps opening `Xcode.app` from a filename hit
+                    // should still get the app row when they type "xcode".
                     let boost = LauncherUsage.boost(for: "app:\(entry.path)")
+                        + LauncherUsage.boost(for: "file:\(entry.path)")
                     scored.append((.app(entry.app), score + boost))
                 }
             }
-            rows = Array(scored.sorted { lhs, rhs in
+            let matched = Array(scored.sorted { lhs, rhs in
                 if lhs.score != rhs.score { return lhs.score > rhs.score }
                 return lhs.row.title.localizedStandardCompare(rhs.row.title) == .orderedAscending
             }.prefix(Self.resultLimit).map(\.row))
             // Nothing matched → Alfred-style fallback: a typed path / URL opens
             // as-is, anything else becomes a Google search in the default browser.
-            if rows.isEmpty {
+            // The fallback sits BELOW file hits — a real file beats a search link.
+            var fallback: [LauncherRow] = []
+            if matched.isEmpty {
                 if let direct = Self.directCandidate(query) {
-                    rows = [.direct(direct)]
+                    fallback = [.direct(direct)]
                 } else {
-                    rows = [.webSearch(query)]
+                    fallback = [.webSearch(query)]
                 }
             }
+            var leading: [LauncherRow] = []
             // Port lookup: `:8080`, `port 8080`, `端口 8080` lists the process
             // listening on that TCP port and offers to terminate it.
             if let port = PortProcessFinder.port(fromQuery: query) {
-                rows.insert(.port(port), at: 0)
+                leading.append(.port(port))
             }
             // Calculator first: it is the answer the user is typing toward, and
             // it must win over a same-named app ("calc" / "Calendar").
             if let calc = InlineCalculator.evaluate(query) {
-                rows.insert(.calc(result: calc, query: query), at: 0)
+                leading.insert(.calc(result: calc, query: query), at: 0)
             }
+            baseRows = leading + matched + fallback
+            rows = baseRows
+            searchFiles(query: query)
         }
 
         tableView.reloadData()
@@ -498,6 +532,51 @@ final class LauncherWindowController: NSWindowController {
         } else {
             scheduleResize()
         }
+    }
+
+    /// Spotlight filename hits, appended under the synchronous rows. Runs off the
+    /// main actor and is latest-wins: an answer for an older keystroke is dropped
+    /// instead of replacing the current list.
+    private func searchFiles(query: String) {
+        fileSearchGeneration += 1
+        let generation = fileSearchGeneration
+        fileSearchTask?.cancel()
+        fileSearchTask = nil
+        guard fileSearchScope != .off, FileSearch.shouldSearch(query) else {
+            fileHits = []
+            return
+        }
+        let scope = fileSearchScope
+        let excludesDev = fileSearchExcludesDev
+        let limit = Self.fileResultLimit
+        fileSearchTask = Task { [weak self] in
+            let hits = await Task.detached(priority: .userInitiated) {
+                FileSearch.search(query: query, scope: scope,
+                                  excludeDev: excludesDev, limit: limit)
+            }.value
+            guard let self, !Task.isCancelled, generation == self.fileSearchGeneration else { return }
+            // A file opened from the launcher before beats an equal-shaped name.
+            let ranked = hits
+                .map { (hit: $0, score: $0.score + LauncherUsage.boost(for: "file:\($0.url.path)")) }
+                .sorted { $0.score > $1.score }
+                .map(\.hit)
+            guard ranked.map(\.url.path) != self.fileHits.map(\.url.path) else { return }
+            self.fileHits = ranked
+            // Selection stays put: the synchronous rows never move, hits only
+            // appear below them.
+            self.rows = self.baseRows + ranked.map { LauncherRow.file($0) }
+            self.tableView.reloadData()
+            self.applySelection()
+            self.updateEmptyLabel(query: query)
+            self.scheduleResize()
+        }
+    }
+
+    private func cancelFileSearch() {
+        fileSearchGeneration += 1
+        fileSearchTask?.cancel()
+        fileSearchTask = nil
+        fileHits = []
     }
 
     private static func tokens(for query: String) -> [String] {
@@ -599,6 +678,9 @@ final class LauncherWindowController: NSWindowController {
         case .app(let app):
             LauncherUsage.record("app:\(app.url.resolvingSymlinksInPath().standardizedFileURL.path)")
             onOpenApp?(app.url)
+        case .file(let hit):
+            LauncherUsage.record("file:\(hit.url.path)")
+            onOpenFile?(hit.url)
         case .system(let command):
             LauncherUsage.record("system:\(command.title)")
             onOpenSystem?(command)
@@ -681,6 +763,13 @@ extension LauncherWindowController: NSTextFieldDelegate {
                  doCommandBy commandSelector: Selector) -> Bool {
         switch commandSelector {
         case #selector(NSResponder.insertNewline(_:)):
+            // ⌘⏎ on a file row reveals it in Finder instead of opening it.
+            if NSEvent.modifierFlags.contains(.command), selectedIndex >= 0,
+               selectedIndex < rows.count, case .file(let hit) = rows[selectedIndex] {
+                dismiss()
+                onRevealFile?(hit.url)
+                return true
+            }
             submit()
             return true
         case #selector(NSResponder.moveDown(_:)):
@@ -719,6 +808,10 @@ extension LauncherWindowController: NSTableViewDataSource, NSTableViewDelegate {
         case .app(let app):
             cell.configure(title: app.name, detail: "应用程序",
                            icon: fileIcon(atPath: app.url.path))
+        case .file(let hit):
+            cell.configure(title: hit.url.lastPathComponent,
+                           detail: Self.fileDetail(for: hit),
+                           icon: fileIcon(atPath: hit.url.path))
         case .system(let command):
             cell.configure(title: command.title, detail: command.detail,
                            icon: command.icon)
@@ -748,6 +841,16 @@ extension LauncherWindowController: NSTableViewDataSource, NSTableViewDelegate {
 
     private static func symbolIcon(_ name: String) -> NSImage? {
         NSImage(systemSymbolName: name, accessibilityDescription: nil)
+    }
+
+    /// "文件夹 · ~/Desktop/workspace · 3 天前" — the parent folder is what makes a
+    /// filename hit identifiable, since half of them share a name.
+    static func fileDetail(for hit: FileSearch.Hit) -> String {
+        var parts = [hit.isDirectory ? "文件夹" : "文件",
+                     CleanerFormat.path(hit.url.deletingLastPathComponent())]
+        if !hit.isDirectory, hit.size > 0 { parts.append(CleanerFormat.size(hit.size)) }
+        if let modified = hit.modified { parts.append(CleanerFormat.relative(modified)) }
+        return parts.joined(separator: " · ")
     }
 
     /// Launch-item icons cost a bundle lookup (`resolvedURL` + NSWorkspace), so

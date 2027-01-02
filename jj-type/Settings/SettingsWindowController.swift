@@ -43,7 +43,7 @@ final class SettingsWindowController: NSWindowController {
                  colors: [NSColor(red: 0.93, green: 0.42, blue: 0.07, alpha: 1),
                           NSColor(red: 0.98, green: 0.62, blue: 0.24, alpha: 1)]),
         PageSpec(title: "快捷启动", subtitle: "一键打开 App、文件夹、文件与网址",
-                 symbol: "rocket",
+                 symbol: "paperplane.fill",
                  colors: [NSColor(red: 0.16, green: 0.45, blue: 0.94, alpha: 1),
                           NSColor(red: 0.33, green: 0.64, blue: 0.97, alpha: 1)]),
         PageSpec(title: "终端", subtitle: "Finder 工具栏打开终端（go2shell 风格）",
@@ -106,6 +106,30 @@ final class SettingsWindowController: NSWindowController {
     /// glance away (three-part version, straight from the bundle).
     private let versionLabel = NSTextField(labelWithString: "")
 
+    /// Sidebar search (System Settings' behaviour: typing REPLACES the page list
+    /// with ranked hits, clearing it restores the list).
+    private let searchField = NSSearchField()
+    private let searchResultsScroll = NSScrollView()
+    private let searchResultsTable = NSTableView()
+    /// Shown in place of an empty hit list, so a narrowing query reads as "no match"
+    /// rather than as the list disappearing.
+    private let searchEmptyLabel = NSTextField(labelWithString: "没有匹配的设置项")
+    /// Built on the first query, after every page exists.
+    private var searchIndex = SettingsSearchIndex.empty
+    private var searchResults: [SettingsSearchResult] = []
+    private var searchIndexBuilt = false
+    /// Latest-wins guard for the debounced search (a `Task` cannot be compared
+    /// with `===` in this toolchain).
+    private var searchGeneration: UInt64 = 0
+    /// Pending highlight restore: one flash at a time, so a second hit cannot capture
+    /// the first one's accent tint as its "original" colour.
+    private var flashGeneration: UInt64 = 0
+    private weak var flashedView: NSView?
+    private var flashRestore: (() -> Void)?
+    private var flashLabelWasOpaque = false
+    private var flashLabelColor: NSColor?
+    private var flashLayerColor: CGColor?
+
     private var pages: [NSView] = []
     private weak var currentPage: NSView?
     private var pageConstraints: [NSLayoutConstraint] = []
@@ -158,6 +182,8 @@ final class SettingsWindowController: NSWindowController {
     private var selectionBarRecorder: HotkeyRecorderView?
     /// 1.33.0 window actions with optional (initially unassigned) bindings.
     private var extraWindowRecorders: [(WindowAction, HotkeyRecorderView)] = []
+    /// New feature hotkeys (window capture, notes, snippets, PDF, image batch, voice).
+    private var featureHotkeyRecorders: [(HotkeyManager.HotkeyID, HotkeyRecorderView)] = []
 
     // MARK: - Launch page
 
@@ -173,6 +199,12 @@ final class SettingsWindowController: NSWindowController {
     /// be rewritten when that binding changes.
     private var launchHintLabel: NSTextField?
     private let launchFormContainer = Theme.card()
+
+    /// Spotlight filename search inside the launcher (⌥O).
+    private let launcherScopePopup = NSPopUpButton()
+    private let launcherExcludeDevCheckbox = NSButton(
+        checkboxWithTitle: "排除开发目录（node_modules / dist / venv）",
+        target: nil, action: nil)
 
     // MARK: - Terminal page
 
@@ -214,6 +246,9 @@ final class SettingsWindowController: NSWindowController {
     private var editingAIActionId: UUID?
     private let aiActionFormContainer = Theme.card()
     private let aiActionDeleteButton = Theme.button("删除", symbol: "trash")
+    /// 划词动作条「按应用屏蔽」：picker = running apps, list = blocked bundle ids.
+    private let blockedAppPopup = NSPopUpButton()
+    private let blockedAppList = NSStackView()
     /// The tools-page hint quotes the current selection-bar shortcut.
     private var selectionBarHintLabel: NSTextField?
 
@@ -349,6 +384,31 @@ final class SettingsWindowController: NSWindowController {
         let sidebarSeparator = Theme.separator()
         sidebar.addSubview(sidebarSeparator)
 
+        // -- Search ----------------------------------------------------------
+        searchField.translatesAutoresizingMaskIntoConstraints = false
+        searchField.placeholderString = "搜索设置"
+        searchField.font = Theme.body()
+        searchField.focusRingType = .none
+        searchField.sendsSearchStringImmediately = false
+        searchField.sendsWholeSearchString = false
+        searchField.setAccessibilityLabel("搜索设置项")
+        searchField.target = self
+        searchField.action = #selector(searchReturnPressed)
+        searchField.cell?.controlSize = .small
+        if let searchCell = searchField.cell as? NSSearchFieldCell {
+            searchCell.searchButtonCell?.target = self
+            searchCell.searchButtonCell?.action = #selector(searchReturnPressed)
+        }
+        sidebar.addSubview(searchField)
+        // Both hooks, deliberately. `NSControl.textDidChangeNotification` is what the
+        // delegate method forwards, but a search field whose cell is reconfigured
+        // (`.small` controlSize below) has been observed to post it inconsistently —
+        // and a search box that silently does nothing is worse than one redundant call.
+        searchField.delegate = self
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(searchTextChanged),
+            name: NSControl.textDidChangeNotification, object: searchField)
+
         // The row list scrolls: the window height follows the CONTENT page, so a
         // short page (or a small screen) would otherwise clip the last entries —
         // which is exactly how 网络守护 ended up half cut off.
@@ -398,6 +458,46 @@ final class SettingsWindowController: NSWindowController {
             self?.syncSidebarRowWidths()
         }
 
+        // Hit list, pinned to exactly the same slot as the page list: typing
+        // swaps one for the other, so the sidebar never re-lays-out.
+        searchResultsTable.headerView = nil
+        searchResultsTable.backgroundColor = .clear
+        searchResultsTable.selectionHighlightStyle = .regular
+        searchResultsTable.style = .inset
+        searchResultsTable.rowHeight = 46
+        searchResultsTable.intercellSpacing = NSSize(width: 0, height: 2)
+        searchResultsTable.gridStyleMask = []
+        searchResultsTable.allowsEmptySelection = true
+        searchResultsTable.allowsColumnReordering = false
+        searchResultsTable.allowsColumnResizing = false
+        searchResultsTable.dataSource = self
+        searchResultsTable.delegate = self
+        searchResultsTable.target = self
+        searchResultsTable.action = #selector(searchResultClicked)
+        searchResultsTable.usesAutomaticRowHeights = false
+        let searchColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("settingsSearchHit"))
+        searchColumn.resizingMask = .autoresizingMask
+        searchResultsTable.addTableColumn(searchColumn)
+        searchResultsTable.setAccessibilityLabel("搜索结果")
+
+        searchResultsScroll.translatesAutoresizingMaskIntoConstraints = false
+        searchResultsScroll.hasVerticalScroller = true
+        searchResultsScroll.autohidesScrollers = true
+        searchResultsScroll.borderType = .noBorder
+        searchResultsScroll.drawsBackground = false
+        searchResultsScroll.scrollerStyle = .overlay
+        searchResultsScroll.verticalScrollElasticity = .allowed
+        searchResultsScroll.documentView = searchResultsTable
+        searchResultsScroll.isHidden = true
+        sidebar.addSubview(searchResultsScroll)
+
+        searchEmptyLabel.font = Theme.body()
+        searchEmptyLabel.textColor = .secondaryLabelColor
+        searchEmptyLabel.alignment = .center
+        searchEmptyLabel.isHidden = true
+        searchEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        sidebar.addSubview(searchEmptyLabel)
+
         // -- Content column ---------------------------------------------------
         titleLabel.font = Theme.pageTitle()
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -445,12 +545,22 @@ final class SettingsWindowController: NSWindowController {
             sidebarSeparator.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 12),
             sidebarSeparator.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -12),
             sidebarSeparator.topAnchor.constraint(equalTo: identityRow.bottomAnchor, constant: 14),
+            searchField.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 12),
+            searchField.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -12),
+            searchField.topAnchor.constraint(equalTo: sidebarSeparator.bottomAnchor, constant: 10),
+            searchField.heightAnchor.constraint(equalToConstant: 24),
             sidebarScroll.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 12),
             sidebarScroll.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -12),
-            sidebarScroll.topAnchor.constraint(equalTo: sidebarSeparator.bottomAnchor, constant: 8),
+            sidebarScroll.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 10),
             // Bottom-pinned so the scroller runs to the window edge and the list
             // can never be clipped by a short window.
             sidebarScroll.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor, constant: -8),
+            searchResultsScroll.leadingAnchor.constraint(equalTo: sidebarScroll.leadingAnchor),
+            searchResultsScroll.trailingAnchor.constraint(equalTo: sidebarScroll.trailingAnchor),
+            searchResultsScroll.topAnchor.constraint(equalTo: sidebarScroll.topAnchor),
+            searchResultsScroll.bottomAnchor.constraint(equalTo: sidebarScroll.bottomAnchor),
+            searchEmptyLabel.centerXAnchor.constraint(equalTo: sidebarScroll.centerXAnchor),
+            searchEmptyLabel.topAnchor.constraint(equalTo: sidebarScroll.topAnchor, constant: 24),
 
             titleLabel.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor,
                                                 constant: Self.contentMargin),
@@ -471,6 +581,205 @@ final class SettingsWindowController: NSWindowController {
                                                    constant: -Self.contentMargin),
             versionLabel.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
         ])
+    }
+
+    // MARK: - Sidebar search
+
+    /// The catalog is harvested from the live views, so it can only be built once
+    /// every page exists — which is the first time the user types.
+    private func ensureSearchIndex() {
+        guard !searchIndexBuilt else { return }
+        searchIndexBuilt = true
+        let catalog: [SettingsSearchCatalog.Page] = specs.indices.compactMap { index in
+            guard index < pages.count else { return nil }
+            return SettingsSearchCatalog.Page(index: index,
+                                              title: specs[index].title,
+                                              subtitle: specs[index].subtitle,
+                                              view: pages[index])
+        }
+        searchIndex = SettingsSearchIndex(SettingsSearchCatalog.entries(for: catalog))
+    }
+
+    @objc private func searchTextChanged() {
+        let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        searchGeneration += 1
+        let generation = searchGeneration
+        guard !query.isEmpty else {
+            clearSearchUI()
+            return
+        }
+        // Coalesced: typing a CJK query goes through the IME and would otherwise
+        // rebuild the whole hit list on every intermediate string.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self, self.searchGeneration == generation else { return }
+            self.applySearch(query)
+        }
+    }
+
+    private func applySearch(_ query: String) {
+        ensureSearchIndex()
+        searchResults = searchIndex.search(query, limit: 40, maxPerEntry: 3)
+        sidebarScroll.isHidden = true
+        searchResultsScroll.isHidden = false
+        // A narrowing query has to SAY it found nothing: the page list was already
+        // replaced by an empty table, which read as the results "flashing and
+        // vanishing" (the reported bug).
+        searchEmptyLabel.isHidden = !searchResults.isEmpty
+        searchResultsTable.reloadData()
+    }
+
+    private func clearSearchUI() {
+        searchGeneration += 1
+        searchResults = []
+        searchEmptyLabel.isHidden = true
+        searchResultsTable.reloadData()
+        searchResultsScroll.isHidden = true
+        sidebarScroll.isHidden = false
+        // The catalog is harvested from the LIVE views, so a finished session drops it:
+        // a rebound hotkey or a renamed provider changes the exact text `findControl`
+        // compares against, and a stale index then navigates with nothing highlighted.
+        searchIndexBuilt = false
+    }
+
+    /// ⏎ in the search box takes the top-ranked hit, like System Settings.
+    @objc private func searchReturnPressed() {
+        guard let first = searchResults.first else { return }
+        jump(to: first)
+    }
+
+    @objc private func searchResultClicked() {
+        let row = searchResultsTable.clickedRow >= 0
+            ? searchResultsTable.clickedRow : searchResultsTable.selectedRow
+        guard row >= 0, row < searchResults.count else { return }
+        jump(to: searchResults[row])
+    }
+
+    private func jump(to result: SettingsSearchResult) {
+        searchField.stringValue = ""
+        clearSearchUI()
+        selectPage(result.pageIndex)
+        guard result.pageIndex < pages.count else { return }
+        // A page hit has no control carrying that text — the page title lives in the
+        // chrome header, never inside `pages[i]` — and a harvested label can also be
+        // gone by now (hotkey rows repaint, edit forms collapse). Returning early in
+        // that case left the user with a vanished hit list and NOTHING highlighted,
+        // which is exactly the reported 「一闪后就消失了」. So: reveal the control when
+        // it resolves, otherwise land on the page and highlight its header.
+        let target = result.isPageHit
+            ? nil
+            : Self.findControl(in: pages[result.pageIndex], titled: result.matchedText)
+        // Attach + constraint activation needs a layout pass before the rect is
+        // meaningful for scrolling, so the reveal runs on the next cycle.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if let target {
+                self.reveal(target)
+            } else {
+                self.revealPageHead()
+            }
+        }
+    }
+
+    /// Page-level hit: back to the top of the page, title flashing (`selectPage`
+    /// already repainted the header).
+    private func revealPageHead() {
+        pageScroll.contentView.scroll(to: .zero)
+        pageScroll.reflectScrolledClipView(pageScroll.contentView)
+        flash(titleLabel)
+    }
+
+    private func reveal(_ target: NSView) {
+        pageScroll.layoutSubtreeIfNeeded()
+        guard let document = pageScroll.documentView else { return }
+        pageScroll.scrollToVisible(target.convert(target.bounds, to: document))
+        flash(target)
+    }
+
+    /// Highlights the hit in place. A label's OWN background is used rather than
+    /// an overlay subview: adding a view inside a card or stack re-divides its
+    /// arranged layout.
+    ///
+    /// One flash at a time, and the original colour is captured BEFORE the previous
+    /// flash is undone: the naive "cancel then re-capture" ordering made a repeat hit
+    /// read the accent tint as the baseline, so the first label stayed violet forever.
+    ///
+    /// The marker FADES TO A STEADY TINT and stays: a flash that cleared itself after
+    /// a second was the reported 「一闪后就消失了」 — the jump landed on the right page
+    /// but by the time the eye reached the card nothing pointed at the setting. It is
+    /// dropped by `clearFlash` (page switch, a new search session), never by a timer.
+    private func flash(_ target: NSView) {
+        flashGeneration += 1
+        let generation = flashGeneration
+        restoreFlashState()
+        flashedView = target
+        flashRestore = { [weak self, weak target] in
+            guard let self, let target else { return }
+            if let label = target as? NSTextField {
+                label.drawsBackground = self.flashLabelWasOpaque
+                label.backgroundColor = self.flashLabelColor
+            } else {
+                target.layer?.backgroundColor = self.flashLayerColor
+            }
+            self.flashedView = nil
+        }
+        guard let label = target as? NSTextField else {
+            target.wantsLayer = true
+            flashLayerColor = target.layer?.backgroundColor
+            applyFlash(alpha: 0.30)
+            scheduleFlash(alpha: 0.16, after: 0.55, generation: generation)
+            return
+        }
+        flashLabelWasOpaque = label.drawsBackground
+        flashLabelColor = label.backgroundColor
+        applyLabelFlash(alpha: 0.30)
+        scheduleLabelFlash(alpha: 0.16, after: 0.55, generation: generation)
+    }
+
+    /// Removes a held highlight and puts the baseline back.
+    private func clearFlash() {
+        flashGeneration += 1
+        restoreFlashState()
+    }
+
+    private func restoreFlashState() {
+        flashRestore?()
+        flashRestore = nil
+    }
+
+    private func applyLabelFlash(alpha: CGFloat) {
+        guard let label = flashedView as? NSTextField else { return }
+        label.drawsBackground = true
+        label.backgroundColor = Theme.accent.withAlphaComponent(alpha)
+    }
+
+    private func scheduleLabelFlash(alpha: CGFloat, after delay: TimeInterval, generation: UInt64) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.flashGeneration == generation else { return }
+            self.applyLabelFlash(alpha: alpha)
+        }
+    }
+
+    private func applyFlash(alpha: CGFloat) {
+        guard let target = flashedView else { return }
+        target.layer?.backgroundColor = Theme.accent.withAlphaComponent(alpha).cgColor
+    }
+
+    private func scheduleFlash(alpha: CGFloat, after delay: TimeInterval, generation: UInt64) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.flashGeneration == generation else { return }
+            self.applyFlash(alpha: alpha)
+        }
+    }
+
+    /// Exact-text lookup of a harvested label. The harvest skipped scroll views
+    /// and tables, so a hit always resolves to a real page control.
+    private static func findControl(in view: NSView, titled text: String) -> NSView? {
+        if let button = view as? NSButton, button.title == text { return view }
+        if let field = view as? NSTextField, !field.isEditable, field.stringValue == text { return view }
+        for child in view.subviews {
+            if let hit = findControl(in: child, titled: text) { return hit }
+        }
+        return nil
     }
 
     // MARK: - Page helpers
@@ -653,7 +962,7 @@ final class SettingsWindowController: NSWindowController {
         backupCard.content.addArrangedSubview(backupButtons)
         backupCard.content.addArrangedSubview(backupStatus)
         backupCard.content.addArrangedSubview(makeHint(
-            "把全部设置导出为一个 JSON 文件，换机或重装后可一键恢复。为完整还原，文件包含 AI 服务的 API Key 与网络守护的 Wi-Fi 密码，均为明文保存，请妥善保管、不要上传到公开网盘。"))
+            "把全部设置导出为一个 JSON 文件，换机或重装后可一键恢复。为完整还原，文件包含 AI 服务的 API Key、开发工具的认证密钥与网络守护的 Wi-Fi 密码，均为明文保存，请妥善保管、不要上传到公开网盘。"))
 
         // Update check: GitHub Releases, no third-party updater dependency.
         let updateChecker = UpdateChecker.shared
@@ -757,17 +1066,12 @@ final class SettingsWindowController: NSWindowController {
                 let backup = try SettingsBackupService.decode(data)
                 let keyCount = backup.apiKeys?.count ?? 0
                 let wifiCount = backup.wifiPasswords?.count ?? 0
-                let alert = NSAlert()
-                alert.messageText = "导入配置备份？"
-                alert.informativeText = "来自 \(backup.appVersion)，导出时间 "
-                    + "\(Self.backupDateFormatter.string(from: backup.exportedAt))。\n"
-                    + "将覆盖当前 \(backup.defaults.count) 项设置"
-                    + (keyCount > 0 ? "、\(keyCount) 个 API Key" : "")
-                    + (wifiCount > 0 ? "、\(wifiCount) 个 Wi-Fi 密码" : "")
-                    + "，无法撤销。"
-                alert.addButton(withTitle: "导入并覆盖")
-                alert.addButton(withTitle: "取消")
-                guard alert.runModal() == .alertFirstButtonReturn else {
+                let diff = SettingsBackupDiff.compare(backup)
+                var accepted = false
+                SettingsBackupDiffWindowController.present(backup: backup, diff: diff,
+                                                           onConfirm: { accepted = true },
+                                                           onCancel: { accepted = false })
+                guard accepted else {
                     self.backupStatusLabel?.stringValue = "已取消导入"
                     return
                 }
@@ -785,13 +1089,6 @@ final class SettingsWindowController: NSWindowController {
             }
         }
     }
-
-    private static let backupDateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        return formatter
-    }()
 
     // MARK: - Updates
 
@@ -849,6 +1146,9 @@ final class SettingsWindowController: NSWindowController {
         reloadLaunchTable()
         reloadLaunchForm()
         refreshHotkeyRecorders()
+        launcherScopePopup.selectItem(at: FileSearch.Scope.allCases.firstIndex(of: store.launcherFileSearchScope) ?? 0)
+        launcherExcludeDevCheckbox.state = store.launcherFileSearchExcludesDev ? .on : .off
+        refreshBlockedApps()
         refreshTerminalPopup()
         refreshRecordingSection()
         refreshVaultSection()
@@ -878,6 +1178,22 @@ final class SettingsWindowController: NSWindowController {
         selectionBarRecorder?.setHotkey(store.selectionBarHotkey)
         for (action, recorder) in extraWindowRecorders {
             recorder.setHotkey(store.hotkeyForWindowAction(action))
+        }
+        for (id, recorder) in featureHotkeyRecorders {
+            recorder.setHotkey(featureHotkey(for: id))
+        }
+    }
+
+    private func featureHotkey(for id: HotkeyManager.HotkeyID) -> Hotkey {
+        switch id {
+        case .windowCapture: return store.windowCaptureHotkey
+        case .scrollingCapture: return store.scrollingCaptureHotkey
+        case .voiceInput: return store.voiceInputHotkey
+        case .notes: return store.notesHotkey
+        case .snippets: return store.snippetsHotkey
+        case .pdfTool: return store.pdfToolHotkey
+        case .imageBatch: return store.imageBatchHotkey
+        default: return store.translateHotkey
         }
     }
 
@@ -1061,6 +1377,13 @@ final class SettingsWindowController: NSWindowController {
             ("纠正 + 翻译", store.correctHotkey, .correctAndTranslate),
             ("划词动作条", store.selectionBarHotkey, .selectionBar),
             ("截图", store.captureHotkey, .capture),
+            ("窗口截图", store.windowCaptureHotkey, .windowCapture),
+            ("滚动截图", store.scrollingCaptureHotkey, .scrollingCapture),
+            ("语音输入", store.voiceInputHotkey, .voiceInput),
+            ("笔记", store.notesHotkey, .notes),
+            ("快捷短语", store.snippetsHotkey, .snippets),
+            ("PDF 工具", store.pdfToolHotkey, .pdfTool),
+            ("图片批处理", store.imageBatchHotkey, .imageBatch),
             ("录屏", store.recordingHotkey, .recording),
             ("启动器", store.launcherHotkey, .launcher),
             ("剪贴板历史", store.clipboardHotkey, .clipboardHistory),
@@ -1079,6 +1402,7 @@ final class SettingsWindowController: NSWindowController {
         ]
         let card = Theme.card()
         card.content.addArrangedSubview(makeSectionHeader("功能快捷键"))
+        featureHotkeyRecorders = []
         for (index, binding) in bindings.enumerated() {
             let recorder = HotkeyRecorderView(label: binding.label, hotkey: binding.hotkey,
                                               width: Self.cardContentWidth)
@@ -1100,6 +1424,9 @@ final class SettingsWindowController: NSWindowController {
             case .apiClient: apiRecorder = recorder
             case .pastePlainText: pastePlainTextRecorder = recorder
             case .selectionBar: selectionBarRecorder = recorder
+            case .windowCapture, .scrollingCapture, .notes, .snippets, .pdfTool,
+                 .imageBatch, .voiceInput:
+                featureHotkeyRecorders.append((binding.id, recorder))
             case .windowLeft, .windowRight, .windowMaximize, .windowCenter, .windowNextDisplay,
                  .windowLeftThird, .windowLeftTwoThirds, .windowRightTwoThirds, .windowRightThird,
                  .windowTopLeft, .windowTopRight, .windowBottomLeft, .windowBottomRight,
@@ -1212,7 +1539,27 @@ final class SettingsWindowController: NSWindowController {
         listCard.content.addArrangedSubview(
             makeHint("App 按 Bundle ID 记录，移动位置后仍可用；文件夹 / 文件按绝对路径记录。快捷键留空即只用菜单打开。"))
 
-        return makePage([listCard, launchFormContainer])
+        // Filename search rides on the system's existing index, so there is
+        // nothing to build or wait for — the card only picks the scope.
+        launcherScopePopup.addItems(withTitles: FileSearch.Scope.allCases.map { $0.displayName })
+        launcherScopePopup.selectItem(at: FileSearch.Scope.allCases.firstIndex(of: store.launcherFileSearchScope) ?? 0)
+        launcherScopePopup.target = self
+        launcherScopePopup.action = #selector(launcherScopeChanged)
+        pinFieldWidth(launcherScopePopup, width: 280)
+        launcherExcludeDevCheckbox.state = store.launcherFileSearchExcludesDev ? .on : .off
+        launcherExcludeDevCheckbox.target = self
+        launcherExcludeDevCheckbox.action = #selector(launcherExcludeDevChanged)
+
+        let searchCard = Theme.card()
+        searchCard.content.addArrangedSubview(makeSectionHeader("文件搜索"))
+        searchCard.content.addArrangedSubview(
+            makeHint("输入文件名片段即可在启动器里直接打开（走系统 Spotlight 索引，不另建索引、不上传任何内容）；"
+                     + "结果排在应用与启动项之后，⏎ 打开、⌘⏎ 在 Finder 中显示。"))
+        searchCard.content.addArrangedSubview(makeFormGrid([
+            ("搜索范围", launcherScopePopup),
+            ("过滤", launcherExcludeDevCheckbox),
+        ]))
+        return makePage([listCard, searchCard, launchFormContainer])
     }
 
     // MARK: - Page 4: Finder toolbar → terminal (go2shell-style)
@@ -2021,7 +2368,15 @@ final class SettingsWindowController: NSWindowController {
         let cancelButton = Theme.button("取消")
         cancelButton.target = self
         cancelButton.action = #selector(cancelAIAction)
-        let editorRow = NSStackView(views: [saveButton, aiActionDeleteButton, cancelButton])
+        // Chip order == list order, so the list needs an explicit reorder control.
+        let moveUpButton = Theme.button("上移", symbol: "chevron.up")
+        moveUpButton.target = self
+        moveUpButton.action = #selector(moveAIActionUp)
+        let moveDownButton = Theme.button("下移", symbol: "chevron.down")
+        moveDownButton.target = self
+        moveDownButton.action = #selector(moveAIActionDown)
+        let editorRow = NSStackView(views: [saveButton, aiActionDeleteButton,
+                                            moveUpButton, moveDownButton, cancelButton])
         editorRow.spacing = 8
 
         let formGrid = makeFormGrid([
@@ -2041,6 +2396,28 @@ final class SettingsWindowController: NSWindowController {
         actionsCard.content.addArrangedSubview(aiActionFormContainer)
         actionsCard.content.addArrangedSubview(
             makeHint("内置 翻译 / 纠正 / 润色 / 改写 与自定义动作统一在此管理；提示词用 {text} 代表选中文本。内置动作可修改提示词，不可删除；其中「翻译」固定使用与翻译窗口相同的提示词与解析流程（修改其提示词不会生效）。"))
+        actionsCard.content.addArrangedSubview(
+            makeHint("这里的顺序就是划词动作条上按钮的顺序：选中一个动作后用「上移 / 下移」调整位置。"))
+
+        // -- 按应用屏蔽 -----------------------------------------------------
+        blockedAppPopup.target = self
+        blockedAppPopup.action = nil
+        pinFieldWidth(blockedAppPopup, width: 260)
+        let addBlockedButton = Theme.button("添加", symbol: "plus")
+        addBlockedButton.target = self
+        addBlockedButton.action = #selector(addBlockedApp)
+        blockedAppList.orientation = .vertical
+        blockedAppList.alignment = .leading
+        blockedAppList.spacing = 6
+
+        let blockedCard = Theme.card()
+        blockedCard.content.addArrangedSubview(makeSectionHeader("按应用屏蔽动作条"))
+        blockedCard.content.addArrangedSubview(NSStackView(views: [blockedAppPopup, addBlockedButton]))
+        blockedCard.content.addArrangedSubview(blockedAppList)
+        blockedCard.content.addArrangedSubview(
+            makeHint("列表里的应用被划选文字时不会弹出动作条（也不会向它发送合成 ⌘C）。"
+                     + "适合视频会议、游戏、以及自带取词工具的软件。"))
+        refreshBlockedApps()
 
         // -- 剪贴板历史 -----------------------------------------------------
         let clearButton = Theme.button("清空剪贴板历史", symbol: "trash")
@@ -2053,7 +2430,87 @@ final class SettingsWindowController: NSWindowController {
         clipboardCard.content.addArrangedSubview(
             makeHint("剪贴板历史记录复制的文本与图片（上限 500 条，重启保留）；敏感复制自动跳过。面板内右键或 ⌘S 可另存图片、⇧⌘⌫ 清空未固定项；全局热键可将剪贴板内容以纯文本粘贴到当前应用。"))
 
-        return makePage([barCard, actionsCard, clipboardCard])
+        return makePage([barCard, actionsCard, blockedCard, clipboardCard])
+    }
+
+    @objc private func moveAIActionUp() { reorderAIAction(delta: -1) }
+    @objc private func moveAIActionDown() { reorderAIAction(delta: 1) }
+
+    /// Chip order follows the stored list, so a reorder only needs the store move
+    /// plus a popup rebuild (the popup IS the list here).
+    private func reorderAIAction(delta: Int) {
+        guard let id = editingAIActionId else { return }
+        store.moveAIAction(id: id, delta: delta)
+        refreshAIActionPopup(selectingId: id)
+    }
+
+    /// Rebuilds both halves of the 按应用屏蔽 card: the picker lists the apps that
+    /// are ACTUALLY running (a full /Applications scan would be hundreds of rows
+    /// the user has open nowhere), and the rows below show what is blocked.
+    private func refreshBlockedApps() {
+        let blocked = store.selectionBarBlockedApps
+        blockedAppPopup.removeAllItems()
+        let running = NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != nil }
+            .sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }
+        var seen = Set<String>()
+        for app in running {
+            guard let bundleID = app.bundleIdentifier, !blocked.contains(bundleID),
+                  seen.insert(bundleID).inserted else { continue }
+            let title = app.localizedName ?? bundleID
+            blockedAppPopup.addItem(withTitle: title)
+            blockedAppPopup.lastItem?.representedObject = bundleID
+            blockedAppPopup.lastItem?.image = app.icon
+        }
+        if blockedAppPopup.numberOfItems == 0 {
+            blockedAppPopup.addItem(withTitle: "没有可添加的运行中应用")
+            blockedAppPopup.lastItem?.isEnabled = false
+        }
+
+        blockedAppList.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        guard !blocked.isEmpty else {
+            blockedAppList.addArrangedSubview(makeHint("当前未屏蔽任何应用。"))
+            return
+        }
+        for bundleID in blocked {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.spacing = 8
+            let icon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+                .flatMap { NSWorkspace.shared.icon(forFile: $0.path) }
+            if let icon {
+                let view = NSImageView()
+                view.image = icon
+                view.imageScaling = .scaleProportionallyUpOrDown
+                view.setFrameSize(NSSize(width: 18, height: 18))
+                row.addArrangedSubview(view)
+            }
+            let label = NSTextField(labelWithString: bundleID)
+            label.font = Theme.mono()
+            label.lineBreakMode = .byTruncatingMiddle
+            row.addArrangedSubview(label)
+            let remove = Theme.iconButton(symbol: "minus.circle", toolTip: "移除屏蔽")
+            remove.target = self
+            remove.action = #selector(removeBlockedApp(_:))
+            remove.identifier = NSUserInterfaceItemIdentifier(bundleID)
+            row.addArrangedSubview(remove)
+            blockedAppList.addArrangedSubview(row)
+        }
+    }
+
+    @objc private func addBlockedApp() {
+        guard let bundleID = blockedAppPopup.selectedItem?.representedObject as? String else { return }
+        var list = store.selectionBarBlockedApps
+        guard !list.contains(bundleID) else { return }
+        list.append(bundleID)
+        store.selectionBarBlockedApps = list
+        refreshBlockedApps()
+    }
+
+    @objc private func removeBlockedApp(_ sender: NSButton) {
+        guard let bundleID = sender.identifier?.rawValue else { return }
+        store.selectionBarBlockedApps = store.selectionBarBlockedApps.filter { $0 != bundleID }
+        refreshBlockedApps()
     }
 
     @objc private func selectionBarToggled(_ sender: NSButton) {
@@ -2360,6 +2817,15 @@ final class SettingsWindowController: NSWindowController {
 
     private func selectPage(_ index: Int) {
         guard index >= 0, index < pages.count else { return }
+        // A highlight belongs to the page it was drawn on. That page view is detached
+        // when switching, so an unrestored tint would come back on the next visit.
+        clearFlash()
+        // Any page switch ends a search session (sidebar click, ⌥-toolbar jump,
+        // deep link), so the list is restored before the page is shown.
+        if !searchResults.isEmpty || !searchField.stringValue.isEmpty {
+            searchField.stringValue = ""
+            clearSearchUI()
+        }
         titleLabel.stringValue = specs[index].title
         subtitleLabel.stringValue = specs[index].subtitle
         sidebarRows.enumerated().forEach { offset, row in row.setSelected(offset == index) }
@@ -2884,6 +3350,13 @@ final class SettingsWindowController: NSWindowController {
         case .cleaner: return store.cleanerHotkey
         case .downloader: return store.downloaderHotkey
         case .apiClient: return store.apiClientHotkey
+        case .windowCapture: return store.windowCaptureHotkey
+        case .scrollingCapture: return store.scrollingCaptureHotkey
+        case .notes: return store.notesHotkey
+        case .snippets: return store.snippetsHotkey
+        case .pdfTool: return store.pdfToolHotkey
+        case .imageBatch: return store.imageBatchHotkey
+        case .voiceInput: return store.voiceInputHotkey
         case .pastePlainText: return store.pastePlainTextHotkey
         case .selectionBar: return store.selectionBarHotkey
         case .windowLeft: return store.windowLeftHotkey
@@ -2931,6 +3404,13 @@ final class SettingsWindowController: NSWindowController {
         case .cleaner: store.cleanerHotkey = hotkey
         case .downloader: store.downloaderHotkey = hotkey
         case .apiClient: store.apiClientHotkey = hotkey
+        case .windowCapture: store.windowCaptureHotkey = hotkey
+        case .scrollingCapture: store.scrollingCaptureHotkey = hotkey
+        case .notes: store.notesHotkey = hotkey
+        case .snippets: store.snippetsHotkey = hotkey
+        case .pdfTool: store.pdfToolHotkey = hotkey
+        case .imageBatch: store.imageBatchHotkey = hotkey
+        case .voiceInput: store.voiceInputHotkey = hotkey
         case .pastePlainText: store.pastePlainTextHotkey = hotkey
         case .selectionBar:
             store.selectionBarHotkey = hotkey
@@ -2981,6 +3461,9 @@ final class SettingsWindowController: NSWindowController {
              .windowTopLeft, .windowTopRight, .windowBottomLeft, .windowBottomRight,
              .windowToggleOnTop, .windowRestorePrevious:
             return nil
+        case .windowCapture, .scrollingCapture, .notes, .snippets, .pdfTool,
+             .imageBatch, .voiceInput:
+            return nil
         }
     }
 
@@ -3003,6 +3486,16 @@ final class SettingsWindowController: NSWindowController {
     }
 
     /// Stores the bundle id; the use-time resolver handles uninstalled targets.
+    @objc private func launcherScopeChanged() {
+        let index = launcherScopePopup.indexOfSelectedItem
+        guard index >= 0, index < FileSearch.Scope.allCases.count else { return }
+        store.launcherFileSearchScope = FileSearch.Scope.allCases[index]
+    }
+
+    @objc private func launcherExcludeDevChanged() {
+        store.launcherFileSearchExcludesDev = (launcherExcludeDevCheckbox.state == .on)
+    }
+
     @objc private func terminalChanged() {
         guard let rawValue = terminalPopup.selectedItem?.representedObject as? String,
               TerminalApp(rawValue: rawValue) != nil else { return }
@@ -3175,6 +3668,13 @@ final class SettingsWindowController: NSWindowController {
         if store.translateHotkey == hotkey { return "翻译" }
         if store.correctHotkey == hotkey { return "纠正 + 翻译" }
         if store.captureHotkey == hotkey { return "截图" }
+        if store.windowCaptureHotkey == hotkey { return "窗口截图" }
+        if store.scrollingCaptureHotkey == hotkey { return "滚动截图" }
+        if store.voiceInputHotkey == hotkey { return "语音输入" }
+        if store.notesHotkey == hotkey { return "笔记" }
+        if store.snippetsHotkey == hotkey { return "快捷短语" }
+        if store.pdfToolHotkey == hotkey { return "PDF 工具" }
+        if store.imageBatchHotkey == hotkey { return "图片批处理" }
         if store.recordingHotkey == hotkey { return "录屏" }
         if store.launcherHotkey == hotkey { return "启动器" }
         if store.clipboardHotkey == hotkey { return "剪贴板历史" }
@@ -3221,10 +3721,30 @@ final class SettingsWindowController: NSWindowController {
 
 extension SettingsWindowController: NSTableViewDataSource, NSTableViewDelegate {
     func numberOfRows(in tableView: NSTableView) -> Int {
-        tableView === launchTable ? store.launchItems.count : store.providers.count
+        if tableView === searchResultsTable { return searchResults.count }
+        return tableView === launchTable ? store.launchItems.count : store.providers.count
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        if tableView === searchResultsTable {
+            // NOT `row < specs.count`: the index asks for 40 hits across 13 pages, so
+            // that bound rendered every row past the 13th blank.
+            guard row < searchResults.count else { return nil }
+            let result = searchResults[row]
+            let spec = specs[result.pageIndex]
+            let cell = (tableView.makeView(withIdentifier: SettingsListCell.reuseIdentifier,
+                                           owner: self) as? SettingsListCell)
+                ?? SettingsListCell()
+            cell.configure(
+                title: SettingsSearchResult.preview(result.matchedText, limit: 34),
+                detail: result.isPageHit
+                    ? spec.subtitle
+                    : "\(spec.title) · \(result.matchedKind.badge)",
+                symbol: spec.symbol,
+                tint: spec.colors.first ?? .secondaryLabelColor,
+                badge: nil)
+            return cell
+        }
         if tableView === launchTable {
             guard row < store.launchItems.count else { return nil }
             let item = store.launchItems[row]
@@ -3260,6 +3780,10 @@ extension SettingsWindowController: NSTableViewDataSource, NSTableViewDelegate {
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard let table = notification.object as? NSTableView else { return }
+        // The hit list shares this delegate: its selection must never be routed to the
+        // provider form, which wipes `editingProviderId` and collapses the open edit
+        // card underneath whatever the user just searched for.
+        if table === searchResultsTable { return }
         if table === launchTable {
             // A real click adopts the row; an EMPTY selection is the delayed
             // post-`reloadData` artifact and must keep the current binding, or
@@ -3289,6 +3813,14 @@ final class FlippedContainerView: NSView {
 /// constraint pass.
 final class LayoutReportingScrollView: NSScrollView {
     var onLayout: (() -> Void)?
+
+    /// A hidden scroll view must not take focus. `searchResultsScroll` is hidden while
+    /// a search is active, and AppKit's key-view walk happily lands there otherwise —
+    /// typing then feeds the hidden view's field editor instead of the search field.
+    override func becomeFirstResponder() -> Bool {
+        guard !isHidden else { return false }
+        return super.becomeFirstResponder()
+    }
 
     override func layout() {
         super.layout()
@@ -3404,6 +3936,8 @@ final class SettingsListCell: NSTableCellView {
         iconView.imageScaling = .scaleProportionallyUpOrDown
         iconView.contentTintColor = .secondaryLabelColor
         iconView.translatesAutoresizingMaskIntoConstraints = false
+        // The glyph repeats what the title already says; one label per row.
+        iconView.setAccessibilityElement(false)
 
         titleLabel.font = Theme.bodyMedium()
         titleLabel.lineBreakMode = .byTruncatingTail
@@ -3459,6 +3993,24 @@ final class SettingsListCell: NSTableCellView {
         detailLabel.stringValue = detail
         badgeLabel.stringValue = badge ?? ""
         badgeLabel.isHidden = badge == nil
+        // Title, detail and badge are one row semantically: without a combined
+        // label VoiceOver stops three times on disconnected text runs.
+        setAccessibilityLabel([title, detail, badge]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: "，"))
     }
 }
 
+
+// MARK: - Search field edits
+
+extension SettingsWindowController: NSSearchFieldDelegate {
+    /// The reliable half of the search trigger (the observer above covers a field
+    /// whose cell gets reconfigured after construction). Guarded by identity because
+    /// other fields on these pages can adopt the same delegate.
+    func controlTextDidChange(_ obj: Notification) {
+        guard obj.object as? NSControl === searchField else { return }
+        searchTextChanged()
+    }
+}
