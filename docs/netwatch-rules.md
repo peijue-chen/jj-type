@@ -160,7 +160,19 @@
   两件事。此时因为 Wi-Fi 关联失败就把机器挪到备用 Wi-Fi，等于用一条能用的有线去换一条未知的无线，
   还要重开隧道——用户看到的是「好好的网被我自己的守护弄断了」。所以
   `settleWiredAfterFailedGuardAttempt`：先复测这条线（绑网卡），仍通就什么都不动；
-  线自己不通国外但国外链接仍可达（隧道还在）就不动；真断了才在**这条有线**上重开 OpenVPN。
+  线自己不通国外但国外链接仍可达（隧道还在）就不动；  真断了才在**这条有线**上重开 OpenVPN。
+- **R19 — 切备用前，若默认路由停在一块「坏有线」上，先停掉它。** 有线链路还在、还拿着 IP 时，
+  macOS 服务顺序会让默认路由继续走有线，备用 Wi-Fi 关联上了也上不了网。判定「坏」复用切换链的
+  触发结论（`.noLink` 触发 `runSwitch`）；只停 `primaryNetworkInterface()` 对应的、非 Wi-Fi
+  的服务（`wiredSuspendEnabled` 关闭时不做任何事），并把 {服务名, 设备, 时间} 持久化到
+  `netWatch.suspendedWiredService`（`WiredServiceManager`）。已经 `disabled` 的服务绝不碰，
+  用户手动禁用的有线也永远不会被「误恢复」。
+- **R20 — 回坚守前，若有线是被守护停掉的，先重新打开并绑网卡验证，通过才切回坚守。** 验证口径 =
+  R16（`testInterface(bindOverseas: true)`，国内 + 国外都绑这块网卡），就绪等待复用 R15 的
+  `linkReady` 语义（最多 20s，等 DHCP）。通过 → 清记录、继续原流程（默认路由回到有线，自动走
+  `wiredContext` 分支：有线预检 → 退隧道 → join 坚守 → 复测）；不通过 → 重新停掉、留在备用、
+  `scheduleNextGuardCheck`。被停的有线必须在 `stop()` / 进程退出时还原（`restoreSuspendedWiredIfAny`，
+  只还原守护自己停的那一条），启动时若有残留记录也要对账（`resumeSuspendedWiredIfAny`）。
 
 ## 5. 关键流程
 
@@ -175,13 +187,13 @@ tick (checkIntervalSeconds) → handle(Connectivity)
  ├─ .localOnly     → 在坚守？ 是 → handleGuardOverseasBlock (R6)
  │                            否 → handleVPNDown：只重开 VPN (R5/R7)
  └─ .noLink        → 打开/累加 outageStart → shouldSwitch → runSwitch
-                      runSwitch: 按顺序 [kill VPN → join → portal(R13) → probe → bringVPNUp]
+                      runSwitch: 按顺序 [suspend 坏有线(R19) → kill VPN → join → portal(R13) → probe → bringVPNUp]
                                  全失败 → phase=failed + backoff 300s + (didJoinAny → ensureGuardPollArmed，R14)
 tick 末尾 maybeStartGuardAttempt：在备用网络上且还没有回切 deadline → 自动挂上（R8）
                                   默认路由在有线上、坚守未关联或隧道还在跑 → 也挂一次（R17）
                                   到 deadline → startGuardAttempt → performGuardAttempt
 OpenVPN 的每一次启动（launchVPN）：先 linkReady —— 链路连上 + 国内（绑网卡）通，否则不启动（R15）
-回切坚守 → quitVPN → (必要时 join) → 验证 SSID → 网卡绑定探测 + 默认路由验证
+回切坚守 → 先恢复被停有线并绑网卡验证(R20) → quitVPN → (必要时 join) → 验证 SSID → 网卡绑定探测 + 默认路由验证
            有线为主时：国外也绑到有线上测，过不了就不退出隧道（R16）
            成功 → completeGuardReturn；失败 → 有线场景留在有线（settleWiredAfterFailedGuardAttempt，R18）
                                                    Wi-Fi 场景 restoreBackupAndVPN → scheduleNextGuardCheck

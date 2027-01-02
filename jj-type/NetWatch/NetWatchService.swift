@@ -403,6 +403,18 @@ final class NetWatchService {
         }
         beginActivity()
         scheduleTimer()
+        // Enabling the watchdog is the agreed trigger for the one-time admin
+        // authorization of the wired-suspend helper daemon (守护启用时就弹).
+        WiredServiceManager.shared.registerDaemonIfNeeded()
+        // A wired link left suspended by a previous process (quit / crash before
+        // the exit restore ran) must be reconciled: re-enable and verify it, or
+        // re-suspend it — never leave the user's wired service silently disabled.
+        if WiredServiceManager.shared.suspendedWired != nil {
+            let cfg = config
+            Task { [weak self] in
+                _ = await self?.resumeSuspendedWiredIfAny(config: cfg)
+            }
+        }
         NetWatchLog.note("service started interval=\(config.checkIntervalSeconds)s")
         checkNow()
         publishStatus()
@@ -436,6 +448,12 @@ final class NetWatchService {
             self.wakeObserver = nil
         }
         endActivity()
+        // The watchdog is going away (disabled or the process exiting): hand the
+        // user's wired service back if it was suspended for a failover. Best
+        // effort — the direct spawn finishes fast for admin users; a standard
+        // user relies on the helper, and a failed restore is reconciled on the
+        // next start().
+        restoreSuspendedWiredIfAny()
         // Drop every transient state: re-enabling later must start from a clean
         // slate, otherwise a stale `needsRecovery` / `outageStart` would fire a
         // VPN restart and an app launch the user never triggered.
@@ -1319,6 +1337,107 @@ final class NetWatchService {
         }
     }
 
+    // MARK: - Wired suspend / resume (R19 / R20)
+
+    /// What re-opening a suspended wired link ended up doing.
+    private enum WiredResumeOutcome {
+        /// No suspended wired link to resume.
+        case nothing
+        /// Re-enabled and verified (domestic + overseas through the link).
+        case restored
+        /// Re-enabled but still broken; re-suspended and left on the backup.
+        case keptSuspended
+    }
+
+    /// Suspends the wired service that currently owns the default route when the
+    /// failover starts on a broken cable — the backup Wi-Fi can only take over
+    /// the default route once that wired service is disabled (R19). Returns the
+    /// device name when a service was suspended, nil otherwise.
+    private func suspendWiredIfNeeded(config: NetWatchConfig) async -> String? {
+        guard config.wiredSuspendEnabled else { return nil }
+        // A previous attempt in this outage already suspended it.
+        if let existing = WiredServiceManager.shared.suspendedWired {
+            return existing.device
+        }
+        let wifi = config.wifiInterface.isEmpty
+            ? await Task.detached { NetWatchProbe.detectWiFiInterface() }.value
+            : config.wifiInterface
+        // Never act when the Wi-Fi device is unknown — that is how a working
+        // Wi-Fi would get mistaken for a wired link and disabled.
+        guard !wifi.isEmpty else { return nil }
+        let primary = await Task.detached { NetWatchProbe.primaryNetworkInterface() }.value
+        guard let primary, !primary.isEmpty, primary != wifi else { return nil }
+        let serviceName = await Task.detached {
+            NetWatchProbe.networkServiceName(forInterface: primary)
+        }.value
+        guard let serviceName, !serviceName.isEmpty else { return nil }
+        let result = await WiredServiceManager.shared.setEnabled(name: serviceName, on: false)
+        guard result.ok else {
+            NetWatchLog.note("wired service suspend failed (name=\(serviceName)): \(result.error)")
+            return nil
+        }
+        let suspended = WiredServiceManager.Suspended(
+            serviceName: serviceName,
+            device: primary,
+            disabledAt: Date().timeIntervalSince1970)
+        WiredServiceManager.shared.suspendedWired = suspended
+        NetWatchLog.note("wired service suspended (name=\(serviceName), device=\(primary))")
+        return primary
+    }
+
+    /// Re-opens the wired service a failover suspended, then proves it reaches
+    /// domestic AND overseas on its own (R16, bound to that interface) before
+    /// allowing the return-to-guard flow to proceed. A link that still fails is
+    /// re-suspended so the backup Wi-Fi keeps the default route (R20).
+    private func resumeSuspendedWiredIfAny(config: NetWatchConfig) async -> WiredResumeOutcome {
+        guard let suspended = WiredServiceManager.shared.suspendedWired else { return .nothing }
+        let on = await WiredServiceManager.shared.setEnabled(name: suspended.serviceName, on: true)
+        guard on.ok else {
+            NetWatchLog.note("wired service resume failed (name=\(suspended.serviceName)): \(on.error)")
+            return .keptSuspended
+        }
+        NetWatchLog.note("wired service resumed for guard check (name=\(suspended.serviceName), device=\(suspended.device))")
+        // The service needs a few seconds for DHCP before a bound request can
+        // answer through it; poll up to ~20 s (the same settle time R15 gives a
+        // freshly joined link).
+        let deadline = Date().addingTimeInterval(20)
+        var lastDetail = ""
+        while Date() < deadline {
+            let reach = await Task.detached {
+                NetWatchProbe.testInterface(interface: suspended.device,
+                                            overseasURL: config.overseasProbeURL,
+                                            domesticURL: config.domesticProbeURL,
+                                            bindOverseas: true)
+            }.value
+            lastDetail = reach.detail
+            if reach.ok {
+                WiredServiceManager.shared.suspendedWired = nil
+                NetWatchLog.note("wired service verified after resume (\(reach.detail))")
+                return .restored
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+        // Still broken: put it back the way we found it and stay on the backup.
+        let off = await WiredServiceManager.shared.setEnabled(name: suspended.serviceName, on: false)
+        NetWatchLog.note("wired service re-suspended after failed guard check (name=\(suspended.serviceName), ok=\(off.ok)) \(lastDetail)")
+        return .keptSuspended
+    }
+
+    /// Hands the suspended wired service back, used on stop / exit. Best effort:
+    /// a failed restore is reconciled on the next start().
+    private func restoreSuspendedWiredIfAny() {
+        guard let suspended = WiredServiceManager.shared.suspendedWired else { return }
+        Task {
+            let result = await WiredServiceManager.shared.setEnabled(name: suspended.serviceName, on: true)
+            if result.ok {
+                WiredServiceManager.shared.suspendedWired = nil
+                NetWatchLog.note("wired service restored on exit (name=\(suspended.serviceName))")
+            } else {
+                NetWatchLog.note("wired service restore failed on exit (name=\(suspended.serviceName)): \(result.error)")
+            }
+        }
+    }
+
     /// Joins ONE backup network, clears its web-auth portal when it has one, and
     /// verifies the link with the same layered probe used everywhere else.
     ///
@@ -1471,6 +1590,11 @@ final class NetWatchService {
         lastSwitchAttempt = Date()
         publishStatus()
 
+        // A failover that starts while the default route is on a broken wired
+        // link must suspend that wired service first, or the backup Wi-Fi joins
+        // but never takes over the default route (R19).
+        let suspendedWired = await suspendWiredIfNeeded(config: config)
+
         let interface = config.wifiInterface.isEmpty
             ? NetWatchProbe.detectWiFiInterface()
             : config.wifiInterface
@@ -1539,6 +1663,12 @@ final class NetWatchService {
         // and a manual switch that never joined anything left the old association
         // untouched, so its outage is not the watchdog's to resolve.
         if manual, !didJoinAny { needsRecovery = false }
+        // A failover that suspended the broken wired link but never joined any
+        // backup must hand the wired service back, or the machine is left with no
+        // default route at all — the wired is off and no Wi-Fi took its place.
+        if !didJoinAny, suspendedWired != nil {
+            restoreSuspendedWiredIfAny()
+        }
         NetWatchLog.note("switch failed after \(candidates.count) backup network(s): \(summary) (manual=\(manual))")
         let reasonText = outagePhrase(outageDuration)
         await notify(config: config, message: NetWatchMessage(
@@ -2270,10 +2400,36 @@ final class NetWatchService {
             return (primary, ssid, label)
         }.value
         guard isGuardAttemptValid(guardSSID: guardSSID, attemptID: attemptID) else { return }
-        let primary = snapshot.primary
-        let currentSSID = snapshot.ssid
-        let sourceDescription = snapshot.label
-        let usingWiFi = primary == interface
+        var primary = snapshot.primary
+        var currentSSID = snapshot.ssid
+        var sourceDescription = snapshot.label
+        var usingWiFi = primary == interface
+
+        // R20: a wired link suspended by an earlier failover must be re-opened
+        // and proven to reach domestic + overseas before the return proceeds.
+        // On success the default route moves back to the wired link, so the
+        // snapshot is taken again and the wired branch below takes over.
+        switch await resumeSuspendedWiredIfAny(config: cfg) {
+        case .restored:
+            let fresh = await Task.detached { () -> (primary: String?, ssid: String?, label: String) in
+                let primary = NetWatchProbe.primaryNetworkInterface()
+                let ssid = NetWatchProbe.currentWiFiSSID(interface: interface)
+                let label = NetWatchProbe.currentNetworkLabel()
+                return (primary, ssid, label)
+            }.value
+            primary = fresh.primary
+            currentSSID = fresh.ssid
+            sourceDescription = fresh.label
+            usingWiFi = fresh.primary == interface
+            NetWatchLog.note("guard attempt: suspended wired resumed, primary now \(primary ?? "nil")")
+        case .keptSuspended:
+            // The wired link is still broken: stay on the backup and retry later.
+            NetWatchLog.note("guard attempt: suspended wired still broken, staying on backup")
+            scheduleNextGuardCheck(guardSSID: guardSSID, attemptID: attemptID)
+            return
+        case .nothing:
+            break
+        }
         NetWatchLog.note("guard attempt: manual=\(manual) primary=\(primary ?? "nil") usingWiFi=\(usingWiFi) source=\(sourceDescription) ssid=\(currentSSID ?? "nil") guard=\(guardSSID)")
 
         if !usingWiFi {

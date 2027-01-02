@@ -756,6 +756,31 @@ nonisolated enum NetWatchProbe {
         networkServices().first { $0.device == interface }?.name
     }
 
+    /// Enables or disables a network service by its networksetup NAME (not the
+    /// device). Requires admin privileges: an admin user in an interactive
+    /// session succeeds without escalation, a standard user fails and the
+    /// failure is reported in `error`.
+    ///
+    /// The state is read back afterwards because `networksetup` has the same
+    /// habit as `joinWiFi`: it can exit 0 while the change did not actually
+    /// stick. A failed read-back only downgrades a success, never upgrades one.
+    static func setNetworkServiceEnabled(name: String, on: Bool) -> (ok: Bool, error: String) {
+        let state = on ? "on" : "off"
+        let result = run("/usr/sbin/networksetup", ["-setnetworkserviceenabled", name, state], timeout: 15)
+        guard result.succeeded else {
+            let message = result.stderr.isEmpty ? result.stdout : result.stderr
+            return (false, message.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        let verify = run("/usr/sbin/networksetup", ["-getnetworkserviceenabled", name], timeout: 10)
+        if verify.succeeded {
+            let expected = on ? "Enabled" : "Disabled"
+            if !verify.trimmedOut.contains(expected) {
+                return (false, "服务状态未生效（\(verify.trimmedOut)）")
+            }
+        }
+        return (true, "")
+    }
+
     static func wifiPowerOn(interface: String) -> Bool {
         run("/usr/sbin/networksetup", ["-setairportpower", interface, "on"]).succeeded
     }

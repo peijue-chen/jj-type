@@ -275,6 +275,9 @@ enum PromptBuilder {
                 break
             }
         }
+        // A stray closing tag without a matching <think> (a reply that already
+        // lost its opening tag) is dropped too.
+        result = result.replacingOccurrences(of: "</think>", with: "")
         return result
     }
 }

@@ -208,6 +208,7 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
     private let cooldownField = NSTextField()
     private let overseasURLField = NSTextField()
     private let domesticURLField = NSTextField()
+    private let wiredSuspendToggle = NSButton(checkboxWithTitle: "切换备用前停用故障有线", target: nil, action: nil)
 
     // VPN
     private let vpnToggle = NSButton(checkboxWithTitle: "恢复后测试 VPN", target: nil, action: nil)
@@ -571,6 +572,10 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         let card = Theme.card()
         card.content.addArrangedSubview(header("检测与切换"))
 
+        wiredSuspendToggle.target = self
+        wiredSuspendToggle.action = #selector(controlChanged)
+        card.content.addArrangedSubview(wiredSuspendToggle)
+
         configureNumberField(intervalField, value: config.checkIntervalSeconds)
         configureNumberField(outageField, value: config.outageThresholdSeconds)
         configureNumberField(cooldownField, value: config.switchCooldownSeconds)
@@ -605,6 +610,10 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
             + "「通」的标准是返回 **2xx / 3xx**（200、204、301、302 都算）；403 被封锁、5xx 网关故障、连接失败或超时都算不通。\n"
             + "另外会抽查一次 Apple 的连通性页面：如果它能连上却把内容换成了登录页，判定为「需要网页登录」（酒店 / 机场 Wi-Fi），"
             + "此时不会重启 VPN、也不会切备用网络 —— 这类网络只能手动登录。"))
+        card.content.addArrangedSubview(fieldExplanation("停用故障有线",
+            "切换备用 Wi-Fi 前，如果默认路由停在一块**出不去的有线**上，先停用这条有线服务，让备用 Wi-Fi 接管默认路由（否则备用 Wi-Fi 连上了也上不了网）。"
+            + "回切坚守前会先重新打开这条有线并做国内外访问测试：通了说明网络已恢复，继续切回坚守；不通就重新停掉、留在备用 Wi-Fi 等下一次检查。停用守护或退出时会把这条有线还原。\n"
+            + "关闭此开关则退回旧行为（只连 Wi-Fi、不动有线）。此操作需要管理员权限：管理员账户直接生效，标准账户在守护启用时授权一次后台服务即可。"))
         return card
     }
 
@@ -861,6 +870,7 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         cooldownField.stringValue = String(config.switchCooldownSeconds)
         overseasURLField.stringValue = config.overseasProbeURL
         domesticURLField.stringValue = config.domesticProbeURL
+        wiredSuspendToggle.state = config.wiredSuspendEnabled ? .on : .off
         vpnToggle.state = config.vpnTestEnabled ? .on : .off
         vpnPathField.stringValue = config.vpnAppPath
         vpnGraceField.stringValue = String(config.vpnGraceSeconds)
@@ -1036,6 +1046,7 @@ final class NetWatchSettingsPage: NSObject, NSTextFieldDelegate {
         newConfig.switchCooldownSeconds = positiveInt(cooldownField, fallback: config.switchCooldownSeconds)
         newConfig.overseasProbeURL = overseasURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         newConfig.domesticProbeURL = domesticURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        newConfig.wiredSuspendEnabled = wiredSuspendToggle.state == .on
         newConfig.vpnTestEnabled = vpnToggle.state == .on
         newConfig.vpnAppPath = vpnPathField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         newConfig.vpnGraceSeconds = positiveInt(vpnGraceField, fallback: config.vpnGraceSeconds)

@@ -9,7 +9,14 @@
 /* Begin PBXFileReference section */
 		52B39331309431F7008760ED /* jj-type.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "jj-type.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		52B394A0309431F9008760E1 /* jj-typeTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = "jj-typeTests.xctest"; sourceTree = BUILT_PRODUCTS_DIR; };
+		52B400000000000000000001 /* jj-type-netwatch-helper */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "jj-type-netwatch-helper"; sourceTree = BUILT_PRODUCTS_DIR; };
+		52B40000000000000000000F /* com.aigens.jj-type.netwatch-helper.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "com.aigens.jj-type.netwatch-helper.plist"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
+
+/* Begin PBXBuildFile section */
+		52B40000000000000000000D /* jj-type-netwatch-helper in Embed helper */ = {isa = PBXBuildFile; fileRef = 52B400000000000000000001 /* jj-type-netwatch-helper */; };
+		52B40000000000000000000E /* com.aigens.jj-type.netwatch-helper.plist in Embed daemon plist */ = {isa = PBXBuildFile; fileRef = 52B40000000000000000000F /* com.aigens.jj-type.netwatch-helper.plist */; };
+/* End PBXBuildFile section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
 		52B39343309431F9008760ED /* Exceptions for "jj-type" folder in "jj-type" target */ = {
@@ -35,6 +42,11 @@
 			path = jj-typeTests;
 			sourceTree = "<group>";
 		};
+		52B400000000000000000002 /* jj-type-helper */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = "jj-type-helper";
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -52,6 +64,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		52B400000000000000000005 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -60,6 +79,8 @@
 			children = (
 				52B39333309431F7008760ED /* jj-type */,
 				52B394A1309431F9008760E1 /* jj-typeTests */,
+				52B400000000000000000002 /* jj-type-helper */,
+				52B40000000000000000000F /* com.aigens.jj-type.netwatch-helper.plist */,
 				52B39332309431F7008760ED /* Products */,
 			);
 			sourceTree = "<group>";
@@ -69,6 +90,7 @@
 			children = (
 				52B39331309431F7008760ED /* jj-type.app */,
 				52B394A0309431F9008760E1 /* jj-typeTests.xctest */,
+				52B400000000000000000001 /* jj-type-netwatch-helper */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -83,10 +105,13 @@
 				52B3932D309431F7008760ED /* Sources */,
 				52B3932E309431F7008760ED /* Frameworks */,
 				52B3932F309431F7008760ED /* Resources */,
+				52B40000000000000000000B /* Embed helper */,
+				52B40000000000000000000C /* Embed daemon plist */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				52B400000000000000000009 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				52B39333309431F7008760ED /* jj-type */,
@@ -120,6 +145,27 @@
 			productReference = 52B394A0309431F9008760E1 /* jj-typeTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
+		52B400000000000000000003 /* jj-type-netwatch-helper */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 52B400000000000000000006 /* Build configuration list for PBXNativeTarget "jj-type-netwatch-helper" */;
+			buildPhases = (
+				52B400000000000000000004 /* Sources */,
+				52B400000000000000000005 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				52B400000000000000000002 /* jj-type-helper */,
+			);
+			name = "jj-type-netwatch-helper";
+			packageProductDependencies = (
+			);
+			productName = "jj-type-netwatch-helper";
+			productReference = 52B400000000000000000001 /* jj-type-netwatch-helper */;
+			productType = "com.apple.product-type.tool";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -134,6 +180,9 @@
 						CreatedOnToolsVersion = 26.1;
 					};
 					52B394A4309431F9008760E1 = {
+						CreatedOnToolsVersion = 26.1;
+					};
+					52B400000000000000000003 = {
 						CreatedOnToolsVersion = 26.1;
 					};
 				};
@@ -154,6 +203,7 @@
 			targets = (
 				52B39330309431F7008760ED /* jj-type */,
 				52B394A4309431F9008760E1 /* jj-typeTests */,
+				52B400000000000000000003 /* jj-type-netwatch-helper */,
 			);
 		};
 /* End PBXProject section */
@@ -183,6 +233,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		52B400000000000000000004 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -190,6 +247,11 @@
 			isa = PBXTargetDependency;
 			target = 52B39330309431F7008760ED /* jj-type */;
 			targetProxy = 52B394A6309431F9008760E1 /* PBXContainerItemProxy */;
+		};
+		52B400000000000000000009 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 52B400000000000000000003 /* jj-type-netwatch-helper */;
+			targetProxy = 52B40000000000000000000A /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -201,7 +263,39 @@
 			remoteGlobalIDString = 52B39330309431F7008760ED;
 			remoteInfo = "jj-type";
 		};
+		52B40000000000000000000A /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 52B39329309431F7008760ED /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 52B400000000000000000003;
+			remoteInfo = "jj-type-netwatch-helper";
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		52B40000000000000000000B /* Embed helper */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 6;
+			files = (
+				52B40000000000000000000D /* jj-type-netwatch-helper in Embed helper */,
+			);
+			name = "Embed helper";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		52B40000000000000000000C /* Embed daemon plist */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "Contents/Library/LaunchDaemons";
+			dstSubfolderSpec = 1;
+			files = (
+				52B40000000000000000000E /* com.aigens.jj-type.netwatch-helper.plist in Embed daemon plist */,
+			);
+			name = "Embed daemon plist";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin XCBuildConfiguration section */
 		52B39345309431F9008760ED /* Debug */ = {
@@ -211,7 +305,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 130;
+				CURRENT_PROJECT_VERSION = 131;
 				DEVELOPMENT_TEAM = 36RXHYW79N;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "jj-type/Info.plist";
@@ -219,7 +313,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.49.2;
+				MARKETING_VERSION = 1.50.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.aigens.jj-type";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -238,7 +332,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 130;
+				CURRENT_PROJECT_VERSION = 131;
 				DEVELOPMENT_TEAM = 36RXHYW79N;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "jj-type/Info.plist";
@@ -246,7 +340,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.49.2;
+				MARKETING_VERSION = 1.50.0;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.aigens.jj-type";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -423,6 +517,32 @@
 			};
 			name = Release;
 		};
+		52B400000000000000000007 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 36RXHYW79N;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.aigens.jj-type.netwatch-helper";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		52B400000000000000000008 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 36RXHYW79N;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.aigens.jj-type.netwatch-helper";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -449,6 +569,15 @@
 			buildConfigurations = (
 				52B394A8309431F9008760E1 /* Debug */,
 				52B394A9309431F9008760E1 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		52B400000000000000000006 /* Build configuration list for PBXNativeTarget "jj-type-netwatch-helper" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				52B400000000000000000007 /* Debug */,
+				52B400000000000000000008 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

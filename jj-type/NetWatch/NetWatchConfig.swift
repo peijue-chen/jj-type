@@ -111,6 +111,15 @@ struct NetWatchConfig: Equatable {
     /// Empty means "auto-detect the Wi-Fi interface" (usually en0).
     var wifiInterface: String = ""
 
+    // MARK: - Wired suspend
+
+    /// When true, a failover that starts while the default route sits on a
+    /// broken wired link first disables that wired service so the backup Wi-Fi
+    /// can take over the default route, and re-enables it (with a bound
+    /// domestic + overseas check, R16) before returning to the guard Wi-Fi.
+    /// Disable to fall back to the previous behaviour (join Wi-Fi only).
+    var wiredSuspendEnabled: Bool = true
+
     // MARK: - Guard Wi-Fi (坚守 Wi-Fi)
 
     /// Master switch for the guard-Wi-Fi return poll. The SSID / password can
@@ -255,6 +264,7 @@ extension NetWatchConfig: Codable {
         case enabled
         case backupNetworks
         case wifiInterface
+        case wiredSuspendEnabled
         case guardEnabled
         case guardSSID
         case guardCheckDelaySeconds
@@ -307,6 +317,7 @@ extension NetWatchConfig: Codable {
         }
         backupNetworks = networks
         wifiInterface = try container.decodeIfPresent(String.self, forKey: .wifiInterface) ?? fallback.wifiInterface
+        wiredSuspendEnabled = try container.decodeIfPresent(Bool.self, forKey: .wiredSuspendEnabled) ?? fallback.wiredSuspendEnabled
         guardEnabled = try container.decodeIfPresent(Bool.self, forKey: .guardEnabled) ?? fallback.guardEnabled
         guardSSID = try container.decodeIfPresent(String.self, forKey: .guardSSID) ?? fallback.guardSSID
         guardCheckDelaySeconds = try container.decodeIfPresent(Int.self, forKey: .guardCheckDelaySeconds) ?? fallback.guardCheckDelaySeconds
