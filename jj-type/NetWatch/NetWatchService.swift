@@ -1671,13 +1671,14 @@ final class NetWatchService {
         }
         NetWatchLog.note("switch failed after \(candidates.count) backup network(s): \(summary) (manual=\(manual))")
         let reasonText = outagePhrase(outageDuration)
+        let numberedSummary = Self.numberedList(failures)
         await notify(config: config, message: NetWatchMessage(
             kind: didJoinAny ? .networkUnusable : .switchFailed,
             reason: reasonText,
             result: didJoinAny
-                ? "\(candidates.count) 个备用 Wi-Fi 都没能真正上网（含 OpenVPN）：\(summary)，将在 5 分钟后重试"
-                : "加入备用 Wi-Fi 失败：\(summary)，将在 5 分钟后重试",
-            detail: "网卡 \(interface)；密码只保存在钥匙串"))
+                ? "\(candidates.count) 个备用 Wi-Fi 都没能真正上网（含 OpenVPN），将在 5 分钟后重试"
+                : "加入备用 Wi-Fi 失败，将在 5 分钟后重试",
+            detail: "网卡 \(interface)；密码只保存在钥匙串\n各备用网络：\n\(numberedSummary)"))
         publishStatus()
     }
 
@@ -1845,7 +1846,7 @@ final class NetWatchService {
         await notify(config: config, message: NetWatchMessage(
             kind: vpnResult == false ? .vpnFailed : .recoveryFailed,
             reason: "网络已恢复，但恢复流程未全部完成",
-            result: results.isEmpty ? "恢复后 VPN 或 App 启动失败" : results.joined(separator: "；"),
+            result: results.isEmpty ? "恢复后 VPN 或 App 启动失败" : Self.numberedList(results),
             detail: connectivity.detail))
     }
 
@@ -2024,6 +2025,12 @@ final class NetWatchService {
         await NetWatchWebhook.deliver(urlString: config.webhookURL, message: message)
     }
 
+    /// Numbers a list of reasons so a multi-failure notice reads 1/2/3 instead
+    /// of one long 分号-separated run.
+    private static func numberedList(_ items: [String]) -> String {
+        items.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+    }
+
     /// How the backup-network pre-check ended (see `ensureOnBackupNetwork`). The
     /// payload is the network actually in use afterwards, which is NOT necessarily
     /// the first entry of the list once the fallback order has been walked.
@@ -2183,6 +2190,9 @@ final class NetWatchService {
     private struct GuardRestoreResult {
         let ok: Bool
         let detail: String
+        /// Per-network reasons when the restore walked the backup list and every
+        /// candidate failed; empty for the other cases.
+        var failures: [String] = []
     }
 
     /// Starts the timed return-to-guard poll once the watchdog has landed on
@@ -2555,11 +2565,14 @@ final class NetWatchService {
                 } else {
                     restoreText = "恢复备用网络未完全成功：\(restore.detail)"
                 }
+                let reasons = restore.failures.isEmpty
+                    ? ""
+                    : "\n\(Self.numberedList(restore.failures))"
                 await notify(config: cfg, message: NetWatchMessage(
                     kind: .guardFailed,
                     reason: "\(manual ? "手动" : "定时")尝试切回坚守 Wi-Fi「\(guardSSID)」失败（原网络：\(sourceDescription)）",
                     result: "\(detail)；\(restoreText)；下次检查 \(nextLabel)",
-                    detail: "当前网络：\(networkLabel)；\(restore.detail)"))
+                    detail: "当前网络：\(networkLabel)\(reasons)"))
             }
         }
     }
@@ -2780,6 +2793,10 @@ final class NetWatchService {
         var landedSSID = ""
         var landedUsable = false
         var vpnDetail = "已关闭 VPN 自动处理"
+        /// Why the network in `landedSSID` is not usable; set on the same
+        /// iteration that sets `landedSSID`, so the failure message never
+        /// repeats a previous candidate's stale VPN verdict.
+        var landedFailReason = ""
         var failures: [String] = []
         for network in candidates {
             // `attemptBackupNetwork` joins, signs in to that network's web portal and
@@ -2798,6 +2815,7 @@ final class NetWatchService {
             landedSSID = network.ssid
             lastSwitch = Date()
             guard attempt.usable else {
+                landedFailReason = attempt.failureReason
                 failures.append("「\(network.ssid)」\(attempt.failureReason)")
                 NetWatchLog.note("guard restore: joined but unusable ssid=\(network.ssid) (\(attempt.connectivity.detail)), trying next")
                 continue
@@ -2809,6 +2827,7 @@ final class NetWatchService {
             landedUsable = vpn.ok
             vpnDetail = vpn.detail
             guard vpn.ok else {
+                landedFailReason = vpn.detail
                 failures.append("「\(network.ssid)」已连上但 \(vpn.detail)")
                 NetWatchLog.note("guard restore: joined but tunnel failed ssid=\(network.ssid) (\(vpn.detail)), trying next")
                 continue
@@ -2823,7 +2842,8 @@ final class NetWatchService {
             NetWatchLog.note("guard restore: no backup network joined, VPN not relaunched")
             return GuardRestoreResult(
                 ok: false,
-                detail: "无法切回备用 Wi-Fi（\(failures.joined(separator: "；"))），未重新打开 OpenVPN")
+                detail: "无法切回备用 Wi-Fi，未重新打开 OpenVPN",
+                failures: failures)
         }
         guard landedUsable else {
             // The machine IS back on a backup network (off the guard one, which is the
@@ -2831,7 +2851,8 @@ final class NetWatchService {
             // clean restore, and do not churn OpenVPN on a dead link.
             return GuardRestoreResult(
                 ok: false,
-                detail: "已切回备用 Wi-Fi「\(landedSSID)」，但\(vpnDetail)；\(failures.joined(separator: "；"))")
+                detail: "已切回备用 Wi-Fi「\(landedSSID)」，但\(landedFailReason)",
+                failures: failures)
         }
         let detail = "备用 Wi-Fi「\(landedSSID)」已连接；\(vpnDetail)"
         return GuardRestoreResult(ok: true, detail: detail)
